@@ -25,6 +25,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/config"
 	"github.com/sencai/sencai-agent/internal/metrics"
 	"github.com/sencai/sencai-agent/internal/pushgateway"
+	"github.com/sencai/sencai-agent/internal/runbook"
 	"github.com/sencai/sencai-agent/internal/whitelist"
 )
 
@@ -75,9 +76,21 @@ type heartbeatMsg struct {
 
 // serverMsg je obálka pro server-push zprávy; pole se dekódují podle Type.
 type serverMsg struct {
-	Type         string   `json:"type"`
-	Capabilities []string `json:"capabilities,omitempty"`
-	Reason       string   `json:"reason,omitempty"`
+	Type         string           `json:"type"`
+	Capabilities []string         `json:"capabilities,omitempty"`
+	Reason       string           `json:"reason,omitempty"`
+	// Pole pro execute_runbook (F2.AGT.07)
+	ExecutionID  string           `json:"execution_id,omitempty"`
+	Actions      []runbook.Action `json:"actions,omitempty"`
+	DryRun       bool             `json:"dry_run,omitempty"`
+}
+
+// runbookResultMsg je zpráva odesílaná zpět na gateway po dokončení runbooku.
+type runbookResultMsg struct {
+	Type        string           `json:"type"`
+	ExecutionID string           `json:"execution_id"`
+	Results     []runbook.Result `json:"results"`
+	Success     bool             `json:"success"`
 }
 
 // Run spustí hlavní smyčku klienta a běží, dokud není zrušen kontext nebo
@@ -269,6 +282,8 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 		case "revoke":
 			c.handleRevoke(msg.Reason)
 			return errRevoked
+		case "execute_runbook":
+			c.handleExecuteRunbook(msg)
 		default:
 			log.Printf("ws: ignoring unknown message type %q", msg.Type)
 		}
@@ -312,6 +327,72 @@ func (c *Client) handleRevoke(reason string) {
 			log.Printf("ws: systemctl stop sencai-agent failed (ignored): %v: %s", err, strings.TrimSpace(string(out)))
 		}
 	}
+}
+
+// handleExecuteRunbook zpracuje server-push zprávu execute_runbook (F2.AGT.07).
+//
+// Pro každou akci:
+//  1. Zkontroluje AllowedActions whitelist — odmítne nepovolené akce.
+//  2. Zavolá runbook.Execute(action, dryRun).
+//
+// Po provedení všech akcí odešle runbook_result zprávu zpět na gateway.
+// Zpracování probíhá v goroutině, aby neblokoval read-loop.
+func (c *Client) handleExecuteRunbook(msg serverMsg) {
+	if msg.ExecutionID == "" {
+		log.Printf("ws: execute_runbook: missing execution_id, ignoring")
+		return
+	}
+
+	go func() {
+		log.Printf("ws: execute_runbook: execution_id=%s actions=%d dry_run=%v",
+			msg.ExecutionID, len(msg.Actions), msg.DryRun)
+
+		results := make([]runbook.Result, 0, len(msg.Actions))
+		allSuccess := true
+
+		for _, action := range msg.Actions {
+			if !runbook.AllowedActions[action.Type] {
+				r := runbook.Result{
+					ActionType: action.Type,
+					Success:    false,
+					Error:      fmt.Sprintf("action type %q rejected by AllowedActions whitelist", action.Type),
+					DryRun:     msg.DryRun,
+				}
+				log.Printf("ws: execute_runbook: action %q denied by whitelist", action.Type)
+				results = append(results, r)
+				allSuccess = false
+				continue
+			}
+
+			r := runbook.Execute(action, msg.DryRun)
+			results = append(results, r)
+			if !r.Success {
+				allSuccess = false
+			}
+			log.Printf("ws: execute_runbook: action=%s success=%v dry_run=%v", action.Type, r.Success, msg.DryRun)
+		}
+
+		reply := runbookResultMsg{
+			Type:        "runbook_result",
+			ExecutionID: msg.ExecutionID,
+			Results:     results,
+			Success:     allSuccess,
+		}
+
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.conn == nil {
+			log.Printf("ws: execute_runbook: connection closed before result could be sent")
+			return
+		}
+		if err := c.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+			log.Printf("ws: execute_runbook: set write deadline: %v", err)
+			return
+		}
+		if err := c.conn.WriteJSON(reply); err != nil {
+			log.Printf("ws: execute_runbook: send runbook_result failed: %v", err)
+		}
+	}()
 }
 
 // buildTLSConfig sestaví TLS konfiguraci s mTLS klientským certifikátem.

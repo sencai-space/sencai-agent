@@ -33,6 +33,9 @@ var AllowedCommands = map[string]bool{
 	"agent:update": true,
 	"agent:status": true,
 
+	// Runbook execution (F2.AGT.07 — requires explicit capability grant).
+	"runbook:execute": true,
+
 	// Explicit denials (listed for documentation — the deny is implicit for
 	// anything not in AllowedCommands):
 	//   "exec:arbitrary" — NEVER allowed
