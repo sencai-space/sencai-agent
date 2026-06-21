@@ -1,0 +1,4 @@
+.git
+*.md
+sencai-agent
+.env

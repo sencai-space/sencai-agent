@@ -1,0 +1,19 @@
+[Unit]
+Description=Sencai Agent
+Documentation=https://doc.sencai.space
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sencai-agent start
+Restart=always
+RestartSec=5
+User=root
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/etc/sencai-agent
+
+[Install]
+WantedBy=multi-user.target
