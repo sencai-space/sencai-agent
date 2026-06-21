@@ -24,6 +24,7 @@ import (
 
 	"github.com/sencai/sencai-agent/internal/config"
 	"github.com/sencai/sencai-agent/internal/metrics"
+	"github.com/sencai/sencai-agent/internal/pushgateway"
 )
 
 const (
@@ -42,15 +43,23 @@ var errRevoked = errors.New("agent revoked")
 
 // Client je WebSocket klient agenta.
 type Client struct {
-	cfg *config.Config
+	cfg      *config.Config
+	pgClient *pushgateway.Client // nil pokud SENCAI_PUSHGATEWAY_URL není nastavena
 
 	mu   sync.Mutex // chrání zápisy do conn (heartbeat vs. control)
 	conn *websocket.Conn
 }
 
 // New vytvoří klienta nad danou konfigurací.
+// Pokud je nastavena ENV SENCAI_PUSHGATEWAY_URL, inicializuje také
+// Pushgateway klienta pro push hostitelských metrik.
 func New(cfg *config.Config) *Client {
-	return &Client{cfg: cfg}
+	c := &Client{cfg: cfg}
+	if url := pushgateway.URL(); url != "" {
+		c.pgClient = pushgateway.New(url, cfg.AgentID)
+		log.Printf("pushgateway: enabled (url=%s, agent=%s)", url, cfg.AgentID)
+	}
+	return c
 }
 
 // heartbeatMsg je přesný tvar heartbeat zprávy odesílané na gateway.
@@ -216,6 +225,11 @@ func (c *Client) sendHeartbeat(conn *websocket.Conn) error {
 		CPUPercent:      sample.CPUPercent,
 		MemoryUsedBytes: sample.MemoryUsedBytes,
 		DiskUsedBytes:   sample.DiskUsedBytes,
+	}
+
+	// Odeslání do Pushgateway probíhá asynchronně, aby nezpozdilo heartbeat.
+	if c.pgClient != nil {
+		go c.pgClient.Push(sample)
 	}
 
 	c.mu.Lock()
