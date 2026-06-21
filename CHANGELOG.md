@@ -10,6 +10,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ### Added
 
+- **Patch management — scan goroutine (F2.AGT.04).** New package `internal/patch` with `Scan()` (detects apt/dnf/zypper, runs the appropriate list-updates command, returns `ScanResult` with package list and severity hints) and `Apply()` (installs all updates; requires `patch_management:apply` capability check before calling). `InMaintenanceWindow()` in `internal/patch/window.go` parses simplified cron expressions (hour + weekday fields) to support scheduled patching windows. The `start` command launches a background goroutine that waits 5 minutes after startup, then scans every 24 hours and logs the result.
+
 - **Prometheus PushGateway integration (F2.AGT.02).** New package `internal/pushgateway` with `Client` type that pushes three gauges (`sencai_agent_cpu_percent`, `sencai_agent_memory_used_bytes`, `sencai_agent_disk_used_bytes`) to a Prometheus Pushgateway on every heartbeat. Integration is opt-in via env `SENCAI_PUSHGATEWAY_URL` — when unset, the agent works exactly as before. Push is dispatched in a background goroutine (`go c.pgClient.Push(sample)`) so network latency to the gateway never delays the WebSocket heartbeat. New dependency: `github.com/prometheus/client_golang v1.20.5`.
 
 ---

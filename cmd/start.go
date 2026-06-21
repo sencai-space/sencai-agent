@@ -6,9 +6,11 @@ import (
 	"log"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/sencai/sencai-agent/internal/patch"
 	"github.com/sencai/sencai-agent/internal/ws"
 )
 
@@ -32,6 +34,33 @@ func runStart(cmd *cobra.Command, args []string) error {
 	log.Printf("sencai-agent %s starting (agent_id=%s, gateway=%s)", AgentVersion, cfg.AgentID, cfg.GatewayURL)
 
 	client := ws.New(cfg)
+
+	// Patch-scan goroutina: skenuje dostupné aktualizace jednou za 24 h.
+	go func() {
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		// Initial scan after 5 min (startup grace period)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Minute):
+		}
+		for {
+			result := patch.Scan(ctx)
+			if result.Error != "" {
+				log.Printf("patch scan error: %s", result.Error)
+			} else {
+				log.Printf("patch scan: %d updates available (mgr=%s)", len(result.Packages), result.PackageMgr)
+			}
+			// TODO: report scan result to Strapi via HTTP when capability monitor is granted
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+
 	if err := client.Run(ctx); err != nil {
 		// context.Canceled je čisté ukončení; Run ho převádí na nil, takže
 		// sem se dostane jen skutečná chyba.
