@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/sencai/sencai-agent/internal/inventory"
 	"github.com/sencai/sencai-agent/internal/patch"
 	"github.com/sencai/sencai-agent/internal/ws"
 )
@@ -53,6 +54,36 @@ func runStart(cmd *cobra.Command, args []string) error {
 				log.Printf("patch scan: %d updates available (mgr=%s)", len(result.Packages), result.PackageMgr)
 			}
 			// TODO: report scan result to Strapi via HTTP when capability monitor is granted
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+
+	// Inventory goroutina: sbírá seznam SW jednou za 24 h.
+	go func() {
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		// Initial scan after 10 min (give patch scan a head start)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Minute):
+		}
+		for {
+			result := inventory.Collect(ctx)
+			if result.Error != "" {
+				log.Printf("inventory scan error: %s", result.Error)
+			} else {
+				log.Printf("inventory: %d packages collected", len(result.Packages))
+			}
+			// EOL check (non-blocking, uses external API)
+			if len(result.Packages) > 0 {
+				result.EOLFindings = inventory.CheckEOL(ctx, result.Packages)
+			}
+			// TODO: report to Strapi via software-inventories/report when capability is granted
 			select {
 			case <-ctx.Done():
 				return
