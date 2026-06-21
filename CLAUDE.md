@@ -23,13 +23,14 @@ Páruje se se službou **agent-gateway** (port `4400`) a se Strapi content-typem
 
 ## Architektura
 
-CLI (cobra) má tři příkazy:
+CLI (cobra) má čtyři příkazy:
 
 | Příkaz | Popis |
 |--------|-------|
 | `sencai-agent enroll --gateway <url> --token <t>` | registrace, uloží certy + config |
 | `sencai-agent start` | naváže perzistentní WSS+mTLS spojení, heartbeat smyčka |
 | `sencai-agent status` | vypíše config, platnost certifikátu, dostupnost gateway |
+| `sencai-agent update` | zkontroluje dostupnost nové verze a aplikuje podepsanou aktualizaci |
 
 ### Tok
 
@@ -62,14 +63,84 @@ cmd/
   enroll.go                   # POST /enroll, zápis certů + configu
   start.go                    # signal handling + ws.Client.Run
   status.go                   # config + x509 expiry + TCP dial reachability
+  update.go                   # sencai-agent update — ring-based signed self-update
 internal/
   config/config.go            # Load/Save YAML, ConfigDir, DataDir
+  inventory/                  # software inventory + EOL detection (F2.AGT.05)
   metrics/collector.go        # gopsutil sběr (cpu/mem/disk/host)
-  ws/client.go                # WSS+mTLS klient, heartbeat, reconnect, revoke
+  patch/                      # patch scan + apply + maintenance window (F2.AGT.04)
+  pushgateway/                # Prometheus Pushgateway push klient (F2.AGT.02)
+  update/updater.go           # self-update: VerifyChecksum, AtomicReplace, Rollback, RingAssignment
+  whitelist/whitelist.go      # deny-by-default capability whitelist (F2.FLEET.01)
+  ws/client.go                # WSS+mTLS klient, heartbeat, reconnect, revoke, whitelist-gated caps
+.github/
+  workflows/ci.yml            # PR build: go build + vet + test
+  workflows/release.yml       # Release: cross-compile + cosign keyless signing + SBOM + GHCR push
 systemd/sencai-agent.service  # systemd unit (root, CAP_NET_ADMIN)
 install.sh                    # root installer (curl|bash)
 Dockerfile                    # multi-stage → scratch
 ```
+
+---
+
+## Supply-chain security (F2.FLEET.01)
+
+### CI/CD — cosign + SBOM
+
+`.github/workflows/release.yml` je spuštěn na push tagu `v*` nebo manuálně.
+
+Postup:
+
+1. Cross-kompilace pro linux/amd64 a linux/arm64 (`CGO_ENABLED=0`).
+2. `sha256sum` manifest `checksums.txt`.
+3. `cosign sign-blob --yes` (keyless, přes GitHub OIDC) — každý binární soubor
+   i `checksums.txt` dostane `.sig` a `.pem` certifikát v GitHub Release.
+4. `anchore/sbom-action` generuje `sbom.spdx.json` (SPDX formát).
+5. Docker image pushnut na `ghcr.io/sencai/sencai-agent:<tag>`.
+
+Verifikace staženého binárního souboru:
+
+```bash
+cosign verify-blob \
+  --certificate sencai-agent-linux-amd64.pem \
+  --signature sencai-agent-linux-amd64.sig \
+  sencai-agent-linux-amd64
+```
+
+### Self-update s ring rollout
+
+`internal/update/updater.go` implementuje:
+
+- **`RingAssignment(agentID)`** — zařadí agenta do ring-skupiny (10 / 50 / 100 %)
+  na základě prvního bajtu `agent_id`. Ring 10 dostane aktualizaci jako první.
+- **`VerifyChecksum(path, expectedHex)`** — SHA-256 ověření staženého binárního
+  souboru před nasazením.
+- **`AtomicReplace(execPath, newBinaryPath)`** — atomické nahrazení binárního
+  souboru přes `os.Rename`; záloha v `<path>.bak` pro rollback.
+- **`Rollback(execPath)`** — obnoví zálohu pokud healthcheck selže.
+
+Příkaz `sencai-agent update` respektuje ring assignment agenta. Plné stahování
+podepsaného releasu ze serveru gateway je připraveno pro WAVE-10 (server-push
+manifest bude nést tag verze a checksum).
+
+### Whitelist schopností (deny-by-default)
+
+`internal/whitelist/whitelist.go` definuje pevný seznam povolených schopností.
+`ws/client.go` filtruje každou `capabilities_update` zprávu ze server-push
+přes `whitelist.CheckCapability()` — nepovolené schopnosti jsou zahozeny a
+zalogují se jako varování.
+
+Povolené schopnosti (kompletní seznam):
+
+```text
+monitor, monitor:metrics, monitor:processes, monitor:services
+patch_management:scan, patch_management:apply
+inventory:scan
+log_shipping:system, log_shipping:app
+agent:update, agent:status
+```
+
+Vše ostatní je implicitně odmítnuto. Rozšíření whitelist vyžaduje security review.
 
 ---
 

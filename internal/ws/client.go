@@ -25,6 +25,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/config"
 	"github.com/sencai/sencai-agent/internal/metrics"
 	"github.com/sencai/sencai-agent/internal/pushgateway"
+	"github.com/sencai/sencai-agent/internal/whitelist"
 )
 
 const (
@@ -275,13 +276,23 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 }
 
 // handleCapabilitiesUpdate aktualizuje a perzistuje sadu schopností.
+// Každá schopnost je ověřena proti whitelist před uložením — nepovolené
+// schopnosti jsou zahozeny a zalogují se jako varování.
 func (c *Client) handleCapabilitiesUpdate(caps []string) {
-	c.cfg.Capabilities = caps
+	var allowed []string
+	for _, cap := range caps {
+		if err := whitelist.CheckCapability(cap); err != nil {
+			log.Printf("ws: capability rejected by whitelist: %s", cap)
+			continue
+		}
+		allowed = append(allowed, cap)
+	}
+	c.cfg.Capabilities = allowed
 	if err := config.Save(config.DefaultConfigPath, c.cfg); err != nil {
 		log.Printf("ws: failed to persist updated capabilities: %v", err)
 		return
 	}
-	log.Printf("ws: capabilities updated: %v", caps)
+	log.Printf("ws: capabilities updated: %v", allowed)
 }
 
 // handleRevoke provede odvolání: smaže lokální data a (best-effort) zastaví
