@@ -1,0 +1,118 @@
+// Package cis implementuje Lynis CIS hardening scan.
+// Lynis musí být nainstalován na hostiteli (obvykle: apt install lynis).
+package cis
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"os/exec"
+	"strconv"
+	"strings"
+)
+
+// ScanResult obsahuje výsledky Lynis scanu.
+type ScanResult struct {
+	HardeningScore  int      // 0-100 (z Lynis: "Hardening index : X")
+	TotalTests      int
+	WarningCount    int
+	SuggestionCount int
+	Warnings        []Finding
+	Suggestions     []Finding
+	Error           string
+}
+
+// Finding je jedno Lynis varování nebo doporučení.
+type Finding struct {
+	ID      string // Lynis test ID (např. SSH-7408)
+	Message string
+}
+
+// Run spustí Lynis audit a vrátí výsledky.
+// Pokud Lynis není nainstalován, vrátí prázdný výsledek bez chyby.
+func Run(ctx context.Context) ScanResult {
+	// Ověř, jestli je Lynis dostupný.
+	if _, err := exec.LookPath("lynis"); err != nil {
+		return ScanResult{Error: "lynis not installed"}
+	}
+
+	cmd := exec.CommandContext(ctx,
+		"lynis", "audit", "system",
+		"--quiet",    // žádný interaktivní výstup
+		"--no-log",   // záznamy jen na stdout
+		"--no-colors", // bez ANSI kódů
+		"--cronjob",  // neinteraktivní mód
+	)
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		// Lynis vrací nenulový exit kód při nalezení varování — to není chyba.
+		// Skutečnou chybu poznáme podle prázdného výstupu.
+		if len(out) == 0 {
+			return ScanResult{Error: fmt.Sprintf("lynis failed: %v", err)}
+		}
+	}
+
+	return parseLynisOutput(out)
+}
+
+func parseLynisOutput(data []byte) ScanResult {
+	result := ScanResult{}
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+
+		// Hardening score: "Hardening index : 68 [##############      ]"
+		if strings.HasPrefix(line, "Hardening index") {
+			parts := strings.Split(line, ":")
+			if len(parts) >= 2 {
+				score := strings.Fields(strings.TrimSpace(parts[1]))
+				if len(score) > 0 {
+					if n, err := strconv.Atoi(score[0]); err == nil {
+						result.HardeningScore = n
+					}
+				}
+			}
+		}
+
+		// Varování: "! Warning: [SSH-7408] Consider hardening SSH configuration"
+		if strings.HasPrefix(line, "!") && strings.Contains(line, "Warning") {
+			f := parseFindings(line)
+			result.Warnings = append(result.Warnings, f)
+			result.WarningCount++
+		}
+
+		// Doporučení: "* Suggestion: [SSH-7408] Consider allowing only specific users..."
+		if strings.HasPrefix(line, "*") && strings.Contains(line, "Suggestion") {
+			f := parseFindings(line)
+			result.Suggestions = append(result.Suggestions, f)
+			result.SuggestionCount++
+		}
+
+		// Počet testů: "Tests performed:  208"
+		if strings.HasPrefix(line, "Tests performed") {
+			parts := strings.Split(line, ":")
+			if len(parts) >= 2 {
+				if n, err := strconv.Atoi(strings.TrimSpace(parts[1])); err == nil {
+					result.TotalTests = n
+				}
+			}
+		}
+	}
+
+	return result
+}
+
+func parseFindings(line string) Finding {
+	// Lynis test ID je v hranatých závorkách: [SSH-7408]
+	f := Finding{Message: line}
+	start := strings.Index(line, "[")
+	end := strings.Index(line, "]")
+	if start >= 0 && end > start {
+		f.ID = line[start+1 : end]
+		f.Message = strings.TrimSpace(line[end+1:])
+	}
+	return f
+}
