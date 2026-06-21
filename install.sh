@@ -55,6 +55,18 @@ if [ -z "${SENCAI_GATEWAY_URL}" ] || [ -z "${SENCAI_TOKEN}" ]; then
   exit 1
 fi
 
+# --- tipy pro správce balíčků -----------------------------------------------
+
+# Check for package managers first
+if command -v apt-get &>/dev/null; then
+  echo "Tip: Install via apt (recommended for Debian/Ubuntu):"
+  echo "  curl -fsSL https://github.com/sencai-space/sencai-agent/releases/latest/download/sencai_KEY.gpg | sudo gpg --dearmor -o /usr/share/keyrings/sencai.gpg"
+  echo "  echo 'deb [signed-by=/usr/share/keyrings/sencai.gpg] https://github.com/sencai-space/sencai-agent/releases/latest/download/ stable main' | sudo tee /etc/apt/sources.list.d/sencai.list"
+  echo "  sudo apt-get update && sudo apt-get install sencai-agent"
+  echo ""
+  echo "Or continue with binary install below..."
+fi
+
 # --- detekce architektury ----------------------------------------------------
 
 RAW_ARCH="$(uname -m)"

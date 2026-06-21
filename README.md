@@ -10,7 +10,41 @@ a přijímá příkazy přes WSS s mTLS.
 
 ---
 
-## Install (curl | bash)
+## Installation
+
+### Debian / Ubuntu (apt)
+
+```bash
+# Download package directly from GitHub Releases
+VERSION=$(curl -s https://api.github.com/repos/sencai-space/sencai-agent/releases/latest | grep tag_name | cut -d'"' -f4 | tr -d v)
+curl -LO "https://github.com/sencai-space/sencai-agent/releases/download/v${VERSION}/sencai-agent_${VERSION}_amd64.deb"
+sudo dpkg -i "sencai-agent_${VERSION}_amd64.deb"
+```
+
+### RHEL / CentOS / Fedora (rpm)
+
+```bash
+VERSION=$(curl -s https://api.github.com/repos/sencai-space/sencai-agent/releases/latest | grep tag_name | cut -d'"' -f4 | tr -d v)
+curl -LO "https://github.com/sencai-space/sencai-agent/releases/download/v${VERSION}/sencai-agent_${VERSION}_amd64.rpm"
+sudo rpm -i "sencai-agent_${VERSION}_amd64.rpm"
+```
+
+### Universal (curl)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sencai-space/sencai-agent/dev/install.sh | SENCAI_GATEWAY_URL=https://agent-gateway:4400 SENCAI_TOKEN=<token> bash
+```
+
+After installation via deb/rpm, enroll the agent and start the service:
+
+```bash
+sencai-agent enroll --gateway https://agent-gateway:4400 --token <token>
+systemctl start sencai-agent
+```
+
+---
+
+## Install (curl | bash) — binary fallback
 
 Run on the target host as **root**:
 

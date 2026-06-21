@@ -1,0 +1,22 @@
+name: sencai-agent
+arch: "${NFPM_ARCH}"
+platform: linux
+version: "${VERSION}"
+maintainer: "Sencai <dev@sencai.space>"
+description: |
+  Sencai Agent — fleet monitoring, patch management and automation daemon.
+  Connects to Sencai platform via WebSocket/mTLS for secure management.
+homepage: "https://sencai.space"
+license: Proprietary
+section: admin
+priority: optional
+contents:
+  - src: sencai-agent
+    dst: /usr/local/bin/sencai-agent
+    file_info:
+      mode: 0755
+  - src: systemd/sencai-agent.service
+    dst: /lib/systemd/system/sencai-agent.service
+scripts:
+  postinstall: scripts/postinstall.sh
+  preremove: scripts/preremove.sh
