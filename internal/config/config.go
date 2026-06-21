@@ -29,6 +29,12 @@ type Config struct {
 	KeyPath      string   `yaml:"key_path"`
 	CACertPath   string   `yaml:"ca_cert_path"`
 	Capabilities []string `yaml:"capabilities"`
+
+	// Log shipping konfigurace (F2.AGT.03)
+	LogShippingEnabled bool     `yaml:"log_shipping_enabled"`
+	LokiURL            string   `yaml:"loki_url"`
+	LogFilePatterns    []string `yaml:"log_file_patterns"`
+	OrgID              string   `yaml:"org_id"`
 }
 
 // Load načte konfiguraci ze zadané cesty.
@@ -48,6 +54,14 @@ func Load(path string) (*Config, error) {
 	var c Config
 	if err := yaml.Unmarshal(data, &c); err != nil {
 		return nil, fmt.Errorf("parse config %q: %w", path, err)
+	}
+	// Výchozí vzory souborů pro log shipping pokud nejsou nakonfigurované.
+	if len(c.LogFilePatterns) == 0 {
+		c.LogFilePatterns = []string{
+			"/var/log/syslog",
+			"/var/log/messages",
+			"/var/log/*.log",
+		}
 	}
 	return &c, nil
 }

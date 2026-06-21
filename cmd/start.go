@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"log"
+	"os/exec"
 	"os/signal"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/sencai/sencai-agent/internal/cis"
 	"github.com/sencai/sencai-agent/internal/inventory"
+	"github.com/sencai/sencai-agent/internal/logshipper"
 	"github.com/sencai/sencai-agent/internal/patch"
 	"github.com/sencai/sencai-agent/internal/ws"
 )
@@ -84,6 +87,41 @@ func runStart(cmd *cobra.Command, args []string) error {
 				result.EOLFindings = inventory.CheckEOL(ctx, result.Packages)
 			}
 			// TODO: report to Strapi via software-inventories/report when capability is granted
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+
+	// Log shipping goroutina: odesílá logy do Loki každých 5 minut.
+	// Spustí se pouze pokud je nakonfigurováno LokiURL.
+	go logshipper.RunShipper(ctx, cfg.LokiURL, cfg.AgentID, cfg.OrgID, cfg.LogFilePatterns)
+
+	// CIS scan goroutina: Lynis hardening audit jednou za 24 h.
+	go func() {
+		if _, err := exec.LookPath("lynis"); err != nil {
+			log.Println("cis: lynis not installed, skipping CIS scans")
+			return
+		}
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		// Initial scan after 15 min (dáme prostor patch+inventory scanům)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(15 * time.Minute):
+		}
+		for {
+			result := cis.Run(ctx)
+			if result.Error != "" {
+				log.Printf("cis scan error: %s", result.Error)
+			} else {
+				log.Printf("cis scan: hardening score=%d tests=%d warnings=%d suggestions=%d",
+					result.HardeningScore, result.TotalTests, result.WarningCount, result.SuggestionCount)
+			}
+			// TODO: report to Strapi via cis-scans API when capability is granted
 			select {
 			case <-ctx.Done():
 				return
