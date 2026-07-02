@@ -83,6 +83,8 @@ log "detected architecture: ${ARCH}"
 # Placeholder release URL — nahradit skutečnou GHCR/release adresou,
 # až bude release pipeline aktivní.
 BINARY_URL="${BINARY_URL:-https://github.com/sencai/sencai-agent/releases/latest/download/sencai-agent-linux-${ARCH}}"
+CHECKSUMS_URL="${CHECKSUMS_URL:-https://github.com/sencai/sencai-agent/releases/latest/download/checksums.txt}"
+BINARY_NAME="sencai-agent-linux-${ARCH}"
 
 # --- instalace binárky -------------------------------------------------------
 
@@ -92,9 +94,34 @@ if [ -n "${SCRIPT_DIR}" ] && [ -x "${SCRIPT_DIR}/sencai-agent" ]; then
   log "using local binary ${SCRIPT_DIR}/sencai-agent"
   install -m 0755 "${SCRIPT_DIR}/sencai-agent" "${BINARY_PATH}"
 else
+  DOWNLOAD_DIR="$(mktemp -d)"
+  trap 'rm -rf "${DOWNLOAD_DIR}"' EXIT
+  DOWNLOADED_BINARY="${DOWNLOAD_DIR}/${BINARY_NAME}"
+
   log "downloading binary from ${BINARY_URL}"
-  curl -fsSL "${BINARY_URL}" -o "${BINARY_PATH}"
-  chmod +x "${BINARY_PATH}"
+  curl -fsSL "${BINARY_URL}" -o "${DOWNLOADED_BINARY}"
+
+  # Povinné ověření integrity: SHA-256 checksum ze stejného release manifestu.
+  # Bez tohoto ověření by kompromitovaný/MITM download vedl k tichému spuštění
+  # neautorizovaného binárního souboru s root právy (viz release.yml — checksums.txt
+  # se generuje a podepisuje cosign při každém releasu).
+  log "downloading checksums manifest from ${CHECKSUMS_URL}"
+  curl -fsSL "${CHECKSUMS_URL}" -o "${DOWNLOAD_DIR}/checksums.txt"
+
+  EXPECTED_SHA256="$(grep -F "${BINARY_NAME}" "${DOWNLOAD_DIR}/checksums.txt" | awk '{print $1}' | head -1)"
+  if [ -z "${EXPECTED_SHA256}" ]; then
+    err "no checksum entry found for ${BINARY_NAME} in checksums.txt — refusing to install unverified binary"
+    exit 1
+  fi
+
+  ACTUAL_SHA256="$(sha256sum "${DOWNLOADED_BINARY}" | awk '{print $1}')"
+  if [ "${EXPECTED_SHA256}" != "${ACTUAL_SHA256}" ]; then
+    err "checksum mismatch for ${BINARY_NAME}: expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256} — refusing to install"
+    exit 1
+  fi
+  log "checksum verified: ${ACTUAL_SHA256}"
+
+  install -m 0755 "${DOWNLOADED_BINARY}" "${BINARY_PATH}"
 fi
 
 # --- konfigurace + systemd unit ----------------------------------------------

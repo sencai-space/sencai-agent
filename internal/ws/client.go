@@ -103,7 +103,10 @@ func (c *Client) Run(ctx context.Context) error {
 		return err
 	}
 
-	tlsCfg := c.buildTLSConfig()
+	tlsCfg, err := c.buildTLSConfig()
+	if err != nil {
+		return fmt.Errorf("build TLS config: %w", err)
+	}
 	dialer := &websocket.Dialer{
 		TLSClientConfig:  tlsCfg,
 		HandshakeTimeout: handshakeTimeout,
@@ -343,6 +346,19 @@ func (c *Client) handleExecuteRunbook(msg serverMsg) {
 		return
 	}
 
+	// SEC-192: deny-by-default — agent nesmí provést žádnou runbook akci,
+	// pokud nemá lokálně persistovanou grantovanou capability
+	// "runbook:execute" (nastavuje ji handleCapabilitiesUpdate po ověření
+	// proti whitelistu). Chrání i případ, kdy by gateway kanál byl
+	// kompromitován a poslal execute_runbook agentovi bez odpovídajícího
+	// grantu.
+	if !hasCapability(c.cfg.Capabilities, "runbook:execute") {
+		log.Printf("ws: execute_runbook: execution_id=%s denied — agent lacks runbook:execute capability",
+			msg.ExecutionID)
+		c.sendRunbookDenied(msg.ExecutionID, msg.Actions, msg.DryRun)
+		return
+	}
+
 	go func() {
 		log.Printf("ws: execute_runbook: execution_id=%s actions=%d dry_run=%v",
 			msg.ExecutionID, len(msg.Actions), msg.DryRun)
@@ -395,12 +411,59 @@ func (c *Client) handleExecuteRunbook(msg serverMsg) {
 	}()
 }
 
+// hasCapability vrátí true, pokud caps obsahuje item (přesná shoda).
+// Používá se pro deny-by-default ověření grantované capability (SEC-192)
+// před provedením citlivé server-push akce.
+func hasCapability(caps []string, item string) bool {
+	for _, c := range caps {
+		if c == item {
+			return true
+		}
+	}
+	return false
+}
+
+// sendRunbookDenied odešle runbook_result s chybou pro všechny akce, když
+// agent nemá grantovanou capability runbook:execute (SEC-192). Zajišťuje,
+// že gateway/Strapi dostane explicitní zamítnutí místo tichého zahození.
+func (c *Client) sendRunbookDenied(executionID string, actions []runbook.Action, dryRun bool) {
+	results := make([]runbook.Result, 0, len(actions))
+	for _, action := range actions {
+		results = append(results, runbook.Result{
+			ActionType: action.Type,
+			Success:    false,
+			Error:      "denied: agent lacks runbook:execute capability grant",
+			DryRun:     dryRun,
+		})
+	}
+	reply := runbookResultMsg{
+		Type:        "runbook_result",
+		ExecutionID: executionID,
+		Results:     results,
+		Success:     false,
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn == nil {
+		return
+	}
+	if err := c.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		log.Printf("ws: sendRunbookDenied: set write deadline: %v", err)
+		return
+	}
+	if err := c.conn.WriteJSON(reply); err != nil {
+		log.Printf("ws: sendRunbookDenied: send runbook_result failed: %v", err)
+	}
+}
+
 // buildTLSConfig sestaví TLS konfiguraci s mTLS klientským certifikátem.
 //
 // Po enrollmentu agent NESMÍ používat InsecureSkipVerify — důvěřuje CA
-// z CACertPath. Selže-li ovšem načtení CA, spadne zpět na InsecureSkipVerify
-// s varováním (aby fungoval dev), viz CLAUDE.md.
-func (c *Client) buildTLSConfig() *tls.Config {
+// z CACertPath. Selže-li načtení nebo parsování CA, konfigurace se
+// NEVYTVOŘÍ (fail-closed, SEC-193) — dřívější fallback na
+// InsecureSkipVerify=true umožňoval MITM na root command kanálu.
+func (c *Client) buildTLSConfig() (*tls.Config, error) {
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 
 	cert, err := tls.LoadX509KeyPair(c.cfg.CertPath, c.cfg.KeyPath)
@@ -412,19 +475,15 @@ func (c *Client) buildTLSConfig() *tls.Config {
 
 	caPEM, err := os.ReadFile(c.cfg.CACertPath)
 	if err != nil {
-		log.Printf("ws: WARNING failed to read CA cert (%v) — falling back to InsecureSkipVerify", err)
-		tlsCfg.InsecureSkipVerify = true
-		return tlsCfg
+		return nil, fmt.Errorf("read CA cert %q: %w", c.cfg.CACertPath, err)
 	}
 
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(caPEM) {
-		log.Printf("ws: WARNING CA cert %q contained no valid certificates — falling back to InsecureSkipVerify", c.cfg.CACertPath)
-		tlsCfg.InsecureSkipVerify = true
-		return tlsCfg
+		return nil, fmt.Errorf("CA cert %q contained no valid certificates", c.cfg.CACertPath)
 	}
 	tlsCfg.RootCAs = pool
-	return tlsCfg
+	return tlsCfg, nil
 }
 
 // deriveWSURL převede gateway HTTP(S) URL na ws(s):// a připojí /ws.
