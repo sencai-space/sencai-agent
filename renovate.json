@@ -1,0 +1,74 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":dependencyDashboard",
+    ":semanticCommits",
+    "group:monorepos"
+  ],
+  "schedule": ["after 6am before 9am every weekday"],
+  "timezone": "Europe/Prague",
+  "labels": ["deps", "renovate"],
+  "assignees": [],
+  "reviewers": [],
+  "prConcurrentLimit": 5,
+  "prHourlyLimit": 2,
+  "vulnerabilityAlerts": {
+    "labels": ["security", "deps"],
+    "automerge": false
+  },
+  "packageRules": [
+    {
+      "description": "Auto-merge patch updates (low risk)",
+      "matchUpdateTypes": ["patch"],
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": true
+    },
+    {
+      "description": "Auto-merge digest pinning",
+      "matchUpdateTypes": ["pin", "digest"],
+      "automerge": true
+    },
+    {
+      "description": "Minor updates — require review, no auto-merge",
+      "matchUpdateTypes": ["minor"],
+      "automerge": false
+    },
+    {
+      "description": "Major updates — manual only, grouped separately",
+      "matchUpdateTypes": ["major"],
+      "automerge": false,
+      "labels": ["deps", "breaking-change"]
+    },
+    {
+      "description": "Group Grafana observability stack (must be co-versioned)",
+      "matchPackageNames": ["grafana/loki", "grafana/promtail"],
+      "matchDatasources": ["docker"],
+      "groupName": "grafana-loki-stack"
+    },
+    {
+      "description": "Docker infrastructure images — require manual review",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": [
+        "mysql",
+        "postgres",
+        "quay.io/keycloak/keycloak",
+        "rabbitmq"
+      ],
+      "automerge": false,
+      "labels": ["deps", "infra"]
+    },
+    {
+      "description": "Pin Docker digests disabled (tags are sufficient for this project)",
+      "matchDatasources": ["docker"],
+      "pinDigests": false
+    }
+  ],
+  "docker": {
+    "enabled": true
+  },
+  "gomod": {
+    "enabled": true
+  }
+}
