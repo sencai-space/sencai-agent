@@ -8,6 +8,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed
+
+- **Enroll bootstrap no longer blindly trusts the gateway TLS certificate.** `cmd/enroll.go`'s TOFU (trust-on-first-use) HTTP client previously set `InsecureSkipVerify: true` unconditionally on every `sencai-agent enroll` invocation, with no gate — an on-path attacker during the enrollment window could impersonate `agent-gateway`, steal the one-time enrollment token, and/or return a malicious `ca_cert` that the agent would then trust for its entire lifetime (`internal/ws/client.go` `RootCAs`). `enroll` now requires either `--gateway-fingerprint <sha256>` (pins the connection to an expected certificate fingerprint via `VerifyPeerCertificate`, obtained out-of-band alongside the enrollment token — preferred) or an explicit `--insecure-tofu` opt-in (prints a loud stderr warning); without one of the two, `enroll` refuses to run. Successful enrollment now also prints the observed gateway certificate fingerprint for post-hoc audit. `install.sh` gained a matching optional `SENCAI_GATEWAY_FINGERPRINT` env var, falling back to `--insecure-tofu` with a warning when unset.
+
 ### Added
 
 - **Renovate + `govulncheck` (F4.SECOPS.03).** New `renovate.json` (`gomod` + `docker` managers enabled) — this Go module was previously relying purely on manual/agent-driven dependency updates. `.github/workflows/ci.yml` gains a `govulncheck` step (pinned to `v1.1.4` — the last release still compatible with the repo's pinned Go 1.22 toolchain; `@latest` now requires Go >= 1.25), `continue-on-error: true` for now.

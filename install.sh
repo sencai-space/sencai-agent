@@ -31,8 +31,17 @@ Required environment variables:
   SENCAI_TOKEN         one-time enrollment token
                        (alias: SENCAI_ENROLLMENT_TOKEN)
 
+Optional environment variables:
+  SENCAI_GATEWAY_FINGERPRINT   SHA-256 fingerprint of the gateway's TLS certificate
+                               (obtained out-of-band, e.g. alongside the enrollment
+                               token). Pins the trust-on-first-use enrollment
+                               connection against MITM. If not set, enrollment falls
+                               back to --insecure-tofu (no certificate verification)
+                               and prints a warning.
+
 Example:
-  SENCAI_GATEWAY_URL=https://agent-gateway:4400 SENCAI_TOKEN=xxx ./install.sh
+  SENCAI_GATEWAY_URL=https://agent-gateway:4400 SENCAI_TOKEN=xxx \
+    SENCAI_GATEWAY_FINGERPRINT=<sha256> ./install.sh
 EOF
 }
 
@@ -48,6 +57,7 @@ fi
 # Token: akceptuj SENCAI_TOKEN nebo alias SENCAI_ENROLLMENT_TOKEN.
 SENCAI_TOKEN="${SENCAI_TOKEN:-${SENCAI_ENROLLMENT_TOKEN:-}}"
 SENCAI_GATEWAY_URL="${SENCAI_GATEWAY_URL:-}"
+SENCAI_GATEWAY_FINGERPRINT="${SENCAI_GATEWAY_FINGERPRINT:-}"
 
 if [ -z "${SENCAI_GATEWAY_URL}" ] || [ -z "${SENCAI_TOKEN}" ]; then
   err "missing required environment variables"
@@ -159,7 +169,16 @@ fi
 # --- enrollment --------------------------------------------------------------
 
 log "enrolling with gateway ${SENCAI_GATEWAY_URL}"
-"${BINARY_PATH}" enroll --gateway "${SENCAI_GATEWAY_URL}" --token "${SENCAI_TOKEN}"
+ENROLL_ARGS=(enroll --gateway "${SENCAI_GATEWAY_URL}" --token "${SENCAI_TOKEN}")
+if [ -n "${SENCAI_GATEWAY_FINGERPRINT}" ]; then
+  ENROLL_ARGS+=(--gateway-fingerprint "${SENCAI_GATEWAY_FINGERPRINT}")
+else
+  log "WARNING: SENCAI_GATEWAY_FINGERPRINT not set — enrolling with --insecure-tofu " \
+      "(no certificate verification; vulnerable to MITM during this enrollment). " \
+      "Set SENCAI_GATEWAY_FINGERPRINT to pin the gateway certificate instead."
+  ENROLL_ARGS+=(--insecure-tofu)
+fi
+"${BINARY_PATH}" "${ENROLL_ARGS[@]}"
 
 # --- spuštění služby ---------------------------------------------------------
 

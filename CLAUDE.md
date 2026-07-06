@@ -212,10 +212,17 @@ Certy v `/etc/sencai-agent/certs/` (adresář `0700`, `key.pem` `0600`).
   volání; první vzorek po startu procesu nemá s čím porovnat. Je to očekávané,
   další heartbeaty už mají reálnou hodnotu.
 - **Trust-on-first-use jen pro enroll** — gateway při prvním kontaktu používá
-  self-signed server cert a teprve v odpovědi pošle CA. Proto `enroll` volá
-  `/enroll` s `InsecureSkipVerify=true`. **Po enrollmentu** klient (`start`)
-  ověřuje server proti `ca.pem` (RootCAs) a `InsecureSkipVerify` nepoužívá —
-  výjimkou je dev fallback, když se CA nepodaří načíst (zaloguje varování).
+  self-signed server cert a teprve v odpovědi pošle CA. `enroll` proto nemůže
+  ověřit server proti systémovým CA, ale NESMÍ to řešit bezpodmínečným
+  `InsecureSkipVerify` (dřívější stav — MITM během enroll okna mohl ukrást
+  token i podstrčit vlastní CA, kterému by agent trvale důvěřoval) — vyžaduje
+  buď `--gateway-fingerprint <sha256>` (pinuje TOFU spojení proti MITM přes
+  `VerifyPeerCertificate`, preferováno) nebo explicitní `--insecure-tofu`
+  opt-in s hlasitým stderr varováním; bez jednoho z nich `enroll` selže
+  hned na startu (`cmd/enroll.go`). **Po enrollmentu** klient (`start`)
+  ověřuje server proti `ca.pem` (RootCAs) a `InsecureSkipVerify` nepoužívá
+  vůbec — selže-li načtení/parsování CA, spojení se fail-closed nevytvoří
+  (SEC-193, `internal/ws/client.go buildTLSConfig`).
 - **Běh jako root** — gopsutil potřebuje root pro systémové metriky; systemd
   unit běží jako `root` s `CAP_NET_ADMIN` (pro budoucí síťové schopnosti) a
   `ReadWritePaths=/etc/sencai-agent`.
