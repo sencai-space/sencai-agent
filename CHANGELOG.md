@@ -8,6 +8,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed
+
+- **Enroll bootstrap no longer blindly trusts the gateway TLS certificate.** `cmd/enroll.go`'s TOFU (trust-on-first-use) HTTP client previously set `InsecureSkipVerify: true` unconditionally on every `sencai-agent enroll` invocation, with no gate — an on-path attacker during the enrollment window could impersonate `agent-gateway`, steal the one-time enrollment token, and/or return a malicious `ca_cert` that the agent would then trust for its entire lifetime (`internal/ws/client.go` `RootCAs`). `enroll` now requires either `--gateway-fingerprint <sha256>` (pins the connection to an expected certificate fingerprint via `VerifyPeerCertificate`, obtained out-of-band alongside the enrollment token — preferred) or an explicit `--insecure-tofu` opt-in (prints a loud stderr warning); without one of the two, `enroll` refuses to run. Successful enrollment now also prints the observed gateway certificate fingerprint for post-hoc audit. `install.sh` gained a matching optional `SENCAI_GATEWAY_FINGERPRINT` env var, falling back to `--insecure-tofu` with a warning when unset.
+
 ### Added
 
 - **Lynis CIS hardening scan with daily goroutine (F2.AGT.06 + F2.S.02).** New package `internal/cis` with `Run()` (checks Lynis availability via `exec.LookPath`, invokes `lynis audit system --quiet --no-log --no-colors --cronjob`, parses hardening score, test count, warnings, and suggestions from stdout) and `parseLynisOutput()` / `parseFindings()` helpers. `ScanResult` carries `HardeningScore` (0–100), `TotalTests`, `WarningCount`, `SuggestionCount`, and slices of `Finding{ID, Message}`. The `start` command launches a fourth background goroutine that exits early when Lynis is not installed, waits 15 minutes after startup (giving patch+inventory scans a head start), then runs a CIS scan every 24 hours.

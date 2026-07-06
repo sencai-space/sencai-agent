@@ -70,9 +70,17 @@ binárním fallbackem popsaným níže.
 After installation via deb/rpm, enroll the agent and start the service:
 
 ```bash
-sencai-agent enroll --gateway https://agent-gateway:4400 --token <token>
+sencai-agent enroll --gateway https://agent-gateway:4400 --token <token> \
+  --gateway-fingerprint <sha256-obtained-out-of-band>
 systemctl start sencai-agent
 ```
+
+`enroll` requires either `--gateway-fingerprint` (preferred — pins the TOFU
+connection to a SHA-256 fingerprint of the gateway's TLS certificate,
+obtained out-of-band from whoever issued the enrollment token) or the
+explicit `--insecure-tofu` opt-in (no certificate verification at all —
+vulnerable to MITM during the enrollment window). See [How it
+works](#how-it-works).
 
 ---
 
@@ -94,6 +102,7 @@ Environment variables:
 |----------|----------|-------------|
 | `SENCAI_GATEWAY_URL` | yes | agent-gateway URL, e.g. `https://agent-gateway:4400` |
 | `SENCAI_TOKEN` | yes | one-time enrollment token (alias: `SENCAI_ENROLLMENT_TOKEN`) |
+| `SENCAI_GATEWAY_FINGERPRINT` | no | SHA-256 fingerprint of the gateway's TLS cert — pins TOFU enrollment against MITM; if omitted the installer falls back to `--insecure-tofu` (unverified) and prints a warning |
 | `BINARY_URL` | no | override the release binary URL (placeholder by default) |
 
 ---
@@ -102,7 +111,9 @@ Environment variables:
 
 ```bash
 # 1) Enroll — exchange the token for an mTLS client cert
-sencai-agent enroll --gateway https://agent-gateway:4400 --token <token>
+#    (requires --gateway-fingerprint <sha256> OR the explicit --insecure-tofu opt-in)
+sencai-agent enroll --gateway https://agent-gateway:4400 --token <token> \
+  --gateway-fingerprint <sha256-obtained-out-of-band>
 
 # 2) Start — connect, heartbeat (30s), background scans, handle server pushes
 sencai-agent start
@@ -265,7 +276,11 @@ The service runs as `root` (required for host-level metrics) with
 - **Enroll** POSTs `{enrollment_token, hostname, os, arch, version}` to
   `<gateway>/enroll`. The first contact uses trust-on-first-use (the gateway's
   self-signed cert), and the response delivers the CA the agent trusts from then
-  on.
+  on. Because the TOFU connection has no CA to verify against yet, `enroll`
+  requires either `--gateway-fingerprint <sha256>` (pins the connection to an
+  expected certificate fingerprint, obtained out-of-band — preferred) or the
+  explicit `--insecure-tofu` opt-in; without one of the two, `enroll` refuses
+  to run rather than silently trusting whatever certificate is presented.
 - **Heartbeat** every 30s carries `cpu_percent`, `memory_used_bytes`,
   `disk_used_bytes` collected via gopsutil.
 - **Background scans** (patch, inventory, CIS, log shipping — see
@@ -287,7 +302,8 @@ content-type. See [`CLAUDE.md`](./CLAUDE.md) for full architecture details.
 ## Security / Supply-chain
 
 - **mTLS** — po enrollmentu agent ověřuje gateway proti CA vydané při
-  enrollmentu (žádné trust-on-first-use kromě prvního `/enroll` volání).
+  enrollmentu (žádné trust-on-first-use kromě prvního `/enroll` volání, a i
+  to jen s pinovaným fingerprintem nebo explicitním `--insecure-tofu`).
 - **Deny-by-default capability whitelist** (`internal/whitelist`) — každá
   schopnost přiznaná serverem (i runbook akce) musí být explicitně
   whitelistovaná v binárce, jinak je zahozena.

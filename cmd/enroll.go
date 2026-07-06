@@ -2,7 +2,10 @@ package cmd
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,8 +22,10 @@ import (
 )
 
 var (
-	enrollGateway string
-	enrollToken   string
+	enrollGateway            string
+	enrollToken              string
+	enrollGatewayFingerprint string
+	enrollInsecureTOFU       bool
 )
 
 var enrollCmd = &cobra.Command{
@@ -33,8 +38,24 @@ var enrollCmd = &cobra.Command{
 func init() {
 	enrollCmd.Flags().StringVar(&enrollGateway, "gateway", "", "URL agent-gateway (např. https://agent-gateway:4400)")
 	enrollCmd.Flags().StringVar(&enrollToken, "token", "", "jednorázový enrollment token")
+	enrollCmd.Flags().StringVar(&enrollGatewayFingerprint, "gateway-fingerprint", "",
+		"očekávaný SHA-256 fingerprint TLS certifikátu gateway (hex, s ':' nebo bez), předaný mimo tento kanál "+
+			"(operátorem spolu s enrollment tokenem) — pinuje TOFU spojení proti MITM")
+	enrollCmd.Flags().BoolVar(&enrollInsecureTOFU, "insecure-tofu", false,
+		"povolí trust-on-first-use BEZ ověření fingerprintu gateway certifikátu (NEBEZPEČNÉ — zranitelné vůči "+
+			"MITM během enrollmentu); vyžadováno, pokud není zadán --gateway-fingerprint")
 	_ = enrollCmd.MarkFlagRequired("gateway")
 	_ = enrollCmd.MarkFlagRequired("token")
+}
+
+// normalizeFingerprint sjednotí zápis SHA-256 fingerprintu na prostý
+// lowercase hex bez oddělovačů — přijímá "sha256:AA:BB:...", "aa:bb:...",
+// i souvislý hex.
+func normalizeFingerprint(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "sha256:")
+	s = strings.NewReplacer(":", "", " ", "").Replace(s)
+	return s
 }
 
 // enrollRequest je tělo POST /enroll.
@@ -76,14 +97,55 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 	endpoint := strings.TrimRight(enrollGateway, "/") + "/enroll"
 
 	// Trust-on-first-use (TOFU): gateway při prvním kontaktu používá
-	// self-signed server certifikát a teprve v odpovědi pošle CA, které má
-	// agent napříště důvěřovat. Proto JEN pro tento enroll call vypínáme
-	// ověření serverového certifikátu. Po enrollmentu už klient používá
-	// RootCAs z ca.pem (viz internal/ws/client.go).
+	// self-signed server certifikát, takže standardní ověření proti systémovým
+	// CA nemá s čím porovnat. To ale neznamená bezpodmínečné InsecureSkipVerify
+	// bez náhrady — MITM v tomto okně by ukradl enrollment token a/nebo
+	// podstrčil vlastní CA, které by agent důvěřoval po zbytek životnosti
+	// (viz ca_cert v odpovědi + internal/ws/client.go RootCAs).
+	//
+	// Proto vyžadujeme jedno z:
+	//   --gateway-fingerprint  pinuje spojení na očekávaný SHA-256 fingerprint
+	//                          certifikátu gateway (preferováno — fingerprint
+	//                          předá operátor mimo tento kanál spolu s tokenem)
+	//   --insecure-tofu        explicitní opt-in do neověřeného TOFU, pokud
+	//                          fingerprint není k dispozici
+	expectedFingerprint := normalizeFingerprint(enrollGatewayFingerprint)
+	if expectedFingerprint != "" {
+		if len(expectedFingerprint) != sha256.Size*2 {
+			return fmt.Errorf("invalid --gateway-fingerprint %q: expected 64 hex characters (SHA-256)", enrollGatewayFingerprint)
+		}
+		if _, err := hex.DecodeString(expectedFingerprint); err != nil {
+			return fmt.Errorf("invalid --gateway-fingerprint %q: %w", enrollGatewayFingerprint, err)
+		}
+	} else if !enrollInsecureTOFU {
+		return fmt.Errorf("refusing to enroll without gateway certificate verification: pass " +
+			"--gateway-fingerprint <sha256> (preferred — obtained out-of-band from whoever issued the " +
+			"enrollment token) or explicitly accept the MITM risk with --insecure-tofu")
+	} else {
+		fmt.Fprintln(os.Stderr, "WARNING: enrolling with --insecure-tofu — the gateway TLS certificate will "+
+			"NOT be verified. Anyone able to intercept this connection can steal the enrollment token and/or "+
+			"supply a malicious CA that this agent will trust for its entire lifetime. Prefer --gateway-fingerprint.")
+	}
+
+	var observedFingerprint string
 	client := &http.Client{
 		Timeout: 30 * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // bootstrap TOFU pro enroll
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: true, //nolint:gosec // TOFU bootstrap; pinned/gated via VerifyPeerCertificate below
+				VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+					if len(rawCerts) == 0 {
+						return fmt.Errorf("gateway presented no TLS certificate")
+					}
+					sum := sha256.Sum256(rawCerts[0])
+					observedFingerprint = hex.EncodeToString(sum[:])
+					if expectedFingerprint != "" && observedFingerprint != expectedFingerprint {
+						return fmt.Errorf("gateway certificate fingerprint mismatch: expected %s, got %s — "+
+							"possible MITM, refusing to enroll", expectedFingerprint, observedFingerprint)
+					}
+					return nil
+				},
+			},
 		},
 	}
 
@@ -151,10 +213,11 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 	}
 
 	fmt.Printf("Enrollment successful.\n")
-	fmt.Printf("  agent_id:     %s\n", er.AgentID)
-	fmt.Printf("  gateway:      %s\n", enrollGateway)
-	fmt.Printf("  capabilities: %s\n", strings.Join(er.Capabilities, ", "))
-	fmt.Printf("  config:       %s\n", configPath)
+	fmt.Printf("  agent_id:               %s\n", er.AgentID)
+	fmt.Printf("  gateway:                %s\n", enrollGateway)
+	fmt.Printf("  gateway_cert_fingerprint: sha256:%s\n", observedFingerprint)
+	fmt.Printf("  capabilities:           %s\n", strings.Join(er.Capabilities, ", "))
+	fmt.Printf("  config:                 %s\n", configPath)
 	fmt.Printf("\nStart the agent with: sencai-agent start\n")
 	return nil
 }
