@@ -10,6 +10,9 @@ on:
         required: false
         default: '0.0.0-dev'
 
+permissions:
+  contents: write
+
 jobs:
   build-and-package:
     name: Package ${{ matrix.os }}-${{ matrix.arch }}
