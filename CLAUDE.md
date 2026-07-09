@@ -65,17 +65,24 @@ cmd/
   status.go                   # config + x509 expiry + TCP dial reachability
   update.go                   # sencai-agent update — ring-based signed self-update
 internal/
+  cis/                         # Lynis CIS hardening scan (F2.AGT.06)
   config/config.go            # Load/Save YAML, ConfigDir, DataDir
   inventory/                  # software inventory + EOL detection (F2.AGT.05)
+  logshipper/                  # log shipping do Loki s PII redakcí (F2.AGT.03)
   metrics/collector.go        # gopsutil sběr (cpu/mem/disk/host)
   patch/                      # patch scan + apply + maintenance window (F2.AGT.04)
   pushgateway/                # Prometheus Pushgateway push klient (F2.AGT.02)
+  runbook/                     # alert-triggered runbook executor (F2.AGT.07)
   update/updater.go           # self-update: VerifyChecksum, AtomicReplace, Rollback, RingAssignment
   whitelist/whitelist.go      # deny-by-default capability whitelist (F2.FLEET.01)
   ws/client.go                # WSS+mTLS klient, heartbeat, reconnect, revoke, whitelist-gated caps
 .github/
   workflows/ci.yml            # PR build: go build + vet + test
   workflows/release.yml       # Release: cross-compile + cosign keyless signing + SBOM + GHCR push
+  workflows/package.yml       # deb/rpm balíčky přes nfpm + GPG signing (F2.FLEET.02)
+nfpm.yaml                     # nfpm konfigurace pro .deb/.rpm balíčky
+scripts/postinstall.sh        # deb/rpm postinstall — systemctl enable
+scripts/preremove.sh          # deb/rpm preremove — systemctl stop
 systemd/sencai-agent.service  # systemd unit (root, CAP_NET_ADMIN)
 install.sh                    # root installer (curl|bash)
 Dockerfile                    # multi-stage → scratch
@@ -138,6 +145,7 @@ patch_management:scan, patch_management:apply
 inventory:scan
 log_shipping:system, log_shipping:app
 agent:update, agent:status
+runbook:execute
 ```
 
 Vše ostatní je implicitně odmítnuto. Rozšíření whitelist vyžaduje security review.
@@ -200,6 +208,13 @@ key_path: /etc/sencai-agent/certs/key.pem
 ca_cert_path: /etc/sencai-agent/certs/ca.pem
 capabilities:
   - monitor
+log_shipping_enabled: false
+loki_url: ""
+log_file_patterns:
+  - /var/log/syslog
+  - /var/log/messages
+  - /var/log/*.log
+org_id: ""
 ```
 
 Certy v `/etc/sencai-agent/certs/` (adresář `0700`, `key.pem` `0600`).
