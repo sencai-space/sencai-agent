@@ -9,6 +9,7 @@
 package runbook
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os/exec"
@@ -32,6 +33,13 @@ const approvedScriptDir = "/etc/sencai-agent/scripts/"
 
 // rateLimitMax je maximální počet spuštění dané akce za hodinu.
 const rateLimitMax = 5
+
+// actionTimeout je maximální doba běhu jedné runbook akce (subprocess).
+// Zabraňuje hung subprocesu (např. systemctl na jednotce s blokujícím
+// ExecStop, find na zaseknutém síťovém mountu, nebo run_approved_script
+// skriptu, který sám visí) navěky blokovat goroutinu spuštěnou pro
+// execute_runbook zprávu.
+const actionTimeout = 5 * time.Minute
 
 // Action je jedna akce v runbooku.
 type Action struct {
@@ -79,9 +87,12 @@ func checkRateLimit(actionType string) error {
 	return nil
 }
 
-// Execute spustí jednu runbook akci.
+// Execute spustí jednu runbook akci. ctx ohraničuje celkovou dobu běhu
+// (např. zrušení při odpojení ws relace) a je navíc svázán s actionTimeout
+// pro každý spuštěný subprocess, aby hung subprocess nezablokoval volající
+// goroutinu navěky.
 // Nikdy nepaniká — všechny chyby jsou zachyceny v Result.
-func Execute(action Action, dryRun bool) (res Result) {
+func Execute(ctx context.Context, action Action, dryRun bool) (res Result) {
 	res.ActionType = action.Type
 	res.DryRun = dryRun
 
@@ -110,13 +121,13 @@ func Execute(action Action, dryRun bool) (res Result) {
 
 	switch action.Type {
 	case "restart_service":
-		res = execRestartService(action.Params, dryRun)
+		res = execRestartService(ctx, action.Params, dryRun)
 	case "clear_disk_space":
-		res = execClearDiskSpace(action.Params, dryRun)
+		res = execClearDiskSpace(ctx, action.Params, dryRun)
 	case "kill_process":
-		res = execKillProcess(action.Params, dryRun)
+		res = execKillProcess(ctx, action.Params, dryRun)
 	case "run_approved_script":
-		res = execApprovedScript(action.Params, dryRun)
+		res = execApprovedScript(ctx, action.Params, dryRun)
 	default:
 		res.Success = false
 		res.Error = fmt.Sprintf("unhandled action type: %q", action.Type)
@@ -128,7 +139,7 @@ func Execute(action Action, dryRun bool) (res Result) {
 }
 
 // execRestartService provede `systemctl restart <service_name>`.
-func execRestartService(params map[string]string, dryRun bool) Result {
+func execRestartService(ctx context.Context, params map[string]string, dryRun bool) Result {
 	svc := strings.TrimSpace(params["service_name"])
 	if svc == "" {
 		return Result{Success: false, Error: "params.service_name is required"}
@@ -143,8 +154,11 @@ func execRestartService(params map[string]string, dryRun bool) Result {
 		return Result{Success: true, Output: fmt.Sprintf("[dry-run] would execute: %s", cmd)}
 	}
 
+	actionCtx, cancel := context.WithTimeout(ctx, actionTimeout)
+	defer cancel()
+
 	log.Printf("runbook: restart_service: %s", svc)
-	out, err := exec.Command("systemctl", "restart", svc).CombinedOutput()
+	out, err := exec.CommandContext(actionCtx, "systemctl", "restart", svc).CombinedOutput()
 	if err != nil {
 		return Result{Success: false, Output: string(out), Error: err.Error()}
 	}
@@ -152,7 +166,7 @@ func execRestartService(params map[string]string, dryRun bool) Result {
 }
 
 // execClearDiskSpace provede `find <path> -type f -mtime +<days> -delete`.
-func execClearDiskSpace(params map[string]string, dryRun bool) Result {
+func execClearDiskSpace(ctx context.Context, params map[string]string, dryRun bool) Result {
 	path := strings.TrimSpace(params["path"])
 	if path == "" {
 		return Result{Success: false, Error: "params.path is required"}
@@ -168,10 +182,14 @@ func execClearDiskSpace(params map[string]string, dryRun bool) Result {
 
 	args := []string{path, "-type", "f", "-mtime", "+" + days, "-delete"}
 	cmd := fmt.Sprintf("find %s", strings.Join(args, " "))
+
+	actionCtx, cancel := context.WithTimeout(ctx, actionTimeout)
+	defer cancel()
+
 	if dryRun {
 		// V dry-run použij find bez -delete a vrať co by bylo smazáno.
 		dryArgs := []string{path, "-type", "f", "-mtime", "+" + days}
-		out, err := exec.Command("find", dryArgs...).CombinedOutput()
+		out, err := exec.CommandContext(actionCtx, "find", dryArgs...).CombinedOutput()
 		if err != nil {
 			return Result{Success: false, Output: string(out), Error: fmt.Sprintf("[dry-run] find failed: %s", err)}
 		}
@@ -179,7 +197,7 @@ func execClearDiskSpace(params map[string]string, dryRun bool) Result {
 	}
 
 	log.Printf("runbook: clear_disk_space: path=%s older_than_days=%s", path, days)
-	out, err := exec.Command("find", args...).CombinedOutput()
+	out, err := exec.CommandContext(actionCtx, "find", args...).CombinedOutput()
 	if err != nil {
 		return Result{Success: false, Output: string(out), Error: err.Error()}
 	}
@@ -187,15 +205,18 @@ func execClearDiskSpace(params map[string]string, dryRun bool) Result {
 }
 
 // execKillProcess provede `pkill -f <pattern>`.
-func execKillProcess(params map[string]string, dryRun bool) Result {
+func execKillProcess(ctx context.Context, params map[string]string, dryRun bool) Result {
 	pattern := strings.TrimSpace(params["pattern"])
 	if pattern == "" {
 		return Result{Success: false, Error: "params.pattern is required"}
 	}
 
+	actionCtx, cancel := context.WithTimeout(ctx, actionTimeout)
+	defer cancel()
+
 	if dryRun {
 		// pgrep v dry-run ukáže co by bylo zabito
-		out, err := exec.Command("pgrep", "-f", "-l", pattern).CombinedOutput()
+		out, err := exec.CommandContext(actionCtx, "pgrep", "-f", "-l", pattern).CombinedOutput()
 		if err != nil {
 			// exit 1 z pgrep = žádné procesy — to není chyba v dry-run
 			return Result{Success: true, Output: fmt.Sprintf("[dry-run] no matching processes for %q: %s", pattern, strings.TrimSpace(string(out)))}
@@ -204,7 +225,7 @@ func execKillProcess(params map[string]string, dryRun bool) Result {
 	}
 
 	log.Printf("runbook: kill_process: pattern=%q", pattern)
-	out, err := exec.Command("pkill", "-f", pattern).CombinedOutput()
+	out, err := exec.CommandContext(actionCtx, "pkill", "-f", pattern).CombinedOutput()
 	if err != nil {
 		// pkill exit 1 = žádné procesy nenalezeny (ne chyba spuštění)
 		exitErr, ok := err.(*exec.ExitError)
@@ -218,7 +239,7 @@ func execKillProcess(params map[string]string, dryRun bool) Result {
 
 // execApprovedScript spustí skript z /etc/sencai-agent/scripts/.
 // Skript musí existovat jako absolutní cesta v approvedScriptDir.
-func execApprovedScript(params map[string]string, dryRun bool) Result {
+func execApprovedScript(ctx context.Context, params map[string]string, dryRun bool) Result {
 	script := strings.TrimSpace(params["script"])
 	if script == "" {
 		return Result{Success: false, Error: "params.script is required"}
@@ -239,8 +260,11 @@ func execApprovedScript(params map[string]string, dryRun bool) Result {
 		return Result{Success: true, Output: fmt.Sprintf("[dry-run] would execute: %s", script)}
 	}
 
+	actionCtx, cancel := context.WithTimeout(ctx, actionTimeout)
+	defer cancel()
+
 	log.Printf("runbook: run_approved_script: %s", script)
-	out, err := exec.Command(script).CombinedOutput()
+	out, err := exec.CommandContext(actionCtx, script).CombinedOutput()
 	if err != nil {
 		return Result{Success: false, Output: string(out), Error: err.Error()}
 	}

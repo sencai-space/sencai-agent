@@ -286,7 +286,7 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 			c.handleRevoke(msg.Reason)
 			return errRevoked
 		case "execute_runbook":
-			c.handleExecuteRunbook(msg)
+			c.handleExecuteRunbook(ctx, msg)
 		default:
 			log.Printf("ws: ignoring unknown message type %q", msg.Type)
 		}
@@ -339,8 +339,12 @@ func (c *Client) handleRevoke(reason string) {
 //  2. Zavolá runbook.Execute(action, dryRun).
 //
 // Po provedení všech akcí odešle runbook_result zprávu zpět na gateway.
-// Zpracování probíhá v goroutině, aby neblokoval read-loop.
-func (c *Client) handleExecuteRunbook(msg serverMsg) {
+// Zpracování probíhá v goroutině, aby neblokoval read-loop; ctx je relační
+// kontext (sessCtx z runOnce) — zrušení při odpojení/výpadku spojení tedy
+// zastaví i rozpracované akce namísto toho, aby goroutina zůstala viset
+// navěky (runbook.Execute navíc ohraničí každý subprocess vlastním
+// actionTimeout, viz internal/runbook/executor.go).
+func (c *Client) handleExecuteRunbook(ctx context.Context, msg serverMsg) {
 	if msg.ExecutionID == "" {
 		log.Printf("ws: execute_runbook: missing execution_id, ignoring")
 		return
@@ -380,7 +384,7 @@ func (c *Client) handleExecuteRunbook(msg serverMsg) {
 				continue
 			}
 
-			r := runbook.Execute(action, msg.DryRun)
+			r := runbook.Execute(ctx, action, msg.DryRun)
 			results = append(results, r)
 			if !r.Success {
 				allSuccess = false
@@ -460,18 +464,19 @@ func (c *Client) sendRunbookDenied(executionID string, actions []runbook.Action,
 // buildTLSConfig sestaví TLS konfiguraci s mTLS klientským certifikátem.
 //
 // Po enrollmentu agent NESMÍ používat InsecureSkipVerify — důvěřuje CA
-// z CACertPath. Selže-li načtení nebo parsování CA, konfigurace se
-// NEVYTVOŘÍ (fail-closed, SEC-193) — dřívější fallback na
-// InsecureSkipVerify=true umožňoval MITM na root command kanálu.
+// z CACertPath. Selže-li načtení nebo parsování CA nebo klientského
+// certifikátu/klíče, konfigurace se NEVYTVOŘÍ (fail-closed, SEC-193/SEC-194)
+// — dřívější fallback na InsecureSkipVerify=true umožňoval MITM na root
+// command kanálu a dřívější fallback na chybějící klientský certifikát
+// umožňoval navázat spojení bez mTLS autentizace vůbec.
 func (c *Client) buildTLSConfig() (*tls.Config, error) {
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 
 	cert, err := tls.LoadX509KeyPair(c.cfg.CertPath, c.cfg.KeyPath)
 	if err != nil {
-		log.Printf("ws: WARNING failed to load client cert/key (%v) — proceeding without mTLS", err)
-	} else {
-		tlsCfg.Certificates = []tls.Certificate{cert}
+		return nil, fmt.Errorf("load client cert/key: %w", err)
 	}
+	tlsCfg.Certificates = []tls.Certificate{cert}
 
 	caPEM, err := os.ReadFile(c.cfg.CACertPath)
 	if err != nil {
