@@ -236,8 +236,10 @@ Certy v `/etc/sencai-agent/certs/` (adresář `0700`, `key.pem` `0600`).
   opt-in s hlasitým stderr varováním; bez jednoho z nich `enroll` selže
   hned na startu (`cmd/enroll.go`). **Po enrollmentu** klient (`start`)
   ověřuje server proti `ca.pem` (RootCAs) a `InsecureSkipVerify` nepoužívá
-  vůbec — selže-li načtení/parsování CA, spojení se fail-closed nevytvoří
-  (SEC-193, `internal/ws/client.go buildTLSConfig`).
+  vůbec — selže-li načtení/parsování CA **nebo klientského certifikátu/klíče**,
+  spojení se fail-closed nevytvoří (SEC-193/SEC-194, `internal/ws/client.go
+  buildTLSConfig`) — dřívější stav u klientského certifikátu jen logoval
+  varování a pokračoval bez mTLS (tichý downgrade na neautentizované spojení).
 - **Běh jako root** — gopsutil potřebuje root pro systémové metriky; systemd
   unit běží jako `root` s `CAP_NET_ADMIN` (pro budoucí síťové schopnosti) a
   `ReadWritePaths=/etc/sencai-agent`.
