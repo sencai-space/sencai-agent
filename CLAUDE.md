@@ -72,6 +72,7 @@ internal/
   metrics/collector.go        # gopsutil sběr (cpu/mem/disk/host)
   patch/                      # patch scan + apply + maintenance window (F2.AGT.04)
   pushgateway/                # Prometheus Pushgateway push klient (F2.AGT.02)
+  quarantine/                 # síťová izolace TOHOTO hostitele — iptables OUTPUT DROP (F2.FLEET.08)
   runbook/                     # alert-triggered runbook executor (F2.AGT.07)
   update/updater.go           # self-update: VerifyChecksum, AtomicReplace, Rollback, RingAssignment
   whitelist/whitelist.go      # deny-by-default capability whitelist (F2.FLEET.01)
@@ -146,6 +147,8 @@ inventory:scan
 log_shipping:system, log_shipping:app
 agent:update, agent:status
 runbook:execute
+exec
+quarantine:isolate, quarantine:release
 ```
 
 Vše ostatní je implicitně odmítnuto. Rozšíření whitelist vyžaduje security review.
@@ -193,6 +196,60 @@ Odvolání:
 ```json
 { "type": "revoke", "reason": "customer_requested" }
 ```
+
+Vzdálený příkaz (F2.FLEET.07, `POST /dispatch-exec` na agent-gateway — přesný
+tvar, viz `handleDispatchExec` v `agent-gateway/internal/server/server.go`):
+
+```json
+{ "type": "exec", "command": "systemctl status nginx", "result_id": "...", "timeout_seconds": 30 }
+```
+
+Vyžaduje lokálně grantovanou capability `exec` (deny-by-default, viz výše) —
+bez ní agent odpoví `exec_result` se `status: "blocked"` a příkaz vůbec
+nespustí. `command` se dělí čistě na whitespace a spouští jako argv
+(`exec.CommandContext`), **nikdy** přes shell — uvozovky/escapování v
+`command` se tedy nechovají jako v shellu, jen se doslova rozdělí na
+whitespace.
+
+Síťová izolace (F2.FLEET.08) — **stav 2026-07-31: agent-gateway dnes
+tohle nikdy neodešle** (jeho `/bulk-action` whitelist akce `quarantine`/
+`quarantine_release` neobsahuje a `sencai-backend`'s `quarantine-event`
+handlery jsou záměrně nezapojené, viz `sencai-backend/internal/
+quarantineevent/types.go`'s WAVE-21 poznámka) — tvar níže je tedy
+návrh/kontrakt pro agenta, ne dnes ověřený provoz:
+
+```json
+{ "type": "quarantine", "reason": "manual_trigger" }
+{ "type": "quarantine_release", "reason": "operator_release" }
+```
+
+Vyžadují capability `quarantine:isolate` resp. `quarantine:release`
+(nezávislé grant — jedna neautorizuje druhou). Mechanismus izolace
+(iptables OUTPUT DROP + comment tag) je v `internal/quarantine` — běží
+na hostitele TOHOTO agenta, ne na agent-gateway (viz balíček doc
+comment).
+
+---
+
+### WS rámce (agent → gateway) — potvrzení/výsledky
+
+```json
+{ "type": "exec_result", "result_id": "...", "exit_code": 0, "stdout": "...", "stderr": "...", "duration_ms": 42, "status": "completed" }
+```
+
+`status` je jedno z `completed` (proces doběhl, exit_code může být
+nenulový), `failed` (nepodařilo se spustit / timeout), `blocked`
+(zamítnuto lokálním capability gatem).
+
+```json
+{ "type": "quarantine", "success": true }
+{ "type": "quarantine_release", "success": false, "error": "quarantine: iptables -S OUTPUT failed: ..." }
+```
+
+Potvrzení matchuje `Type` přijaté zprávy; `success`/`error` navíc oproti
+tomu, co agent-gateway's dnešní "quarantine echo" listener čte (jen `Type`)
+— forward-kompatibilní rozšíření, aby operátor nikdy nemohl zaměnit
+doručení zprávy za reálně provedenou izolaci.
 
 ---
 

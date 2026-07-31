@@ -36,6 +36,25 @@ var AllowedCommands = map[string]bool{
 	// Runbook execution (F2.AGT.07 — requires explicit capability grant).
 	"runbook:execute": true,
 
+	// Remote exec (F2.FLEET.07 — requires explicit capability grant).
+	// Gates agent-gateway's POST /dispatch-exec push ({"type":"exec",...}),
+	// which agent-gateway itself only dispatches after checking this exact
+	// capability string is granted (see agent-gateway's SEC-193 comment,
+	// containsCapability(caps, "exec")). Unlike "runbook:execute" (further
+	// restricted to a fixed set of action *types* in internal/runbook),
+	// there is no secondary command whitelist here — grant is intentionally
+	// coarse-grained (equivalent to root remote exec) and must be given out
+	// deliberately. Distinct from the "exec:arbitrary" placeholder name
+	// below, which was never wired to anything real and remains banned.
+	"exec": true,
+
+	// Fleet quarantine — network isolation of the agent's own host
+	// (F2.FLEET.08). Split into isolate/release so a grant of one does not
+	// implicitly authorize the other; releasing an isolated host can be as
+	// consequential as isolating it in the first place.
+	"quarantine:isolate": true,
+	"quarantine:release": true,
+
 	// Explicit denials (listed for documentation — the deny is implicit for
 	// anything not in AllowedCommands):
 	//   "exec:arbitrary" — NEVER allowed

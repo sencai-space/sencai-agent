@@ -6,6 +6,7 @@
 package ws
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -25,6 +26,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/config"
 	"github.com/sencai/sencai-agent/internal/metrics"
 	"github.com/sencai/sencai-agent/internal/pushgateway"
+	"github.com/sencai/sencai-agent/internal/quarantine"
 	"github.com/sencai/sencai-agent/internal/runbook"
 	"github.com/sencai/sencai-agent/internal/whitelist"
 )
@@ -76,13 +78,20 @@ type heartbeatMsg struct {
 
 // serverMsg je obálka pro server-push zprávy; pole se dekódují podle Type.
 type serverMsg struct {
-	Type         string           `json:"type"`
-	Capabilities []string         `json:"capabilities,omitempty"`
-	Reason       string           `json:"reason,omitempty"`
+	Type         string   `json:"type"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	Reason       string   `json:"reason,omitempty"`
 	// Pole pro execute_runbook (F2.AGT.07)
-	ExecutionID  string           `json:"execution_id,omitempty"`
-	Actions      []runbook.Action `json:"actions,omitempty"`
-	DryRun       bool             `json:"dry_run,omitempty"`
+	ExecutionID string           `json:"execution_id,omitempty"`
+	Actions     []runbook.Action `json:"actions,omitempty"`
+	DryRun      bool             `json:"dry_run,omitempty"`
+	// Pole pro exec (F2.FLEET.07) — přesný tvar, jaký odesílá
+	// agent-gateway's POST /dispatch-exec handler (handleDispatchExec,
+	// internal/server/server.go): {"type":"exec","command":...,
+	// "result_id":...,"timeout_seconds":...}.
+	Command        string `json:"command,omitempty"`
+	ResultID       string `json:"result_id,omitempty"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
 }
 
 // runbookResultMsg je zpráva odesílaná zpět na gateway po dokončení runbooku.
@@ -91,6 +100,34 @@ type runbookResultMsg struct {
 	ExecutionID string           `json:"execution_id"`
 	Results     []runbook.Result `json:"results"`
 	Success     bool             `json:"success"`
+}
+
+// execResultMsg je zpráva odesílaná zpět na gateway po dokončení vzdálené
+// exekuce (F2.FLEET.07). Tvar musí přesně odpovídat agent-gateway's
+// execResultMessage (internal/server/server.go), které gateway dál
+// přeposílá do sencai-backend beze změny pole (PostExecResultCallback).
+type execResultMsg struct {
+	Type       string `json:"type"`
+	ResultID   string `json:"result_id"`
+	ExitCode   int    `json:"exit_code"`
+	Stdout     string `json:"stdout"`
+	Stderr     string `json:"stderr"`
+	DurationMs int    `json:"duration_ms"`
+	Status     string `json:"status"` // completed | failed | blocked
+}
+
+// quarantineAckMsg je potvrzení odeslané zpět na gateway po zpracování
+// quarantine/quarantine_release server-push zprávy (F2.FLEET.08). Type je
+// vždy stejný jako přijatá zpráva ("quarantine" nebo "quarantine_release") —
+// odpovídá "echo" vzoru, který agent-gateway's bridge() read-loop už dnes
+// očekává (viz jeho komentář „Quarantine echo"), rozšířenému o Success/Error
+// tak, aby operátor nikdy nemohl zaměnit skutečnou izolaci hostitele za
+// pouhé doručení zprávy — viz tohoto souboru handleQuarantine/
+// handleQuarantineRelease.
+type quarantineAckMsg struct {
+	Type    string `json:"type"`
+	Success bool   `json:"success"`
+	Error   string `json:"error,omitempty"`
 }
 
 // Run spustí hlavní smyčku klienta a běží, dokud není zrušen kontext nebo
@@ -287,6 +324,12 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 			return errRevoked
 		case "execute_runbook":
 			c.handleExecuteRunbook(ctx, msg)
+		case "exec":
+			c.handleExec(ctx, msg)
+		case "quarantine":
+			c.handleQuarantine(msg.Reason)
+		case "quarantine_release":
+			c.handleQuarantineRelease(msg.Reason)
 		default:
 			log.Printf("ws: ignoring unknown message type %q", msg.Type)
 		}
@@ -413,6 +456,208 @@ func (c *Client) handleExecuteRunbook(ctx context.Context, msg serverMsg) {
 			log.Printf("ws: execute_runbook: send runbook_result failed: %v", err)
 		}
 	}()
+}
+
+// Bounds for the timeout_seconds field of an "exec" server-push message.
+// defaultExecTimeout matches agent-gateway's own default (handleDispatchExec
+// falls back to 30s when timeout_seconds <= 0); maxExecTimeout is an agent-
+// side hard cap so a buggy/malicious caller cannot pin a subprocess (and the
+// goroutine that owns it) open indefinitely.
+const (
+	defaultExecTimeout = 30 * time.Second
+	maxExecTimeout     = 15 * time.Minute
+)
+
+// handleExec zpracuje server-push zprávu exec (F2.FLEET.07) — vzdálené
+// spuštění jednoho příkazu, dispatchované z agent-gateway's POST
+// /dispatch-exec.
+//
+// Defense in depth (SEC-193 na gateway straně, zrcadleno tady): agent
+// nikdy neprovede exec, pokud nemá lokálně persistovanou grantovanou
+// capability "exec" (nastavuje ji handleCapabilitiesUpdate po ověření proti
+// whitelist) — chrání i případ, kdy by gateway kanál byl kompromitován.
+//
+// Command se NIKDY nespouští přes shell — rozdělí se čistě na whitespace
+// (bez podpory shell citací/escapování) a spustí přímo jako argv přes
+// exec.CommandContext. Vědomé omezení: argument obsahující mezeru (např.
+// citovaný řetězec) projde rozdělený na víc argv prvků včetně uvozovek
+// samotných — bezpečné (žádná shell metaznaková interpretace nikdy
+// neproběhne), ale funkčně to neumí to, co by shell udělal s uvozeným
+// řetězcem. Rozšíření na plnohodnotný non-shell tokenizer je mimo rozsah
+// téhle změny.
+func (c *Client) handleExec(ctx context.Context, msg serverMsg) {
+	if msg.ResultID == "" {
+		log.Printf("ws: exec: missing result_id, ignoring")
+		return
+	}
+
+	if !hasCapability(c.cfg.Capabilities, "exec") {
+		log.Printf("ws: exec: result_id=%s denied — agent lacks exec capability", msg.ResultID)
+		c.sendExecResult(msg.ResultID, -1, "", "denied: agent lacks exec capability grant", 0, "blocked")
+		return
+	}
+
+	fields := strings.Fields(msg.Command)
+	if len(fields) == 0 {
+		log.Printf("ws: exec: result_id=%s empty command, ignoring", msg.ResultID)
+		c.sendExecResult(msg.ResultID, -1, "", "command must not be empty", 0, "failed")
+		return
+	}
+
+	timeout := time.Duration(msg.TimeoutSeconds) * time.Second
+	if msg.TimeoutSeconds <= 0 {
+		timeout = defaultExecTimeout
+	} else if timeout > maxExecTimeout {
+		timeout = maxExecTimeout
+	}
+
+	go func() {
+		log.Printf("ws: exec: result_id=%s command=%q timeout=%s", msg.ResultID, msg.Command, timeout)
+
+		execCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+
+		start := time.Now()
+		var stdout, stderr bytes.Buffer
+		// #nosec G204 -- argv comes from a capability-gated remote-exec
+		// dispatch (F2.FLEET.07); never shell-interpreted, see handleExec doc.
+		cmd := exec.CommandContext(execCtx, fields[0], fields[1:]...)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		runErr := cmd.Run()
+		duration := time.Since(start)
+
+		exitCode := 0
+		status := "completed"
+		stderrOut := stderr.String()
+		if runErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(runErr, &exitErr) {
+				// Process started and ran to completion, just with a
+				// non-zero exit — that's a normal "completed" result from
+				// the agent's point of view, not an agent-side failure.
+				exitCode = exitErr.ExitCode()
+			} else if execCtx.Err() != nil && errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+				exitCode = -1
+				status = "failed"
+				stderrOut = fmt.Sprintf("command timed out after %s", timeout)
+			} else {
+				// Failed to even start (binary not found, permission denied, ...).
+				exitCode = -1
+				status = "failed"
+				stderrOut = runErr.Error()
+			}
+		}
+
+		log.Printf("ws: exec: result_id=%s exit_code=%d status=%s duration=%s",
+			msg.ResultID, exitCode, status, duration)
+		c.sendExecResult(msg.ResultID, exitCode, stdout.String(), stderrOut, int(duration.Milliseconds()), status)
+	}()
+}
+
+// sendExecResult odešle exec_result zprávu zpět na gateway (mutex-guarded
+// stejně jako runbook_result / capabilities zápisy).
+func (c *Client) sendExecResult(resultID string, exitCode int, stdout, stderr string, durationMs int, status string) {
+	reply := execResultMsg{
+		Type:       "exec_result",
+		ResultID:   resultID,
+		ExitCode:   exitCode,
+		Stdout:     stdout,
+		Stderr:     stderr,
+		DurationMs: durationMs,
+		Status:     status,
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn == nil {
+		log.Printf("ws: exec: connection closed before result_id=%s could be sent", resultID)
+		return
+	}
+	if err := c.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		log.Printf("ws: exec: set write deadline: %v", err)
+		return
+	}
+	if err := c.conn.WriteJSON(reply); err != nil {
+		log.Printf("ws: exec: send exec_result failed: %v", err)
+	}
+}
+
+// handleQuarantine zpracuje server-push zprávu quarantine (F2.FLEET.08) —
+// síťová izolace TOHOTO hostitele (ne gateway hostitele, viz
+// internal/quarantine package doc). Vyžaduje lokálně grantovanou capability
+// "quarantine:isolate" (defense in depth, stejný vzor jako runbook:execute
+// a exec výše).
+func (c *Client) handleQuarantine(reason string) {
+	log.Printf("ws: quarantine requested (reason=%q)", reason)
+
+	if !hasCapability(c.cfg.Capabilities, "quarantine:isolate") {
+		log.Printf("ws: quarantine: denied — agent lacks quarantine:isolate capability")
+		c.sendQuarantineAck("quarantine", false, "denied: agent lacks quarantine:isolate capability grant")
+		return
+	}
+
+	go func() {
+		if err := quarantine.SetQuarantine(c.cfg.AgentID); err != nil {
+			log.Printf("ws: quarantine: SetQuarantine failed: %v", err)
+			c.sendQuarantineAck("quarantine", false, err.Error())
+			return
+		}
+		log.Printf("ws: quarantine: host isolated (agent_id=%s)", c.cfg.AgentID)
+		c.sendQuarantineAck("quarantine", true, "")
+	}()
+}
+
+// handleQuarantineRelease zpracuje server-push zprávu quarantine_release
+// (F2.FLEET.08) — zrušení síťové izolace tohoto hostitele. Vyžaduje
+// lokálně grantovanou capability "quarantine:release", nezávislou na
+// "quarantine:isolate" — zrušení izolace je vlastní citlivá akce, ne
+// automatický opak izolace.
+func (c *Client) handleQuarantineRelease(reason string) {
+	log.Printf("ws: quarantine_release requested (reason=%q)", reason)
+
+	if !hasCapability(c.cfg.Capabilities, "quarantine:release") {
+		log.Printf("ws: quarantine_release: denied — agent lacks quarantine:release capability")
+		c.sendQuarantineAck("quarantine_release", false, "denied: agent lacks quarantine:release capability grant")
+		return
+	}
+
+	go func() {
+		if err := quarantine.ReleaseQuarantine(c.cfg.AgentID); err != nil {
+			log.Printf("ws: quarantine_release: ReleaseQuarantine failed: %v", err)
+			c.sendQuarantineAck("quarantine_release", false, err.Error())
+			return
+		}
+		log.Printf("ws: quarantine_release: host released (agent_id=%s)", c.cfg.AgentID)
+		c.sendQuarantineAck("quarantine_release", true, "")
+	}()
+}
+
+// sendQuarantineAck odešle potvrzení zpět na gateway. msgType je buď
+// "quarantine" nebo "quarantine_release" — matchuje gateway's existující
+// echo-listener (bridge()'s read-loop), který dnes na Success/Error
+// nehledí (jen loguje audit event podle Type), ale pole se posílají navíc
+// jako forward-kompatibilní informace pro budoucí zpřísnění gateway strany.
+func (c *Client) sendQuarantineAck(msgType string, success bool, errMsg string) {
+	reply := quarantineAckMsg{
+		Type:    msgType,
+		Success: success,
+		Error:   errMsg,
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn == nil {
+		log.Printf("ws: %s: connection closed before ack could be sent", msgType)
+		return
+	}
+	if err := c.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		log.Printf("ws: %s: set write deadline: %v", msgType, err)
+		return
+	}
+	if err := c.conn.WriteJSON(reply); err != nil {
+		log.Printf("ws: %s: send ack failed: %v", msgType, err)
+	}
 }
 
 // hasCapability vrátí true, pokud caps obsahuje item (přesná shoda).
