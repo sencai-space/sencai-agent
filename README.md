@@ -294,8 +294,9 @@ The service runs as `root` (required for host-level metrics) with
 - **Reconnect** uses exponential backoff (1s → 60s), resetting after a
   connection that stays up for at least 30s.
 
-Pairs with the **agent-gateway** (port `4400`) and the Strapi `sencai-agent`
-content-type. See [`CLAUDE.md`](./CLAUDE.md) for full architecture details.
+Pairs with the **agent-gateway** (port `4400`) and **sencai-backend (Go)**'s
+`sencai-agent` content-type (`/api/v1/sencai-agents`) — repointed from Strapi
+2026-07-29. See [`CLAUDE.md`](./CLAUDE.md) for full architecture details.
 
 ---
 
@@ -337,7 +338,7 @@ Plné detaily (JSON formáty zpráv, gotchas, kód-struktura) viz
 ## Related components
 
 - **agent-gateway** (port `4400`) — C2 brána, se kterou se agent páruje (WS + REST, enrollment, server-push).
-- **Strapi `sencai-agent` content-type** — eviduje registrované agenty a jejich stav.
+- **sencai-backend (Go) `sencai-agent` content-type** (`/api/v1/sencai-agents`) — eviduje registrované agenty a jejich stav (repointed from Strapi 2026-07-29).
 - **k8s-agent** — obdobná role pro Kubernetes clustery (Helm chart / manifesty), samostatný projekt.
 
 ---
