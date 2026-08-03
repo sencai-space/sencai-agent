@@ -25,6 +25,12 @@ var AllowedCommands = map[string]bool{
 	// Inventory (read-only).
 	"inventory:scan": true,
 
+	// CIS hardening scan (F2.AGT.06 — requires explicit capability grant,
+	// same tier as patch_management:scan/inventory:scan above — gates
+	// reporting the scan result to the gateway, F6.FLEET.01 B15; the local
+	// Lynis scan itself always runs regardless of grant).
+	"cis:scan": true,
+
 	// Log shipping (read-only).
 	"log_shipping:system": true,
 	"log_shipping:app":    true,

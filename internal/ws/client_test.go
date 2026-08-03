@@ -11,7 +11,10 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/sencai/sencai-agent/internal/cis"
 	"github.com/sencai/sencai-agent/internal/config"
+	"github.com/sencai/sencai-agent/internal/inventory"
+	"github.com/sencai/sencai-agent/internal/patch"
 )
 
 // newTestClient spins up a real (loopback, no TLS) WebSocket pair and
@@ -226,5 +229,127 @@ func TestHandleQuarantine_GrantedButOperationFailsIsReported(t *testing.T) {
 	}
 	if errStr, _ := got["error"].(string); errStr == "" {
 		t.Error("expected a non-empty error explaining the real failure")
+	}
+}
+
+// TestSendPatchScanResult_DeniedWithoutCapabilitySendsNothing proves the
+// denied call writes no frame at all: it is followed, on the SAME client,
+// by a granted call with a distinguishing field, and the one frame that
+// does arrive must be the second call's — not a leaked frame from the
+// first (same technique as TestHandleExec_MissingResultIDIsIgnored above).
+func TestSendPatchScanResult_DeniedWithoutCapabilitySendsNothing(t *testing.T) {
+	c, readNext := newTestClient(t, nil)
+
+	c.SendPatchScanResult(patch.ScanResult{PackageMgr: "apt"})
+	c.cfg.Capabilities = []string{"patch_management:scan"}
+	c.SendPatchScanResult(patch.ScanResult{PackageMgr: "dnf"})
+
+	got := readNext(t)
+	if got["type"] != "patch_scan_result" {
+		t.Errorf("type = %v, want patch_scan_result", got["type"])
+	}
+	if got["package_mgr"] != "dnf" {
+		t.Errorf("package_mgr = %v, want dnf (proves the FIRST, denied call sent nothing)", got["package_mgr"])
+	}
+}
+
+func TestSendPatchScanResult_SendsWhenCapabilityGranted(t *testing.T) {
+	c, readNext := newTestClient(t, []string{"patch_management:scan"})
+
+	c.SendPatchScanResult(patch.ScanResult{
+		PackageMgr: "apt",
+		Packages:   []patch.PackageInfo{{Name: "curl", NewVersion: "8.0", Severity: "security"}},
+	})
+
+	got := readNext(t)
+	if got["type"] != "patch_scan_result" {
+		t.Errorf("type = %v, want patch_scan_result", got["type"])
+	}
+	if got["agent_id"] != "test-agent-1" {
+		t.Errorf("agent_id = %v, want test-agent-1", got["agent_id"])
+	}
+	if got["package_mgr"] != "apt" {
+		t.Errorf("package_mgr = %v, want apt", got["package_mgr"])
+	}
+	packages, _ := got["packages"].([]any)
+	if len(packages) != 1 {
+		t.Fatalf("packages = %v, want exactly 1 entry", got["packages"])
+	}
+}
+
+func TestSendInventoryResult_DeniedWithoutCapabilitySendsNothing(t *testing.T) {
+	c, readNext := newTestClient(t, nil)
+
+	c.SendInventoryResult(inventory.ScanResult{Error: "denied-attempt"})
+	c.cfg.Capabilities = []string{"inventory:scan"}
+	c.SendInventoryResult(inventory.ScanResult{Error: "granted-attempt"})
+
+	got := readNext(t)
+	if got["type"] != "inventory_result" {
+		t.Errorf("type = %v, want inventory_result", got["type"])
+	}
+	if got["error"] != "granted-attempt" {
+		t.Errorf("error = %v, want granted-attempt (proves the FIRST, denied call sent nothing)", got["error"])
+	}
+}
+
+func TestSendInventoryResult_SendsWhenCapabilityGranted(t *testing.T) {
+	c, readNext := newTestClient(t, []string{"inventory:scan"})
+
+	c.SendInventoryResult(inventory.ScanResult{
+		Packages: []inventory.Package{{Name: "openssl", Version: "3.0.2", Source: "dpkg"}},
+	})
+
+	got := readNext(t)
+	if got["type"] != "inventory_result" {
+		t.Errorf("type = %v, want inventory_result", got["type"])
+	}
+	if got["agent_id"] != "test-agent-1" {
+		t.Errorf("agent_id = %v, want test-agent-1", got["agent_id"])
+	}
+	packages, _ := got["packages"].([]any)
+	if len(packages) != 1 {
+		t.Fatalf("packages = %v, want exactly 1 entry", got["packages"])
+	}
+}
+
+func TestSendCISScanResult_DeniedWithoutCapabilitySendsNothing(t *testing.T) {
+	c, readNext := newTestClient(t, nil)
+
+	c.SendCISScanResult(cis.ScanResult{HardeningScore: 1})
+	c.cfg.Capabilities = []string{"cis:scan"}
+	c.SendCISScanResult(cis.ScanResult{HardeningScore: 77})
+
+	got := readNext(t)
+	if got["type"] != "cis_scan_result" {
+		t.Errorf("type = %v, want cis_scan_result", got["type"])
+	}
+	if got["hardening_score"] != float64(77) {
+		t.Errorf("hardening_score = %v, want 77 (proves the FIRST, denied call sent nothing)", got["hardening_score"])
+	}
+}
+
+func TestSendCISScanResult_SendsWhenCapabilityGranted(t *testing.T) {
+	c, readNext := newTestClient(t, []string{"cis:scan"})
+
+	c.SendCISScanResult(cis.ScanResult{
+		HardeningScore: 68,
+		TotalTests:     208,
+		Warnings:       []cis.Finding{{ID: "SSH-7408", Message: "Consider hardening SSH configuration"}},
+	})
+
+	got := readNext(t)
+	if got["type"] != "cis_scan_result" {
+		t.Errorf("type = %v, want cis_scan_result", got["type"])
+	}
+	if got["agent_id"] != "test-agent-1" {
+		t.Errorf("agent_id = %v, want test-agent-1", got["agent_id"])
+	}
+	if got["hardening_score"] != float64(68) {
+		t.Errorf("hardening_score = %v, want 68", got["hardening_score"])
+	}
+	warnings, _ := got["warnings"].([]any)
+	if len(warnings) != 1 {
+		t.Fatalf("warnings = %v, want exactly 1 entry", got["warnings"])
 	}
 }

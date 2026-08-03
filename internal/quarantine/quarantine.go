@@ -13,6 +13,16 @@
 // this agent — so the mechanism is reimplemented here, invoked from the
 // agent's own WS server-push handler instead.
 //
+// Gateway exception (F6.FLEET.01 B13): a blanket "-j DROP" on OUTPUT with
+// no exception also cuts off the agent's own control-channel connection to
+// agent-gateway — once that happens, the server can never deliver the
+// quarantine_release message that would undo it, and the host is isolated
+// forever until someone reaches it out-of-band (console access, a manual
+// SSH-adjacent fix, etc.). SetQuarantine therefore always inserts an
+// ACCEPT rule for the agent-gateway host ABOVE the DROP rule first — see
+// SetQuarantine's own doc comment for exactly how the insertion order is
+// made safe.
+//
 // Security model:
 //   - Only supported on Linux. Non-Linux platforms return an explanatory
 //     error without attempting any system modification.
@@ -40,8 +50,14 @@
 //     list the chain at all is always surfaced as an error, never silently
 //     read as "not quarantined".
 //   - The comment tag "sencai-quarantine-<agentID>" is the sole identifier
-//     used to find/remove the rule; agentID is this agent's own
-//     sencai-backend documentId (from config.Config.AgentID).
+//     used to find/remove the DROP rule; a second, distinct tag
+//     "sencai-quarantine-gateway-<agentID>" identifies the gateway
+//     exception ACCEPT rule (deliberately a different tag, not a shared
+//     one, so SetQuarantine/ReleaseQuarantine can reason about the two
+//     rules' presence independently — see SetQuarantine's own doc comment
+//     on why that independence matters for a host quarantined by a
+//     pre-B13 agent binary). agentID is this agent's own sencai-backend
+//     documentId (from config.Config.AgentID).
 package quarantine
 
 import (
@@ -49,6 +65,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -68,8 +86,21 @@ var iptablesBin = "iptables"
 // platform without needing OS-specific build tags.
 var goos = runtime.GOOS
 
+// lookupIP resolves a hostname to its IP addresses. Indirected (like
+// iptablesBin/goos above) so tests can simulate DNS success/failure
+// deterministically without depending on the sandbox's real resolver or
+// network reachability.
+var lookupIP = net.LookupIP
+
 func commentTag(agentID string) string {
 	return "sencai-quarantine-" + agentID
+}
+
+// gatewayCommentTag identifies the OUTPUT ACCEPT rule that keeps this
+// agent's own control-channel connection to agent-gateway alive while the
+// rest of outbound traffic is dropped (F6.FLEET.01 B13).
+func gatewayCommentTag(agentID string) string {
+	return "sencai-quarantine-gateway-" + agentID
 }
 
 func checkLinux() error {
@@ -79,28 +110,172 @@ func checkLinux() error {
 	return nil
 }
 
-// ruleExists returns whether the OUTPUT DROP rule tagged for agentID is
-// currently present. A non-nil error means the current state could not be
-// determined at all (missing binary, permission denied, ...) — callers
-// must treat that as a hard failure, never as "rule absent".
-func ruleExists(ctx context.Context, agentID string) (bool, error) {
+// listOutputRules returns the raw `iptables -S OUTPUT` listing (one rule
+// per line, in chain order). A non-nil error means the current state could
+// not be determined at all (missing binary, permission denied, ...) —
+// callers must treat that as a hard failure, never as "chain empty".
+func listOutputRules(ctx context.Context) (string, error) {
 	cmd := exec.CommandContext(ctx, iptablesBin, "-S", "OUTPUT")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return false, fmt.Errorf("iptables -S OUTPUT failed: %w (stderr: %s)",
+		return "", fmt.Errorf("iptables -S OUTPUT failed: %w (stderr: %s)",
 			err, strings.TrimSpace(stderr.String()))
 	}
-	return strings.Contains(stdout.String(), commentTag(agentID)), nil
+	return stdout.String(), nil
+}
+
+// findRuleLine returns the full "-A OUTPUT ..." line of the rule tagged
+// with tag, if any, plus whether it was found. A non-nil error means the
+// current state could not be determined at all — same hard-failure
+// contract as listOutputRules.
+func findRuleLine(ctx context.Context, tag string) (string, bool, error) {
+	rules, err := listOutputRules(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	for _, line := range strings.Split(rules, "\n") {
+		if strings.Contains(line, tag) {
+			return line, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// ruleExists is findRuleLine without the line content, for callers that
+// only need a presence check (the tagged rule spec has no variable fields
+// to extract).
+func ruleExists(ctx context.Context, tag string) (bool, error) {
+	_, found, err := findRuleLine(ctx, tag)
+	return found, err
+}
+
+// extractFlagValue returns the value following flag (e.g. "-d") in a
+// space-separated iptables -S rule line, and whether it was found. Used to
+// read back the exact destination ReleaseQuarantine must delete — see its
+// own doc comment for why this is read from the live chain rather than
+// re-derived from a fresh DNS lookup.
+func extractFlagValue(line, flag string) (string, bool) {
+	fields := strings.Fields(line)
+	for i, f := range fields {
+		if f == flag && i+1 < len(fields) {
+			return fields[i+1], true
+		}
+	}
+	return "", false
+}
+
+// execIptables invokes iptablesBin with the given arguments, bounded by its
+// own fresh cmdTimeout context, and returns combined stdout+stderr for
+// error reporting (matching the existing insert/delete error-reporting
+// style in this package).
+func execIptables(args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, iptablesBin, args...)
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+// extractGatewayHost pulls the bare host (no scheme, no port) out of a
+// gateway URL value. Accepts a full URL ("https://agent-gateway:4400", the
+// documented shape of config.Config.GatewayURL), a bare "host:port", or a
+// bare hostname/IP — deliberately lenient since nothing about
+// SetQuarantine's contract depends on which shape it is given.
+func extractGatewayHost(gatewayURL string) (string, error) {
+	if gatewayURL == "" {
+		return "", errors.New("gateway URL must not be empty")
+	}
+	if u, err := url.Parse(gatewayURL); err == nil && u.Hostname() != "" {
+		return u.Hostname(), nil
+	}
+	if host, _, err := net.SplitHostPort(gatewayURL); err == nil && host != "" {
+		return host, nil
+	}
+	return gatewayURL, nil
+}
+
+// resolveGatewayIP extracts the host from gatewayURL (the same value the
+// agent already carries in config.Config.GatewayURL) and resolves it to a
+// single IPv4 address suitable for an iptables -d match.
+//
+// This MUST run — and does, see SetQuarantine — before any OUTPUT rule is
+// touched. A DNS lookup is itself outbound network traffic, and once the
+// blanket DROP rule is in place it would block that lookup too (the exact
+// chicken-and-egg failure B13 exists to avoid). Doing the resolution here,
+// entirely in Go, before either iptables INSERT runs, sidesteps the
+// problem for the normal path (an agent that is not yet quarantined). It
+// cannot fully rescue the rarer self-heal path (a host already isolated by
+// a pre-B13 agent binary — DROP present with no exception yet) if the
+// gateway host needs a *fresh* DNS lookup at that point: that lookup would
+// itself be blocked by the very rule this function exists to add an
+// exception for, and no amount of in-process cleverness gets around a
+// firewall rule that is already active without a resolver result cached
+// from before it went into effect. A literal IP address in GatewayURL (or
+// a host the local resolver can still answer from cache/NSS) has no such
+// problem either way.
+func resolveGatewayIP(gatewayURL string) (string, error) {
+	host, err := extractGatewayHost(gatewayURL)
+	if err != nil {
+		return "", err
+	}
+
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String(), nil
+	}
+
+	ips, err := lookupIP(host)
+	if err != nil {
+		return "", fmt.Errorf("resolve gateway host %q: %w", host, err)
+	}
+	for _, ip := range ips {
+		if v4 := ip.To4(); v4 != nil {
+			return v4.String(), nil
+		}
+	}
+	if len(ips) > 0 {
+		return ips[0].String(), nil
+	}
+	return "", fmt.Errorf("no addresses found for gateway host %q", host)
 }
 
 // SetQuarantine activates network isolation of this host by inserting an
-// iptables OUTPUT DROP rule tagged with agentID's comment. Idempotent: a
-// second call while already quarantined is a no-op. Returns an error if the
-// platform is not Linux, agentID is empty, or the iptables invocation
-// (listing or inserting) fails for any reason.
-func SetQuarantine(agentID string) error {
+// iptables OUTPUT DROP rule tagged with agentID's comment, with an
+// exception for the agent-gateway host (gatewayURL — pass
+// config.Config.GatewayURL, the same value the agent's own WS client
+// already dials) so the control channel that could later deliver a
+// quarantine_release message survives the isolation (F6.FLEET.01 B13).
+//
+// Insertion order is the crux of the fix and is deliberately NOT "insert
+// DROP, then insert the exception": `iptables -I OUTPUT` with no rule
+// number always inserts at chain position 1 (top), so whichever rule is
+// inserted LAST ends up evaluated FIRST. Inserting the exception before
+// the DROP rule — as this function does — means:
+//   - if the exception insert fails, SetQuarantine returns before ever
+//     touching DROP, so a failed attempt never isolates the host at all
+//     (safe: nothing to undo, no gateway to reach);
+//   - once the exception is inserted, DROP is added at explicit chain
+//     position 2, i.e. immediately BELOW it — guaranteed correct because
+//     this package is the sole manager of these two tagged OUTPUT rules
+//     (nothing else in this codebase inserts into this agent's own OUTPUT
+//     chain), so position 1 is always either the exception this call just
+//     inserted, or one already sitting there from an earlier call.
+//
+// Idempotent and self-healing: a repeat call while both rules are already
+// present is a no-op. If the DROP rule already exists but the gateway
+// exception does not (a host quarantined by a pre-B13 agent binary,
+// upgraded and re-quarantined), only the missing exception is inserted —
+// via a bare `-I OUTPUT`, which always lands at position 1 regardless of
+// what already occupies it, correctly re-ordering an existing DROP rule
+// down to position 2 without needing to know its current position.
+//
+// Returns an error if the platform is not Linux, agentID is empty, the
+// current chain state cannot be determined, the gateway host cannot be
+// resolved (isolating a host with no way to reach it back would defeat
+// the whole point of this exception — refused rather than attempted), or
+// either iptables invocation fails for any reason.
+func SetQuarantine(agentID, gatewayURL string) error {
 	if err := checkLinux(); err != nil {
 		return err
 	}
@@ -108,38 +283,78 @@ func SetQuarantine(agentID string) error {
 		return errors.New("quarantine: agentID must not be empty")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
-	defer cancel()
+	listCtx, listCancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer listCancel()
 
-	exists, err := ruleExists(ctx, agentID)
+	dropExists, err := ruleExists(listCtx, commentTag(agentID))
 	if err != nil {
 		return fmt.Errorf("quarantine: unable to determine current state for agent %s: %w", agentID, err)
 	}
-	if exists {
+	gatewayExists, err := ruleExists(listCtx, gatewayCommentTag(agentID))
+	if err != nil {
+		return fmt.Errorf("quarantine: unable to determine current state for agent %s: %w", agentID, err)
+	}
+	if dropExists && gatewayExists {
 		return nil
 	}
 
-	cmd := exec.CommandContext(ctx, iptablesBin,
-		"-I", "OUTPUT",
-		"-j", "DROP",
-		"-m", "comment",
-		"--comment", commentTag(agentID),
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("quarantine: iptables INSERT failed for agent %s: %w (output: %s)",
-			agentID, err, strings.TrimSpace(string(out)))
+	if !gatewayExists {
+		gatewayIP, err := resolveGatewayIP(gatewayURL)
+		if err != nil {
+			return fmt.Errorf("quarantine: refusing to isolate agent %s without a resolvable gateway exception: %w", agentID, err)
+		}
+
+		out, err := execIptables(
+			"-I", "OUTPUT",
+			"-d", gatewayIP,
+			"-j", "ACCEPT",
+			"-m", "comment",
+			"--comment", gatewayCommentTag(agentID),
+		)
+		if err != nil {
+			return fmt.Errorf("quarantine: iptables INSERT failed (gateway exception) for agent %s: %w (output: %s)",
+				agentID, err, out)
+		}
 	}
+
+	if !dropExists {
+		out, err := execIptables(
+			"-I", "OUTPUT", "2",
+			"-j", "DROP",
+			"-m", "comment",
+			"--comment", commentTag(agentID),
+		)
+		if err != nil {
+			return fmt.Errorf("quarantine: iptables INSERT failed (DROP) for agent %s: %w (output: %s)",
+				agentID, err, out)
+		}
+	}
+
 	return nil
 }
 
-// ReleaseQuarantine removes the iptables OUTPUT DROP rule previously added
-// by SetQuarantine. Idempotent: if no such rule currently exists (already
-// released, or never quarantined), this is a no-op success, not an error —
-// a caller retrying a release (e.g. after a dropped WS connection) must
-// never see a spurious failure. Returns an error if the platform is not
-// Linux, agentID is empty, or the iptables invocation (listing or
-// deleting) fails for any reason other than the rule already being gone.
+// ReleaseQuarantine removes the iptables OUTPUT DROP rule and its paired
+// gateway-exception ACCEPT rule previously added by SetQuarantine.
+// Idempotent: if neither rule currently exists (already released, or never
+// quarantined), this is a no-op success, not an error — a caller retrying
+// a release (e.g. after a dropped WS connection) must never see a spurious
+// failure. Removing DROP first restores full connectivity immediately;
+// the gateway-exception rule is then removed too since it is no longer
+// needed once DROP is gone (not itself a connectivity requirement — its
+// removal succeeding or failing doesn't change whether the host is
+// isolated, only whether a harmless leftover ACCEPT rule remains).
+//
+// The gateway rule's destination is read back from the live `iptables -S
+// OUTPUT` listing (extractFlagValue on the "-d" field) rather than
+// re-resolved via a fresh DNS lookup of gatewayURL — deliberately, so a
+// release always matches whatever address was actually inserted even if
+// the gateway's DNS record has since changed, and so ReleaseQuarantine
+// never needs to accept a gatewayURL parameter at all.
+//
+// Returns an error if the platform is not Linux, agentID is empty, the
+// current chain state cannot be determined, the gateway rule's line
+// cannot be parsed, or either iptables invocation fails for any reason
+// other than the corresponding rule already being gone.
 func ReleaseQuarantine(agentID string) error {
 	if err := checkLinux(); err != nil {
 		return err
@@ -148,27 +363,53 @@ func ReleaseQuarantine(agentID string) error {
 		return errors.New("quarantine: agentID must not be empty")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
-	defer cancel()
+	listCtx, listCancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer listCancel()
 
-	exists, err := ruleExists(ctx, agentID)
+	dropExists, err := ruleExists(listCtx, commentTag(agentID))
 	if err != nil {
 		return fmt.Errorf("quarantine: unable to determine current state for agent %s: %w", agentID, err)
 	}
-	if !exists {
+	gatewayLine, gatewayExists, err := findRuleLine(listCtx, gatewayCommentTag(agentID))
+	if err != nil {
+		return fmt.Errorf("quarantine: unable to determine current state for agent %s: %w", agentID, err)
+	}
+	if !dropExists && !gatewayExists {
 		return nil
 	}
 
-	cmd := exec.CommandContext(ctx, iptablesBin,
-		"-D", "OUTPUT",
-		"-j", "DROP",
-		"-m", "comment",
-		"--comment", commentTag(agentID),
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("quarantine: iptables DELETE failed for agent %s: %w (output: %s)",
-			agentID, err, strings.TrimSpace(string(out)))
+	if dropExists {
+		out, err := execIptables(
+			"-D", "OUTPUT",
+			"-j", "DROP",
+			"-m", "comment",
+			"--comment", commentTag(agentID),
+		)
+		if err != nil {
+			return fmt.Errorf("quarantine: iptables DELETE failed (DROP) for agent %s: %w (output: %s)",
+				agentID, err, out)
+		}
 	}
+
+	if gatewayExists {
+		gatewayIP, ok := extractFlagValue(gatewayLine, "-d")
+		if !ok {
+			return fmt.Errorf("quarantine: could not parse destination from gateway-exception rule for agent %s (rule: %q)",
+				agentID, gatewayLine)
+		}
+
+		out, err := execIptables(
+			"-D", "OUTPUT",
+			"-d", gatewayIP,
+			"-j", "ACCEPT",
+			"-m", "comment",
+			"--comment", gatewayCommentTag(agentID),
+		)
+		if err != nil {
+			return fmt.Errorf("quarantine: iptables DELETE failed (gateway exception) for agent %s: %w (output: %s)",
+				agentID, err, out)
+		}
+	}
+
 	return nil
 }

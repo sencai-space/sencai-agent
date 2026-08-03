@@ -23,8 +23,11 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/sencai/sencai-agent/internal/cis"
 	"github.com/sencai/sencai-agent/internal/config"
+	"github.com/sencai/sencai-agent/internal/inventory"
 	"github.com/sencai/sencai-agent/internal/metrics"
+	"github.com/sencai/sencai-agent/internal/patch"
 	"github.com/sencai/sencai-agent/internal/pushgateway"
 	"github.com/sencai/sencai-agent/internal/quarantine"
 	"github.com/sencai/sencai-agent/internal/runbook"
@@ -128,6 +131,53 @@ type quarantineAckMsg struct {
 	Type    string `json:"type"`
 	Success bool   `json:"success"`
 	Error   string `json:"error,omitempty"`
+}
+
+// patchScanResultMsg reports a completed patch-scan cycle (F2.AGT.04,
+// internal/patch.Scan) back to the gateway over the existing WS control
+// channel (F6.FLEET.01 B15). Wire contract: {"type":"patch_scan_result",
+// "agent_id":..., "scanned_at":..., "packages":[...], "package_mgr":...,
+// "error":...} — the embedded patch.ScanResult's own json tags are what
+// flatten scanned_at/packages/package_mgr/error onto this message; keep
+// the two in sync if either changes. Gateway is expected to relay this to
+// sencai-backend's already-implemented, currently-unreached
+// POST /patch-runs/report-scan (accessServiceSecret, AGENT_GATEWAY_SECRET)
+// — see internal/patch's own former TODO comment this replaces.
+type patchScanResultMsg struct {
+	Type    string `json:"type"`
+	AgentID string `json:"agent_id"`
+	patch.ScanResult
+}
+
+// inventoryResultMsg reports a completed software-inventory collection
+// cycle (F2.AGT.05, internal/inventory.Collect) back to the gateway
+// (F6.FLEET.01 B15). Wire contract: {"type":"inventory_result",
+// "agent_id":..., "collected_at":..., "packages":[...],
+// "eol_findings":[...], "error":...} — the embedded inventory.ScanResult's
+// own json tags flatten collected_at/packages/eol_findings/error onto this
+// message. Gateway is expected to relay this to sencai-backend's
+// already-implemented, currently-unreached
+// POST /software-inventories/report (accessServiceSecret,
+// AGENT_GATEWAY_SECRET).
+type inventoryResultMsg struct {
+	Type    string `json:"type"`
+	AgentID string `json:"agent_id"`
+	inventory.ScanResult
+}
+
+// cisScanResultMsg reports a completed Lynis CIS hardening scan (F2.AGT.06,
+// internal/cis.Run) back to the gateway (F6.FLEET.01 B15). Wire contract:
+// {"type":"cis_scan_result", "agent_id":..., "hardening_score":...,
+// "total_tests":..., "warning_count":..., "suggestion_count":...,
+// "warnings":[...], "suggestions":[...], "error":...} — the embedded
+// cis.ScanResult's own json tags flatten those fields onto this message.
+// Gateway is expected to relay this to sencai-backend's already-
+// implemented, currently-unreached POST /cis-scans/report
+// (accessServiceSecret, AGENT_GATEWAY_SECRET).
+type cisScanResultMsg struct {
+	Type    string `json:"type"`
+	AgentID string `json:"agent_id"`
+	cis.ScanResult
 }
 
 // Run spustí hlavní smyčku klienta a běží, dokud není zrušen kontext nebo
@@ -598,7 +648,7 @@ func (c *Client) handleQuarantine(reason string) {
 	}
 
 	go func() {
-		if err := quarantine.SetQuarantine(c.cfg.AgentID); err != nil {
+		if err := quarantine.SetQuarantine(c.cfg.AgentID, c.cfg.GatewayURL); err != nil {
 			log.Printf("ws: quarantine: SetQuarantine failed: %v", err)
 			c.sendQuarantineAck("quarantine", false, err.Error())
 			return
@@ -657,6 +707,82 @@ func (c *Client) sendQuarantineAck(msgType string, success bool, errMsg string) 
 	}
 	if err := c.conn.WriteJSON(reply); err != nil {
 		log.Printf("ws: %s: send ack failed: %v", msgType, err)
+	}
+}
+
+// SendPatchScanResult reports a completed patch-scan cycle to the gateway
+// over the current WS connection (F2.AGT.04, F6.FLEET.01 B15). The local
+// scan (internal/patch.Scan, called from cmd/start.go on its own 24h
+// ticker) always runs regardless of capability grant — only this
+// reporting step is gated, by the same "patch_management:scan" capability
+// exec/runbook dispatch already check locally (SEC-192 deny-by-default
+// discipline: an agent with no grant scans locally but never uploads
+// results anywhere).
+func (c *Client) SendPatchScanResult(result patch.ScanResult) {
+	if !hasCapability(c.cfg.Capabilities, "patch_management:scan") {
+		log.Printf("ws: patch scan result not sent — agent lacks patch_management:scan capability")
+		return
+	}
+	c.sendResult("patch_scan_result", patchScanResultMsg{
+		Type:       "patch_scan_result",
+		AgentID:    c.cfg.AgentID,
+		ScanResult: result,
+	})
+}
+
+// SendInventoryResult reports a completed software-inventory collection
+// cycle to the gateway over the current WS connection (F2.AGT.05,
+// F6.FLEET.01 B15). Gated by the "inventory:scan" capability — same
+// deny-by-default discipline as SendPatchScanResult above.
+func (c *Client) SendInventoryResult(result inventory.ScanResult) {
+	if !hasCapability(c.cfg.Capabilities, "inventory:scan") {
+		log.Printf("ws: inventory result not sent — agent lacks inventory:scan capability")
+		return
+	}
+	c.sendResult("inventory_result", inventoryResultMsg{
+		Type:       "inventory_result",
+		AgentID:    c.cfg.AgentID,
+		ScanResult: result,
+	})
+}
+
+// SendCISScanResult reports a completed Lynis CIS hardening scan to the
+// gateway over the current WS connection (F2.AGT.06, F6.FLEET.01 B15).
+// Gated by the "cis:scan" capability (internal/whitelist) — same
+// deny-by-default discipline as SendPatchScanResult/SendInventoryResult
+// above.
+func (c *Client) SendCISScanResult(result cis.ScanResult) {
+	if !hasCapability(c.cfg.Capabilities, "cis:scan") {
+		log.Printf("ws: cis scan result not sent — agent lacks cis:scan capability")
+		return
+	}
+	c.sendResult("cis_scan_result", cisScanResultMsg{
+		Type:       "cis_scan_result",
+		AgentID:    c.cfg.AgentID,
+		ScanResult: result,
+	})
+}
+
+// sendResult marshals and writes a result-shaped message to the gateway
+// over the current connection, mutex-guarded the same way every other
+// outbound write in this file already is (c.mu around conn.WriteJSON).
+// Used only by the three capability-gated Send*Result methods above —
+// deliberately not merged with sendExecResult/sendRunbookDenied above
+// (both predate this addition and are not part of this change's scope) to
+// avoid touching their own already-tested call paths.
+func (c *Client) sendResult(logLabel string, msg interface{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn == nil {
+		log.Printf("ws: %s: connection closed, result dropped", logLabel)
+		return
+	}
+	if err := c.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		log.Printf("ws: %s: set write deadline: %v", logLabel, err)
+		return
+	}
+	if err := c.conn.WriteJSON(msg); err != nil {
+		log.Printf("ws: %s: send failed: %v", logLabel, err)
 	}
 }
 

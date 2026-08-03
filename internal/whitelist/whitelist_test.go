@@ -19,6 +19,7 @@ func TestCheck(t *testing.T) {
 		{"unknown:command", false},
 		{"agent:update", true},
 		{"inventory:scan", true},
+		{"cis:scan", true},
 		{"log_shipping:system", true},
 		{"", false},
 		{"  monitor  ", true}, // whitespace trimmed

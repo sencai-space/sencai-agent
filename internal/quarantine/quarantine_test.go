@@ -1,6 +1,8 @@
 package quarantine
 
 import (
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,11 +31,44 @@ func setGOOS(t *testing.T, value string) {
 	t.Cleanup(func() { goos = orig })
 }
 
+// stubLookupIP makes lookupIP deterministic for the duration of the test,
+// so resolveGatewayIP tests never depend on the sandbox's real resolver or
+// network reachability.
+func stubLookupIP(t *testing.T, fn func(host string) ([]net.IP, error)) {
+	t.Helper()
+	orig := lookupIP
+	lookupIP = fn
+	t.Cleanup(func() { lookupIP = orig })
+}
+
 const scriptHeader = "#!/bin/sh\n"
+
+// loggingIptablesHeader is prefixed to a fake iptables script so every
+// invocation's full argument list is appended (one call per line) to
+// logFile, letting tests assert not just whether a rule was inserted but
+// in what ORDER relative to other invocations.
+func loggingIptablesHeader(logFile string) string {
+	return scriptHeader + `LOG_FILE="` + logFile + `"
+echo "$@" >> "$LOG_FILE"
+`
+}
+
+func readCallLog(t *testing.T, logFile string) []string {
+	t.Helper()
+	data, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read call log: %v", err)
+	}
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" {
+		return nil
+	}
+	return strings.Split(trimmed, "\n")
+}
 
 func TestSetQuarantine_NonLinux(t *testing.T) {
 	setGOOS(t, "windows")
-	err := SetQuarantine("agent-1")
+	err := SetQuarantine("agent-1", "https://agent-gateway:4400")
 	if err == nil {
 		t.Fatal("expected error on non-Linux platform")
 	}
@@ -55,7 +90,7 @@ func TestReleaseQuarantine_NonLinux(t *testing.T) {
 
 func TestSetQuarantine_EmptyAgentID(t *testing.T) {
 	setGOOS(t, "linux")
-	if err := SetQuarantine(""); err == nil {
+	if err := SetQuarantine("", "https://agent-gateway:4400"); err == nil {
 		t.Fatal("expected error for empty agentID")
 	}
 }
@@ -76,24 +111,184 @@ case "$1" in
 esac
 exit 1
 `)
-	if err := SetQuarantine("agent-42"); err != nil {
+	if err := SetQuarantine("agent-42", "https://10.0.0.1:4400"); err != nil {
 		t.Fatalf("SetQuarantine: unexpected error: %v", err)
 	}
 }
 
-func TestSetQuarantine_IdempotentWhenAlreadyPresent(t *testing.T) {
+func TestSetQuarantine_IdempotentWhenBothRulesPresent(t *testing.T) {
 	setGOOS(t, "linux")
 	// -I is made to fail loudly if invoked at all, proving SetQuarantine
 	// took the idempotent no-op path instead of trying to insert again.
 	writeFakeIptables(t, scriptHeader+`
 case "$1" in
-  -S) echo '-A OUTPUT -m comment --comment "sencai-quarantine-agent-42" -j DROP'; exit 0 ;;
+  -S)
+    echo '-A OUTPUT -j DROP -m comment --comment "sencai-quarantine-agent-42"'
+    echo '-A OUTPUT -d 10.9.9.9/32 -j ACCEPT -m comment --comment "sencai-quarantine-gateway-agent-42"'
+    exit 0 ;;
   -I) echo "should not be called" >&2; exit 9 ;;
 esac
 exit 1
 `)
-	if err := SetQuarantine("agent-42"); err != nil {
+	if err := SetQuarantine("agent-42", "https://10.9.9.9:4400"); err != nil {
 		t.Fatalf("SetQuarantine: expected idempotent no-op, got error: %v", err)
+	}
+}
+
+// TestSetQuarantine_InsertsGatewayExceptionBeforeDropRule is the core B13
+// regression test: the gateway ACCEPT rule must be the LAST of the two -I
+// invocations, since `iptables -I OUTPUT` with no rule number always
+// inserts at the top of the chain — the rule inserted last is the one
+// evaluated first once both are in place.
+func TestSetQuarantine_InsertsGatewayExceptionBeforeDropRule(t *testing.T) {
+	setGOOS(t, "linux")
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "calls.log")
+	writeFakeIptables(t, loggingIptablesHeader(logFile)+`
+case "$1" in
+  -S) echo '-P OUTPUT ACCEPT'; exit 0 ;;
+  -I) exit 0 ;;
+esac
+exit 1
+`)
+
+	if err := SetQuarantine("agent-1", "https://10.1.2.3:4400"); err != nil {
+		t.Fatalf("SetQuarantine: unexpected error: %v", err)
+	}
+
+	calls := readCallLog(t, logFile)
+	acceptIdx, dropIdx := -1, -1
+	for i, line := range calls {
+		if strings.Contains(line, "-j ACCEPT") {
+			acceptIdx = i
+		}
+		if strings.Contains(line, "-j DROP") {
+			dropIdx = i
+		}
+	}
+	if acceptIdx == -1 {
+		t.Fatalf("gateway ACCEPT rule was never inserted (calls: %v)", calls)
+	}
+	if dropIdx == -1 {
+		t.Fatalf("DROP rule was never inserted (calls: %v)", calls)
+	}
+	if acceptIdx >= dropIdx {
+		t.Fatalf("ACCEPT inserted at call #%d, DROP at call #%d — the gateway exception must be inserted "+
+			"BEFORE the DROP rule so the control channel survives once DROP takes effect (calls: %v)",
+			acceptIdx, dropIdx, calls)
+	}
+	// The ACCEPT rule must target the resolved gateway address, and DROP
+	// must be inserted at an explicit position below it (not bare -I,
+	// which would land back on top and undo the ordering above).
+	if !strings.Contains(calls[acceptIdx], "-d 10.1.2.3") {
+		t.Errorf("ACCEPT call %q does not target the resolved gateway IP", calls[acceptIdx])
+	}
+	if !strings.Contains(calls[dropIdx], "OUTPUT 2") {
+		t.Errorf("DROP call %q was not inserted at explicit position 2 (below the gateway exception)", calls[dropIdx])
+	}
+}
+
+// TestSetQuarantine_SelfHealsPreB13QuarantinedHost covers a host that was
+// isolated by an agent binary predating B13 (DROP present, no gateway
+// exception) — SetQuarantine must add only the missing exception, never
+// re-attempt the DROP insert.
+func TestSetQuarantine_SelfHealsPreB13QuarantinedHost(t *testing.T) {
+	setGOOS(t, "linux")
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "calls.log")
+	writeFakeIptables(t, loggingIptablesHeader(logFile)+`
+case "$1" in
+  -S) echo '-A OUTPUT -j DROP -m comment --comment "sencai-quarantine-agent-9"'; exit 0 ;;
+  -I) exit 0 ;;
+esac
+exit 1
+`)
+
+	if err := SetQuarantine("agent-9", "https://10.5.5.5:4400"); err != nil {
+		t.Fatalf("SetQuarantine: unexpected error: %v", err)
+	}
+
+	var insertCalls []string
+	for _, c := range readCallLog(t, logFile) {
+		if strings.HasPrefix(c, "-I") {
+			insertCalls = append(insertCalls, c)
+		}
+	}
+	if len(insertCalls) != 1 {
+		t.Fatalf("expected exactly 1 -I invocation (gateway exception only, DROP already present), got %d: %v",
+			len(insertCalls), insertCalls)
+	}
+	if !strings.Contains(insertCalls[0], "-j ACCEPT") {
+		t.Errorf("the one insert should be the gateway ACCEPT rule, got: %q", insertCalls[0])
+	}
+}
+
+// TestSetQuarantine_UnresolvableGatewayRefusesToIsolate proves the
+// fail-closed contract: if the gateway host cannot be resolved, the DROP
+// rule must never be inserted at all (a host isolated with no gateway
+// exception it can reach would be stranded forever).
+func TestSetQuarantine_UnresolvableGatewayRefusesToIsolate(t *testing.T) {
+	setGOOS(t, "linux")
+	stubLookupIP(t, func(host string) ([]net.IP, error) {
+		return nil, errors.New("no such host")
+	})
+	writeFakeIptables(t, scriptHeader+`
+case "$1" in
+  -S) echo '-P OUTPUT ACCEPT'; exit 0 ;;
+  -I) echo "should not be called" >&2; exit 9 ;;
+esac
+exit 1
+`)
+
+	err := SetQuarantine("agent-1", "https://unresolvable-gateway.invalid:4400")
+	if err == nil {
+		t.Fatal("expected error when the gateway host cannot be resolved")
+	}
+	if !strings.Contains(err.Error(), "resolve gateway host") {
+		t.Errorf("error %q does not explain the resolution failure", err.Error())
+	}
+}
+
+func TestResolveGatewayIP_LiteralIPNeedsNoLookup(t *testing.T) {
+	setGOOS(t, "linux")
+	stubLookupIP(t, func(host string) ([]net.IP, error) {
+		t.Fatalf("lookupIP should not be called for a literal IP host (host=%q)", host)
+		return nil, nil
+	})
+	ip, err := resolveGatewayIP("https://10.20.30.40:4400")
+	if err != nil {
+		t.Fatalf("resolveGatewayIP: unexpected error: %v", err)
+	}
+	if ip != "10.20.30.40" {
+		t.Errorf("ip = %q, want 10.20.30.40", ip)
+	}
+}
+
+func TestResolveGatewayIP_ResolvesHostnamePreferringIPv4(t *testing.T) {
+	setGOOS(t, "linux")
+	stubLookupIP(t, func(host string) ([]net.IP, error) {
+		if host != "agent-gateway" {
+			t.Fatalf("lookupIP called with host=%q, want agent-gateway", host)
+		}
+		return []net.IP{net.ParseIP("::1"), net.ParseIP("192.0.2.7")}, nil
+	})
+	ip, err := resolveGatewayIP("https://agent-gateway:4400")
+	if err != nil {
+		t.Fatalf("resolveGatewayIP: unexpected error: %v", err)
+	}
+	if ip != "192.0.2.7" {
+		t.Errorf("ip = %q, want the IPv4 address 192.0.2.7", ip)
+	}
+}
+
+func TestResolveGatewayIP_PlainHostPortWithoutScheme(t *testing.T) {
+	setGOOS(t, "linux")
+	ip, err := resolveGatewayIP("10.7.7.7:4400")
+	if err != nil {
+		t.Fatalf("resolveGatewayIP: unexpected error: %v", err)
+	}
+	if ip != "10.7.7.7" {
+		t.Errorf("ip = %q, want 10.7.7.7", ip)
 	}
 }
 
@@ -101,13 +296,60 @@ func TestReleaseQuarantine_RemovesRuleWhenPresent(t *testing.T) {
 	setGOOS(t, "linux")
 	writeFakeIptables(t, scriptHeader+`
 case "$1" in
-  -S) echo '-A OUTPUT -m comment --comment "sencai-quarantine-agent-7" -j DROP'; exit 0 ;;
+  -S) echo '-A OUTPUT -j DROP -m comment --comment "sencai-quarantine-agent-7"'; exit 0 ;;
   -D) exit 0 ;;
 esac
 exit 1
 `)
 	if err := ReleaseQuarantine("agent-7"); err != nil {
 		t.Fatalf("ReleaseQuarantine: unexpected error: %v", err)
+	}
+}
+
+// TestReleaseQuarantine_RemovesBothDropAndGatewayRules verifies the
+// gateway exception's destination is read back from the live `iptables -S
+// OUTPUT` listing (not re-resolved) and used verbatim in the -D command.
+func TestReleaseQuarantine_RemovesBothDropAndGatewayRules(t *testing.T) {
+	setGOOS(t, "linux")
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "calls.log")
+	writeFakeIptables(t, loggingIptablesHeader(logFile)+`
+case "$1" in
+  -S)
+    echo '-A OUTPUT -j DROP -m comment --comment "sencai-quarantine-agent-7"'
+    echo '-A OUTPUT -d 10.2.2.2/32 -j ACCEPT -m comment --comment "sencai-quarantine-gateway-agent-7"'
+    exit 0 ;;
+  -D) exit 0 ;;
+esac
+exit 1
+`)
+	if err := ReleaseQuarantine("agent-7"); err != nil {
+		t.Fatalf("ReleaseQuarantine: unexpected error: %v", err)
+	}
+
+	var deleteCalls []string
+	for _, c := range readCallLog(t, logFile) {
+		if strings.HasPrefix(c, "-D") {
+			deleteCalls = append(deleteCalls, c)
+		}
+	}
+	if len(deleteCalls) != 2 {
+		t.Fatalf("expected exactly 2 -D invocations (DROP + gateway exception), got %d: %v", len(deleteCalls), deleteCalls)
+	}
+	foundDrop, foundGateway := false, false
+	for _, c := range deleteCalls {
+		if strings.Contains(c, "-j DROP") {
+			foundDrop = true
+		}
+		if strings.Contains(c, "-j ACCEPT") && strings.Contains(c, "10.2.2.2/32") {
+			foundGateway = true
+		}
+	}
+	if !foundDrop {
+		t.Errorf("DROP rule was not deleted: %v", deleteCalls)
+	}
+	if !foundGateway {
+		t.Errorf("gateway ACCEPT rule (with the exact -d value read back from -S) was not deleted: %v", deleteCalls)
 	}
 }
 
@@ -172,7 +414,7 @@ func TestSetQuarantine_IptablesNotFound(t *testing.T) {
 	iptablesBin = filepath.Join(t.TempDir(), "does-not-exist-iptables")
 	t.Cleanup(func() { iptablesBin = orig })
 
-	err := SetQuarantine("agent-1")
+	err := SetQuarantine("agent-1", "https://agent-gateway:4400")
 	if err == nil {
 		t.Fatal("expected error when iptables binary is missing")
 	}
@@ -186,7 +428,7 @@ case "$1" in
 esac
 exit 1
 `)
-	err := SetQuarantine("agent-1")
+	err := SetQuarantine("agent-1", "https://agent-gateway:4400")
 	if err == nil {
 		t.Fatal("expected error to be surfaced, not silently treated as success")
 	}
@@ -221,7 +463,7 @@ case "$1" in
 esac
 exit 1
 `)
-	err := SetQuarantine("agent-1")
+	err := SetQuarantine("agent-1", "https://10.0.0.9:4400")
 	if err == nil {
 		t.Fatal("expected insert failure to be surfaced")
 	}
@@ -234,7 +476,7 @@ func TestReleaseQuarantine_DeleteFailureIsReported(t *testing.T) {
 	setGOOS(t, "linux")
 	writeFakeIptables(t, scriptHeader+`
 case "$1" in
-  -S) echo '-A OUTPUT -m comment --comment "sencai-quarantine-agent-1" -j DROP'; exit 0 ;;
+  -S) echo '-A OUTPUT -j DROP -m comment --comment "sencai-quarantine-agent-1"'; exit 0 ;;
   -D) echo "iptables: some delete failure" >&2; exit 1 ;;
 esac
 exit 1

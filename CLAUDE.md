@@ -144,6 +144,7 @@ Povolené schopnosti (kompletní seznam):
 monitor, monitor:metrics, monitor:processes, monitor:services
 patch_management:scan, patch_management:apply
 inventory:scan
+cis:scan
 log_shipping:system, log_shipping:app
 agent:update, agent:status
 runbook:execute
@@ -229,6 +230,19 @@ Vyžadují capability `quarantine:isolate` resp. `quarantine:release`
 na hostitele TOHOTO agenta, ne na agent-gateway (viz balíček doc
 comment).
 
+**Výjimka pro bránu (F6.FLEET.01 B13).** `SetQuarantine` vždy nejdřív
+vloží `ACCEPT` pravidlo pro `config.Config.GatewayURL`'s hostname (přeloží
+ho na IP v Go, PŘED jakoukoliv úpravou `iptables` — DNS dotaz je taky
+odchozí provoz, který by blanket `-j DROP` sám zablokoval, kdyby už byl
+aktivní) a teprve pak `-j DROP` na explicitní pozici 2 (pod výjimkou).
+Pořadí vkládání je záměrně obrácené vůči finálnímu pořadí v řetězu —
+`iptables -I OUTPUT` bez čísla vkládá vždy na vrchol, takže poslední
+vložené pravidlo se vyhodnotí jako první. Bez týhle výjimky by karanténa
+odřízla i vlastní řídicí WS kanál a `quarantine_release` by se ke stroji
+nikdy nedostal (host natrvalo odříznutý). Self-heal: pokud `DROP` pravidlo
+už existuje bez výjimky (agent zakaranténovaný starší binárkou před B13),
+`SetQuarantine` doplní jen chybějící výjimku, `DROP` znovu nevkládá.
+
 ---
 
 ### WS rámce (agent → gateway) — potvrzení/výsledky
@@ -250,6 +264,28 @@ Potvrzení matchuje `Type` přijaté zprávy; `success`/`error` navíc oproti
 tomu, co agent-gateway's dnešní "quarantine echo" listener čte (jen `Type`)
 — forward-kompatibilní rozšíření, aby operátor nikdy nemohl zaměnit
 doručení zprávy za reálně provedenou izolaci.
+
+**Výsledky periodických scanů (F2.AGT.04/.05/.06, F6.FLEET.01 B15).**
+`cmd/start.go`'s tři goroutiny (patch scan, software inventory, CIS scan)
+odesílají výsledek přes stejné WS spojení, kterým jde `exec_result`/
+`runbook_result` — žádný druhý transport. Sběr dat lokálně proběhne vždy
+bez ohledu na capability; capability gatuje jen samotné odeslání
+(deny-by-default, stejný vzor jako `hasCapability` u exec/runbook výše).
+
+```json
+{ "type": "patch_scan_result", "agent_id": "...", "scanned_at": "...", "packages": [...], "package_mgr": "apt", "error": "" }
+{ "type": "inventory_result", "agent_id": "...", "collected_at": "...", "packages": [...], "eol_findings": [...], "error": "" }
+{ "type": "cis_scan_result", "agent_id": "...", "hardening_score": 68, "total_tests": 208, "warning_count": 3, "suggestion_count": 12, "warnings": [...], "suggestions": [...], "error": "" }
+```
+
+Vyžadují capability `patch_management:scan`, `inventory:scan` resp.
+`cis:scan` — bez grantu se zpráva vůbec neodešle (zaloguje se jen "not
+sent", žádné potvrzení zamítnutí navíc, na rozdíl od `exec_result`
+`status:"blocked"`, protože žádnou operaci na příkaz zvenčí nespouští,
+jen lokálně už proběhlý scan neuploaduje). Gateway je má přeposlat na
+sencai-backend's `POST /patch-runs/report-scan`, `POST
+/software-inventories/report` resp. `POST /cis-scans/report`
+(accessServiceSecret, existují a čekají na volajícího).
 
 ---
 

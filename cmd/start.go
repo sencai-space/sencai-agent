@@ -56,7 +56,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 			} else {
 				log.Printf("patch scan: %d updates available (mgr=%s)", len(result.Packages), result.PackageMgr)
 			}
-			// TODO: report scan result to Strapi via HTTP when capability monitor is granted
+			client.SendPatchScanResult(result)
 			select {
 			case <-ctx.Done():
 				return
@@ -86,7 +86,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 			if len(result.Packages) > 0 {
 				result.EOLFindings = inventory.CheckEOL(ctx, result.Packages)
 			}
-			// TODO: report to Strapi via software-inventories/report when capability is granted
+			client.SendInventoryResult(result)
 			select {
 			case <-ctx.Done():
 				return
@@ -121,7 +121,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 				log.Printf("cis scan: hardening score=%d tests=%d warnings=%d suggestions=%d",
 					result.HardeningScore, result.TotalTests, result.WarningCount, result.SuggestionCount)
 			}
-			// TODO: report to Strapi via cis-scans API when capability is granted
+			client.SendCISScanResult(result)
 			select {
 			case <-ctx.Done():
 				return

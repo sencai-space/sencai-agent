@@ -14,19 +14,19 @@ import (
 
 // ScanResult obsahuje výsledky Lynis scanu.
 type ScanResult struct {
-	HardeningScore  int      // 0-100 (z Lynis: "Hardening index : X")
-	TotalTests      int
-	WarningCount    int
-	SuggestionCount int
-	Warnings        []Finding
-	Suggestions     []Finding
-	Error           string
+	HardeningScore  int       `json:"hardening_score"` // 0-100 (z Lynis: "Hardening index : X")
+	TotalTests      int       `json:"total_tests"`
+	WarningCount    int       `json:"warning_count"`
+	SuggestionCount int       `json:"suggestion_count"`
+	Warnings        []Finding `json:"warnings,omitempty"`
+	Suggestions     []Finding `json:"suggestions,omitempty"`
+	Error           string    `json:"error,omitempty"`
 }
 
 // Finding je jedno Lynis varování nebo doporučení.
 type Finding struct {
-	ID      string // Lynis test ID (např. SSH-7408)
-	Message string
+	ID      string `json:"id"` // Lynis test ID (např. SSH-7408)
+	Message string `json:"message"`
 }
 
 // Run spustí Lynis audit a vrátí výsledky.
@@ -39,10 +39,10 @@ func Run(ctx context.Context) ScanResult {
 
 	cmd := exec.CommandContext(ctx,
 		"lynis", "audit", "system",
-		"--quiet",    // žádný interaktivní výstup
-		"--no-log",   // záznamy jen na stdout
+		"--quiet",     // žádný interaktivní výstup
+		"--no-log",    // záznamy jen na stdout
 		"--no-colors", // bez ANSI kódů
-		"--cronjob",  // neinteraktivní mód
+		"--cronjob",   // neinteraktivní mód
 	)
 
 	out, err := cmd.CombinedOutput()
