@@ -59,6 +59,9 @@ func Run(ctx context.Context) ScanResult {
 
 func parseLynisOutput(data []byte) ScanResult {
 	result := ScanResult{}
+	// Sledujeme, jestli jsme vůbec narazili na souhrnné údaje — viz kontrola
+	// na konci funkce (tichá nula je nebezpečnější než hlášená chyba).
+	var sawScore, sawTests bool
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 
 	for scanner.Scan() {
@@ -72,6 +75,7 @@ func parseLynisOutput(data []byte) ScanResult {
 				if len(score) > 0 {
 					if n, err := strconv.Atoi(score[0]); err == nil {
 						result.HardeningScore = n
+						sawScore = true
 					}
 				}
 			}
@@ -97,9 +101,30 @@ func parseLynisOutput(data []byte) ScanResult {
 			if len(parts) >= 2 {
 				if n, err := strconv.Atoi(strings.TrimSpace(parts[1])); err == nil {
 					result.TotalTests = n
+					sawTests = true
 				}
 			}
 		}
+	}
+
+	// Když Lynis vůbec nedoběhl, NESMÍME hlásit skóre 0 jako úspěšný scan.
+	//
+	// Konkrétní, živě reprodukovaný případ (2026-08-03): Lynis v `--cronjob`
+	// režimu odmítne startovat, pokud po dřívějším přerušeném běhu zůstal PID
+	// soubor ("Quitting, to prevent multiple cron jobs running at the same
+	// time"). Vypíše varování, skončí s nulovým výstupem k parsování — a
+	// parser bez téhle kontroly vrátil `hardening_score=0, tests=0` BEZ chyby.
+	// Skóre 0 je přitom na dashboardu k nerozeznání od "tenhle stroj propadl
+	// ve všech kontrolách", takže tichá nula je horší než hlášená chyba:
+	// operátora navede k závěru, který je přesně opačný než realita.
+	//
+	// Stejná situace nastane po každém timeoutu/killu scanu (agent má vlastní
+	// kontextový timeout), takže to není jednorázová anomálie z testování.
+	if !sawScore && !sawTests {
+		result.Error = "lynis nevrátil souhrn (hardening index ani počet testů) — scan neproběhl; " +
+			"nejčastější příčina je zbylý PID soubor po přerušeném běhu (/var/run/lynis.pid)"
+		result.HardeningScore = 0
+		result.TotalTests = 0
 	}
 
 	return result
