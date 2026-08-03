@@ -61,6 +61,16 @@ var AllowedCommands = map[string]bool{
 	"quarantine:isolate": true,
 	"quarantine:release": true,
 
+	// Custom probes (Modul B, FLEET.B.06) — gates EXECUTION of an
+	// operator-defined probe, not just reporting its result (unlike
+	// patch_management:scan/inventory:scan/cis:scan above, where the local
+	// scan always runs and only the upload is gated). Deliberately distinct
+	// from "exec": a probe can only ever run a binary from
+	// internal/probe.AllowedBinaries (a separate, hardcoded, narrower
+	// allowlist), never an arbitrary command — see internal/probe's package
+	// doc for why this isn't just a reuse of "exec".
+	"probe": true,
+
 	// Explicit denials (listed for documentation — the deny is implicit for
 	// anything not in AllowedCommands):
 	//   "exec:arbitrary" — NEVER allowed

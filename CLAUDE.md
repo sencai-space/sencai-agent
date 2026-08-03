@@ -69,10 +69,11 @@ cmd/
 internal/
   cis/                         # Lynis CIS hardening scan (F2.AGT.06)
   config/config.go            # Load/Save YAML, ConfigDir, DataDir
-  inventory/                  # software inventory + EOL detection (F2.AGT.05)
+  inventory/                  # software inventory + EOL detection (F2.AGT.05) + Docker/K8s-node BOM (Modul B FLEET.B.02)
   logshipper/                  # log shipping do Loki s PII redakcí (F2.AGT.03)
   metrics/collector.go        # gopsutil sběr (cpu/mem/disk/host)
   patch/                      # patch scan + apply + maintenance window (F2.AGT.04)
+  probe/                      # custom probe: hardcoded binary allowlist + rate-limited exec (Modul B FLEET.B.06)
   pushgateway/                # Prometheus Pushgateway push klient (F2.AGT.02)
   quarantine/                 # síťová izolace TOHOTO hostitele — iptables OUTPUT DROP (F2.FLEET.08)
   runbook/                     # alert-triggered runbook executor (F2.AGT.07)
@@ -180,9 +181,22 @@ agent:update, agent:status
 runbook:execute
 exec
 quarantine:isolate, quarantine:release
+probe
 ```
 
 Vše ostatní je implicitně odmítnuto. Rozšíření whitelist vyžaduje security review.
+
+**`probe` je jiné než `patch_management:scan`/`inventory:scan`/`cis:scan` výše:**
+u těch se lokální scan spustí vždy, capability gatuje jen odeslání výsledku.
+U `probe` gatuje samotné SPUŠTĚNÍ — bez grantu `RunDueProbes`
+(`internal/ws/client.go`) nikdy nezavolá `probe.Execute`, ať je v
+`cfg.Probes` cokoliv nakonfigurováno (viz „Custom probes" níže). Zároveň je
+`probe` úmyslně jiná capability než `exec` — `exec` je zdokumentovaný jako
+hrubozrnný "root remote exec" bez druhotného whitelistu, zatímco probe smí
+spustit jen binárku z `internal/probe.AllowedBinaries` (pevná, compile-time
+množina — `docker`, `kubectl`, `systemctl`, `journalctl`, `cat` omezené na
+`/etc/os-release`, `dpkg-query`, `rpm`). Rozšíření té množiny vyžaduje nový
+release agenta, ne runtime/server-side změnu.
 
 ---
 
@@ -221,6 +235,27 @@ Aktualizace schopností:
 ```json
 { "type": "capabilities_update", "capabilities": ["monitor", "patch_management:apply"] }
 ```
+
+Aktualizace custom probe definic (Modul B, FLEET.B.05 agent-side — mirror
+`capabilities_update` mechaniky 1:1, jen jiná struktura):
+
+```json
+{ "type": "probes_update", "probes": [
+  { "id": "...", "name": "keycloak image check", "binary": "docker",
+    "args": ["inspect", "--format", "{{.Config.Image}}", "keycloak"],
+    "timeout_seconds": 30, "interval_minutes": 60 }
+] }
+```
+
+Každá `binary` je znovu ověřena proti `internal/probe.AllowedBinaries` PŘED
+zápisem do `cfg.Probes` (`internal/ws/client.go` `handleProbesUpdate`) —
+definice s nepovolenou binárkou se ze seznamu tiše zahodí (zaloguje se jako
+varování), zbytek dávky se zpracuje normálně, stejná fail-closed disciplína
+jako u `capabilities_update`. Persistuje se do `config.yaml` stejným
+mechanismem jako `capabilities`. `agent-gateway`/`sencai-backend`'s strana
+tohoto řetězce (kde `probes_update` vzniká, `GET
+/probe-definitions/for-agent/{agentId}`) mimo scope tohoto repa — viz
+`ai-context-staging/fleet/agent-plan.md` Modul B, FLEET.B.04/B.05.
 
 Odvolání:
 
@@ -304,7 +339,7 @@ bez ohledu na capability; capability gatuje jen samotné odeslání
 
 ```json
 { "type": "patch_scan_result", "agent_id": "...", "scanned_at": "...", "packages": [...], "package_mgr": "apt", "error": "" }
-{ "type": "inventory_result", "agent_id": "...", "collected_at": "...", "packages": [...], "eol_findings": [...], "error": "" }
+{ "type": "inventory_result", "agent_id": "...", "collected_at": "...", "packages": [...], "eol_findings": [...], "docker": {"docker_version": "24.0.7", "containers": [{"name": "keycloak", "image": "quay.io/keycloak/keycloak:24.0", "digest": "sha256:...", "status": "Up 3 days"}]}, "kubernetes_version": "", "error": "" }
 { "type": "cis_scan_result", "agent_id": "...", "hardening_score": 68, "total_tests": 208, "warning_count": 3, "suggestion_count": 12, "warnings": [...], "suggestions": [...], "error": "" }
 ```
 
@@ -316,6 +351,39 @@ jen lokálně už proběhlý scan neuploaduje). Gateway je má přeposlat na
 sencai-backend's `POST /patch-runs/report-scan`, `POST
 /software-inventories/report` resp. `POST /cis-scans/report`
 (accessServiceSecret, existují a čekají na volajícího).
+
+**`inventory_result`'s `docker`/`kubernetes_version` pole (Modul B,
+FLEET.B.02).** `docker` je `null`/chybí, pokud tenhle host nemá dosažitelný
+Docker Engine (chybějící/nedostupný `/var/run/docker.sock`, konfigurovatelné
+přes `docker_socket_path`) — to je normální, běžný stav, ne chyba. Pokud
+je Docker dosažitelný, `docker` je vždy neprázdný objekt, i když
+`containers` je prázdné pole — `null` vs. `{"containers": []}` musí
+zůstat rozlišitelné, aby "Docker tu není" nebylo nikdy k nerozeznání od
+"Docker tu je a nemá kontejnery" (stejná třída chyby, jaké se `internal/cis`
+scanner.go's hardening-score guard vyhýbá). `kubernetes_version` je prázdný
+řetězec na hostu bez `kubelet` node agenta (běžný stav pro VM/Compose
+hosty) — jde o node-level detekci (běží na TOMHLE hostu kubelet?), ne o
+cluster-wide workload inventář (to řeší samostatný `k8s-agent` proces,
+FLEET.B.08/B.09, mimo scope tohoto souboru).
+
+**Custom probe výsledek (Modul B, FLEET.B.07 agent-side).** `RunDueProbes`
+(`internal/ws/client.go`), volané z vlastní goroutiny v `cmd/start.go` na
+1-minutovém tikeru, spustí každou `cfg.Probes` definici, jejíž
+`interval_minutes` uplynul, a odešle výsledek:
+
+```json
+{ "type": "probe_result", "agent_id": "...", "probe_definition_id": "...", "output": "...", "exit_code": 0, "truncated": false, "error": "", "collected_at": "..." }
+```
+
+Na rozdíl od patch/inventory/CIS scanů výše (kde lokální scan běží vždy a
+gatuje se jen odeslání) gatuje capability `probe` samotné SPUŠTĚNÍ — bez
+grantu `RunDueProbes` nikdy nezavolá `internal/probe.Execute`, ať je v
+`cfg.Probes` cokoliv. `internal/probe.Execute` navíc znovu ověří `binary`
+proti `AllowedBinaries` (defense in depth — stejná kontrola už proběhla při
+`probes_update` příjmu výše), vynutí rate limit 6 spuštění/hodinu na probe
+ID (in-memory, mirror `internal/runbook`'s per-action limiteru), a ořízne
+kombinovaný stdout+stderr na 64 KiB s `truncated: true`. Gateway/backend
+strana (`POST /probe-results/report`) mimo scope tohoto repa.
 
 ---
 
@@ -338,6 +406,14 @@ log_file_patterns:
   - /var/log/messages
   - /var/log/*.log
 org_id: ""
+docker_socket_path: /var/run/docker.sock
+probes:
+  - id: "..."
+    name: "keycloak image check"
+    binary: docker
+    args: ["inspect", "--format", "{{.Config.Image}}", "keycloak"]
+    timeout_seconds: 30
+    interval_minutes: 60
 ```
 
 Certy v `/etc/sencai-agent/certs/` (adresář `0700`, `key.pem` `0600`).

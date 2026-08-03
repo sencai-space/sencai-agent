@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/config"
 	"github.com/sencai/sencai-agent/internal/inventory"
 	"github.com/sencai/sencai-agent/internal/patch"
+	"github.com/sencai/sencai-agent/internal/probe"
 )
 
 // newTestClient spins up a real (loopback, no TLS) WebSocket pair and
@@ -351,5 +353,215 @@ func TestSendCISScanResult_SendsWhenCapabilityGranted(t *testing.T) {
 	warnings, _ := got["warnings"].([]any)
 	if len(warnings) != 1 {
 		t.Fatalf("warnings = %v, want exactly 1 entry", got["warnings"])
+	}
+}
+
+// TestHandleProbesUpdate_FiltersDisallowedAndPersists exercises Modul B's
+// FLEET.B.05 fail-closed contract: a probes_update batch mixing an
+// allowlisted and a non-allowlisted binary must keep only the allowlisted
+// one in cfg.Probes, and persist that filtered set to disk (config.Save) —
+// using a temp-dir configPath rather than the real
+// config.DefaultConfigPath, so this test never touches /etc/sencai-agent.
+func TestHandleProbesUpdate_FiltersDisallowedAndPersists(t *testing.T) {
+	c := &Client{
+		cfg:        &config.Config{AgentID: "test-agent-1"},
+		configPath: filepath.Join(t.TempDir(), "config.yaml"),
+	}
+
+	c.handleProbesUpdate([]probe.ProbeDefinition{
+		{ID: "allowed-1", Name: "docker version", Binary: "docker", Args: []string{"version"}, IntervalMinutes: 60},
+		{ID: "denied-1", Name: "shell escape attempt", Binary: "bash", Args: []string{"-c", "id"}, IntervalMinutes: 60},
+	})
+
+	if len(c.cfg.Probes) != 1 {
+		t.Fatalf("cfg.Probes = %+v, want exactly 1 (disallowed binary must be dropped)", c.cfg.Probes)
+	}
+	if c.cfg.Probes[0].ID != "allowed-1" {
+		t.Errorf("cfg.Probes[0].ID = %q, want allowed-1", c.cfg.Probes[0].ID)
+	}
+
+	persisted, err := config.Load(c.configPath)
+	if err != nil {
+		t.Fatalf("config.Load(%q) error = %v", c.configPath, err)
+	}
+	if persisted == nil || len(persisted.Probes) != 1 || persisted.Probes[0].ID != "allowed-1" {
+		t.Fatalf("persisted config Probes = %+v, want exactly [allowed-1]", persisted)
+	}
+}
+
+// TestHandleProbesUpdate_AllDisallowedLeavesEmptySet proves a batch with
+// nothing allowlisted results in an empty (not partially-populated, not
+// left unchanged) probe set.
+func TestHandleProbesUpdate_AllDisallowedLeavesEmptySet(t *testing.T) {
+	c := &Client{
+		cfg:        &config.Config{AgentID: "test-agent-1", Probes: []probe.ProbeDefinition{{ID: "stale", Binary: "docker"}}},
+		configPath: filepath.Join(t.TempDir(), "config.yaml"),
+	}
+
+	c.handleProbesUpdate([]probe.ProbeDefinition{
+		{ID: "denied-1", Binary: "bash"},
+	})
+
+	if len(c.cfg.Probes) != 0 {
+		t.Errorf("cfg.Probes = %+v, want empty", c.cfg.Probes)
+	}
+}
+
+// TestSelectDueProbes covers the pure scheduling/gating decision RunDueProbes
+// relies on (Modul B FLEET.B.06 AC5: no "probe" capability => nothing runs,
+// regardless of how many probes are configured).
+func TestSelectDueProbes(t *testing.T) {
+	now := time.Now()
+	def := probe.ProbeDefinition{ID: "p1", Binary: "docker", IntervalMinutes: 10}
+
+	cases := []struct {
+		name    string
+		caps    []string
+		lastRun map[string]time.Time
+		wantLen int
+	}{
+		{
+			name:    "no probe capability => nothing runs even though a probe is configured",
+			caps:    nil,
+			lastRun: map[string]time.Time{},
+			wantLen: 0,
+		},
+		{
+			name:    "capability granted, never run before => due",
+			caps:    []string{"probe"},
+			lastRun: map[string]time.Time{},
+			wantLen: 1,
+		},
+		{
+			name:    "capability granted, ran 1 minute ago with a 10-minute interval => not due",
+			caps:    []string{"probe"},
+			lastRun: map[string]time.Time{"p1": now.Add(-1 * time.Minute)},
+			wantLen: 0,
+		},
+		{
+			name:    "capability granted, ran 15 minutes ago with a 10-minute interval => due again",
+			caps:    []string{"probe"},
+			lastRun: map[string]time.Time{"p1": now.Add(-15 * time.Minute)},
+			wantLen: 1,
+		},
+		{
+			name:    "unrelated capability granted, not 'probe' => nothing runs",
+			caps:    []string{"monitor", "exec"},
+			lastRun: map[string]time.Time{},
+			wantLen: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			due := selectDueProbes(tc.caps, []probe.ProbeDefinition{def}, tc.lastRun, now)
+			if len(due) != tc.wantLen {
+				t.Errorf("selectDueProbes() = %+v, want len %d", due, tc.wantLen)
+			}
+		})
+	}
+}
+
+// TestSelectDueProbes_ZeroIntervalDefaultsToHour proves a probe definition
+// with IntervalMinutes <= 0 falls back to a 1-hour default rather than
+// running on every scheduler tick.
+func TestSelectDueProbes_ZeroIntervalDefaultsToHour(t *testing.T) {
+	now := time.Now()
+	def := probe.ProbeDefinition{ID: "p1", Binary: "docker", IntervalMinutes: 0}
+	caps := []string{"probe"}
+
+	due := selectDueProbes(caps, []probe.ProbeDefinition{def}, map[string]time.Time{"p1": now.Add(-5 * time.Minute)}, now)
+	if len(due) != 0 {
+		t.Errorf("selectDueProbes() = %+v, want empty (5 min < default 1h interval)", due)
+	}
+
+	due = selectDueProbes(caps, []probe.ProbeDefinition{def}, map[string]time.Time{"p1": now.Add(-2 * time.Hour)}, now)
+	if len(due) != 1 {
+		t.Errorf("selectDueProbes() = %+v, want exactly 1 (2h > default 1h interval)", due)
+	}
+}
+
+// TestRunDueProbes_DeniedWithoutCapabilitySendsNothing exercises RunDueProbes
+// end to end over a real WS connection (same technique as
+// TestSendPatchScanResult_DeniedWithoutCapabilitySendsNothing above): a
+// denied probe run is proven to have sent nothing by following it with a
+// granted run carrying a distinguishing ID and checking that the one frame
+// received is the second call's.
+func TestRunDueProbes_DeniedWithoutCapabilitySendsNothing(t *testing.T) {
+	c, readNext := newTestClient(t, nil)
+	c.cfg.Probes = []probe.ProbeDefinition{
+		{ID: "denied-run", Binary: "cat", Args: []string{"/etc/os-release"}, IntervalMinutes: 60},
+	}
+
+	c.RunDueProbes(context.Background())
+
+	c.cfg.Capabilities = []string{"probe"}
+	c.cfg.Probes = []probe.ProbeDefinition{
+		{ID: "granted-run", Binary: "cat", Args: []string{"/etc/os-release"}, IntervalMinutes: 60},
+	}
+	c.RunDueProbes(context.Background())
+
+	got := readNext(t)
+	if got["type"] != "probe_result" {
+		t.Errorf("type = %v, want probe_result", got["type"])
+	}
+	if got["probe_definition_id"] != "granted-run" {
+		t.Errorf("probe_definition_id = %v, want granted-run (proves the FIRST, denied call sent nothing)", got["probe_definition_id"])
+	}
+}
+
+func TestRunDueProbes_ExecutesAndReportsWhenGranted(t *testing.T) {
+	c, readNext := newTestClient(t, []string{"probe"})
+	c.cfg.Probes = []probe.ProbeDefinition{
+		{ID: "os-release-check", Name: "OS release", Binary: "cat", Args: []string{"/etc/os-release"}, TimeoutSeconds: 5, IntervalMinutes: 60},
+	}
+
+	c.RunDueProbes(context.Background())
+
+	got := readNext(t)
+	if got["type"] != "probe_result" {
+		t.Errorf("type = %v, want probe_result", got["type"])
+	}
+	if got["agent_id"] != "test-agent-1" {
+		t.Errorf("agent_id = %v, want test-agent-1", got["agent_id"])
+	}
+	if got["probe_definition_id"] != "os-release-check" {
+		t.Errorf("probe_definition_id = %v, want os-release-check", got["probe_definition_id"])
+	}
+	if got["exit_code"] != float64(0) {
+		t.Errorf("exit_code = %v, want 0", got["exit_code"])
+	}
+	if output, _ := got["output"].(string); output == "" {
+		t.Error("output is empty, want the contents of /etc/os-release")
+	}
+}
+
+// TestRunDueProbes_DoesNotRerunBeforeIntervalElapses proves calling
+// RunDueProbes twice in a row for the same probe only produces one WS
+// frame — the second call must find nothing due (same technique as
+// TestHandleExec_MissingResultIDIsIgnored: prove "nothing sent" by
+// following with a distinguishing second probe and checking the one frame
+// that arrives is that one).
+func TestRunDueProbes_DoesNotRerunBeforeIntervalElapses(t *testing.T) {
+	c, readNext := newTestClient(t, []string{"probe"})
+	c.cfg.Probes = []probe.ProbeDefinition{
+		{ID: "repeat-check", Binary: "cat", Args: []string{"/etc/os-release"}, TimeoutSeconds: 5, IntervalMinutes: 60},
+	}
+
+	c.RunDueProbes(context.Background()) // first run: executes
+	c.RunDueProbes(context.Background()) // second run, immediately after: must be a no-op
+
+	c.cfg.Probes = append(c.cfg.Probes, probe.ProbeDefinition{
+		ID: "second-probe", Binary: "cat", Args: []string{"/etc/os-release"}, TimeoutSeconds: 5, IntervalMinutes: 60,
+	})
+	c.RunDueProbes(context.Background()) // only the new probe should be due
+
+	first := readNext(t)
+	if first["probe_definition_id"] != "repeat-check" {
+		t.Fatalf("probe_definition_id = %v, want repeat-check", first["probe_definition_id"])
+	}
+	second := readNext(t)
+	if second["probe_definition_id"] != "second-probe" {
+		t.Fatalf("probe_definition_id = %v, want second-probe (repeat-check must not have re-run within its interval)", second["probe_definition_id"])
 	}
 }

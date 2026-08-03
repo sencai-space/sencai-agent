@@ -36,7 +36,22 @@ type ScanResult struct {
 	CollectedAt time.Time    `json:"collected_at"`
 	Packages    []Package    `json:"packages"`
 	EOLFindings []EOLFinding `json:"eol_findings,omitempty"`
-	Error       string       `json:"error,omitempty"`
+
+	// Docker is nil when this host has no reachable Docker Engine (a
+	// normal, common state — most hosts this agent runs on are not
+	// containerized) — a non-nil *DockerInfo, even with an empty
+	// Containers slice, means Docker WAS reached and genuinely reported
+	// zero containers. Callers (and anything downstream) must not treat
+	// these two states as interchangeable; see CollectDocker's doc comment.
+	Docker *DockerInfo `json:"docker,omitempty"`
+
+	// KubernetesVersion is empty when this host does not run a kubelet
+	// node agent (also the common case) — see CollectKubernetesNodeVersion.
+	// Node-level, not cluster-level: unrelated to k8s-agent's own separate
+	// cluster-wide workload/image inventory.
+	KubernetesVersion string `json:"kubernetes_version,omitempty"`
+
+	Error string `json:"error,omitempty"`
 }
 
 // EOLFinding links a package to its EOL status.
@@ -46,8 +61,11 @@ type EOLFinding struct {
 	Urgency string  `json:"urgency"` // critical/warning/info
 }
 
-// Collect gathers installed packages.
-func Collect(ctx context.Context) ScanResult {
+// Collect gathers installed packages plus the container/Kubernetes BOM
+// (Docker Engine version + containers, kubelet node version).
+// dockerSocketPath is normally cfg.DockerSocketPath ("" falls back to
+// DefaultDockerSocketPath).
+func Collect(ctx context.Context, dockerSocketPath string) ScanResult {
 	res := ScanResult{CollectedAt: time.Now()}
 
 	var pkgs []Package
@@ -64,7 +82,36 @@ func Collect(ctx context.Context) ScanResult {
 	if len(pkgs) == 0 {
 		res.Error = "no package manager found (dpkg/rpm)"
 	}
+
+	// Docker/Kubernetes BOM. A missing/unreachable Docker or absent kubelet
+	// is a normal state (nil / "", no error) — only a genuine mid-scan
+	// failure against a Docker daemon we know IS present gets surfaced.
+	if dockerInfo, err := CollectDocker(ctx, dockerSocketPath); err != nil {
+		log.Printf("inventory: docker BOM collection failed: %v", err)
+		res.Error = appendError(res.Error, fmt.Sprintf("docker: %v", err))
+	} else {
+		res.Docker = dockerInfo
+	}
+
+	if kv, err := CollectKubernetesNodeVersion(ctx); err != nil {
+		log.Printf("inventory: kubernetes node version detection failed: %v", err)
+		res.Error = appendError(res.Error, fmt.Sprintf("kubernetes: %v", err))
+	} else {
+		res.KubernetesVersion = kv
+	}
+
 	return res
+}
+
+// appendError joins additional inventory-collection error context onto an
+// existing (possibly empty) ScanResult.Error, without ever overwriting a
+// prior, unrelated error (e.g. "no package manager found" must survive a
+// later Docker collection error, and vice versa).
+func appendError(existing, addition string) string {
+	if existing == "" {
+		return addition
+	}
+	return existing + "; " + addition
 }
 
 func collectDpkg(ctx context.Context) ([]Package, error) {
@@ -105,23 +152,23 @@ const eolAPIBaseURL = "https://endoflife.date/api"
 // EOLMap contains known product slugs for endoflife.date mapping.
 // Key = common package name prefix, Value = endoflife.date slug.
 var EOLMap = map[string]string{
-	"nodejs":      "nodejs",
-	"python3":     "python",
-	"python":      "python",
-	"openjdk":     "java",
-	"nginx":       "nginx",
-	"mysql":       "mysql",
-	"postgresql":  "postgresql",
-	"redis":       "redis",
-	"mongodb":     "mongodb",
-	"php":         "php",
-	"ruby":        "ruby",
-	"golang":      "go",
-	"openssl":     "openssl",
-	"linux":       "linux",
-	"ubuntu":      "ubuntu",
-	"debian":      "debian",
-	"centos":      "centos",
+	"nodejs":     "nodejs",
+	"python3":    "python",
+	"python":     "python",
+	"openjdk":    "java",
+	"nginx":      "nginx",
+	"mysql":      "mysql",
+	"postgresql": "postgresql",
+	"redis":      "redis",
+	"mongodb":    "mongodb",
+	"php":        "php",
+	"ruby":       "ruby",
+	"golang":     "go",
+	"openssl":    "openssl",
+	"linux":      "linux",
+	"ubuntu":     "ubuntu",
+	"debian":     "debian",
+	"centos":     "centos",
 }
 
 // CheckEOL queries endoflife.date for packages that match known slugs.

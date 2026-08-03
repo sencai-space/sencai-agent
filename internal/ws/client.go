@@ -28,6 +28,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/inventory"
 	"github.com/sencai/sencai-agent/internal/metrics"
 	"github.com/sencai/sencai-agent/internal/patch"
+	"github.com/sencai/sencai-agent/internal/probe"
 	"github.com/sencai/sencai-agent/internal/pushgateway"
 	"github.com/sencai/sencai-agent/internal/quarantine"
 	"github.com/sencai/sencai-agent/internal/runbook"
@@ -55,18 +56,47 @@ type Client struct {
 
 	mu   sync.Mutex // chrání zápisy do conn (heartbeat vs. control)
 	conn *websocket.Conn
+
+	// configPath je cesta, na kterou se cfg persistuje po
+	// capabilities_update/probes_update (config.DefaultConfigPath v
+	// produkci; přepsatelné v testech, aby nezapisovaly do reálného
+	// /etc/sencai-agent). Prázdná hodnota padá zpět na
+	// config.DefaultConfigPath — viz persistConfig.
+	configPath string
+
+	// probesMu chrání cfg.Probes a probeLastRun proti souběžnému přístupu
+	// mezi WS read-loop goroutinou (handleProbesUpdate zapisuje cfg.Probes)
+	// a cmd/start.go's nezávislou probe-scheduler goroutinou, která
+	// RunDueProbes volá na vlastním tikeru — na rozdíl od Capabilities (kde
+	// všechny čtecí místa žijí v téže "rodině" goroutin spouštěných z
+	// readLoop) jde tady o genuinely nový cross-goroutine přístupový vzor,
+	// který si zaslouží explicitní zámek.
+	probesMu     sync.Mutex
+	probeLastRun map[string]time.Time
 }
 
 // New vytvoří klienta nad danou konfigurací.
 // Pokud je nastavena ENV SENCAI_PUSHGATEWAY_URL, inicializuje také
 // Pushgateway klienta pro push hostitelských metrik.
 func New(cfg *config.Config) *Client {
-	c := &Client{cfg: cfg}
+	c := &Client{cfg: cfg, configPath: config.DefaultConfigPath}
 	if url := pushgateway.URL(); url != "" {
 		c.pgClient = pushgateway.New(url, cfg.AgentID)
 		log.Printf("pushgateway: enabled (url=%s, agent=%s)", url, cfg.AgentID)
 	}
 	return c
+}
+
+// persistConfig writes c.cfg to c.configPath, falling back to
+// config.DefaultConfigPath when configPath was left unset (e.g. a Client
+// built directly rather than via New — the pre-existing test helper in
+// client_test.go does this).
+func (c *Client) persistConfig() error {
+	path := c.configPath
+	if path == "" {
+		path = config.DefaultConfigPath
+	}
+	return config.Save(path, c.cfg)
 }
 
 // heartbeatMsg je přesný tvar heartbeat zprávy odesílané na gateway.
@@ -95,6 +125,11 @@ type serverMsg struct {
 	Command        string `json:"command,omitempty"`
 	ResultID       string `json:"result_id,omitempty"`
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+	// Pole pro probes_update (Modul B, FLEET.B.05) — wire shape matches
+	// probe.ProbeDefinition's own json tags exactly (id/name/binary/args/
+	// timeout_seconds/interval_minutes), so no separate decode type is
+	// needed.
+	Probes []probe.ProbeDefinition `json:"probes,omitempty"`
 }
 
 // runbookResultMsg je zpráva odesílaná zpět na gateway po dokončení runbooku.
@@ -369,6 +404,8 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 		switch msg.Type {
 		case "capabilities_update":
 			c.handleCapabilitiesUpdate(msg.Capabilities)
+		case "probes_update":
+			c.handleProbesUpdate(msg.Probes)
 		case "revoke":
 			c.handleRevoke(msg.Reason)
 			return errRevoked
@@ -399,11 +436,39 @@ func (c *Client) handleCapabilitiesUpdate(caps []string) {
 		allowed = append(allowed, cap)
 	}
 	c.cfg.Capabilities = allowed
-	if err := config.Save(config.DefaultConfigPath, c.cfg); err != nil {
+	if err := c.persistConfig(); err != nil {
 		log.Printf("ws: failed to persist updated capabilities: %v", err)
 		return
 	}
 	log.Printf("ws: capabilities updated: %v", allowed)
+}
+
+// handleProbesUpdate zpracuje server-push zprávu probes_update (Modul B,
+// FLEET.B.05) — mirror handleCapabilitiesUpdate výše, jen pro custom probe
+// definice. Každá Binary je znovu ověřena proti internal/probe.
+// AllowedBinaries PŘED zapsáním do cfg.Probes (fail-closed: neznámá binárka
+// se v tichosti zahodí ze seznamu a zaloguje jako varování — zbytek
+// seznamu se zpracuje normálně, přesně jako handleCapabilitiesUpdate dělá
+// pro nepovolené capabilities).
+func (c *Client) handleProbesUpdate(items []probe.ProbeDefinition) {
+	var allowed []probe.ProbeDefinition
+	for _, def := range items {
+		if err := probe.ValidateDefinition(def); err != nil {
+			log.Printf("ws: probe definition rejected by allowlist: id=%s binary=%q: %v", def.ID, def.Binary, err)
+			continue
+		}
+		allowed = append(allowed, def)
+	}
+
+	c.probesMu.Lock()
+	c.cfg.Probes = allowed
+	c.probesMu.Unlock()
+
+	if err := c.persistConfig(); err != nil {
+		log.Printf("ws: failed to persist updated probes: %v", err)
+		return
+	}
+	log.Printf("ws: probes updated: %d probe(s)", len(allowed))
 }
 
 // handleRevoke provede odvolání: smaže lokální data a (best-effort) zastaví
@@ -761,6 +826,118 @@ func (c *Client) SendCISScanResult(result cis.ScanResult) {
 		AgentID:    c.cfg.AgentID,
 		ScanResult: result,
 	})
+}
+
+// probeResultMsg reports a single custom-probe execution to the gateway
+// (Modul B, FLEET.B.07). Wire contract: {"type":"probe_result",
+// "agent_id":...,"probe_definition_id":...,"output":...,"exit_code":...,
+// "truncated":...,"error":...,"collected_at":...} — gateway is expected to
+// relay this to sencai-backend's POST /probe-results/report
+// (accessServiceSecret) once that backend route exists; out of scope for
+// this repo/change (agent-side collection only).
+type probeResultMsg struct {
+	Type              string `json:"type"`
+	AgentID           string `json:"agent_id"`
+	ProbeDefinitionID string `json:"probe_definition_id"`
+	Output            string `json:"output"`
+	ExitCode          int    `json:"exit_code"`
+	Truncated         bool   `json:"truncated"`
+	Error             string `json:"error,omitempty"`
+	CollectedAt       string `json:"collected_at"`
+}
+
+// sendProbeResult odešle probe_result zprávu zpět na gateway. Na rozdíl od
+// SendPatchScanResult/SendInventoryResult/SendCISScanResult výše NENÍ tohle
+// samostatně capability-gated — gating pro probe se odehrává dřív, v
+// RunDueProbes, PŘED voláním probe.Execute (viz jeho doc comment: na
+// rozdíl od scan reportingu výše je tady citlivá věc samotné SPUŠTĚNÍ, ne
+// jen odeslání výsledku), takže volající sem předává už jen výsledky
+// probe, které skutečně proběhly.
+func (c *Client) sendProbeResult(def probe.ProbeDefinition, result probe.Result) {
+	msg := probeResultMsg{
+		Type:              "probe_result",
+		AgentID:           c.cfg.AgentID,
+		ProbeDefinitionID: def.ID,
+		Output:            result.Output,
+		ExitCode:          result.ExitCode,
+		Truncated:         result.Truncated,
+		Error:             result.Error,
+		CollectedAt:       time.Now().UTC().Format(time.RFC3339),
+	}
+	c.sendResult("probe_result", msg)
+}
+
+// selectDueProbes is the pure scheduling decision RunDueProbes drives: it
+// returns the subset of defs that are both currently permitted (capability
+// "probe" granted) and due (never run, or interval elapsed since lastRun).
+// Kept side-effect-free and independent of *Client/network state
+// specifically so it can be exercised directly by table-driven tests
+// without needing a live WS connection.
+func selectDueProbes(caps []string, defs []probe.ProbeDefinition, lastRun map[string]time.Time, now time.Time) []probe.ProbeDefinition {
+	if !hasCapability(caps, "probe") {
+		return nil
+	}
+	var due []probe.ProbeDefinition
+	for _, def := range defs {
+		interval := time.Duration(def.IntervalMinutes) * time.Minute
+		if interval <= 0 {
+			interval = time.Hour
+		}
+		if last, ok := lastRun[def.ID]; ok && now.Sub(last) < interval {
+			continue
+		}
+		due = append(due, def)
+	}
+	return due
+}
+
+// RunDueProbes executes any custom probe (Modul B, FLEET.B.06) whose
+// interval has elapsed since its last run, and reports each result back to
+// the gateway. Called periodically from cmd/start.go's own ticker — mirrors
+// the patch/inventory/CIS scan goroutine pattern in shape, but NOT in
+// gating semantics.
+//
+// Unlike patch/inventory/CIS scans — where the local scan always runs
+// locally and only the *report* is capability-gated — a probe *executes* an
+// operator-supplied binary (even though allowlisted), so the "probe"
+// capability gates execution itself: without the grant, RunDueProbes never
+// calls probe.Execute for any definition at all, no matter how many probes
+// are configured (SEC deny-by-default, mirrors handleExec/
+// handleExecuteRunbook above — those gate the sensitive action itself, not
+// just its reporting).
+func (c *Client) RunDueProbes(ctx context.Context) {
+	c.probesMu.Lock()
+	defs := append([]probe.ProbeDefinition(nil), c.cfg.Probes...)
+	caps := append([]string(nil), c.cfg.Capabilities...)
+	if c.probeLastRun == nil {
+		c.probeLastRun = make(map[string]time.Time)
+	}
+	now := time.Now()
+	due := selectDueProbes(caps, defs, c.probeLastRun, now)
+	for _, def := range due {
+		c.probeLastRun[def.ID] = now
+	}
+	c.probesMu.Unlock()
+
+	if len(due) == 0 {
+		if len(defs) > 0 && !hasCapability(caps, "probe") {
+			log.Printf("ws: %d probe(s) configured but not run — agent lacks probe capability", len(defs))
+		}
+		return
+	}
+
+	for _, def := range due {
+		result, err := probe.Execute(ctx, def)
+		if err != nil {
+			// Refused before ever spawning a subprocess (allowlist
+			// rejection or rate limit) — nothing ran, so there is no
+			// result to report.
+			log.Printf("ws: probe %s (%s) not executed: %v", def.ID, def.Name, err)
+			continue
+		}
+		log.Printf("ws: probe %s (%s) exit_code=%d truncated=%v", def.ID, def.Name, result.ExitCode, result.Truncated)
+		c.sendProbeResult(def, result)
+	}
 }
 
 // sendResult marshals and writes a result-shaped message to the gateway

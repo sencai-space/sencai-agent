@@ -76,7 +76,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 		case <-time.After(10 * time.Minute):
 		}
 		for {
-			result := inventory.Collect(ctx)
+			result := inventory.Collect(ctx, cfg.DockerSocketPath)
 			if result.Error != "" {
 				log.Printf("inventory scan error: %s", result.Error)
 			} else {
@@ -122,6 +122,27 @@ func runStart(cmd *cobra.Command, args []string) error {
 					result.HardeningScore, result.TotalTests, result.WarningCount, result.SuggestionCount)
 			}
 			client.SendCISScanResult(result)
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+
+	// Custom-probe goroutina: spouští operátorem definované probe (Modul B,
+	// FLEET.B.06) na jejich vlastních, per-probe intervalech. Na rozdíl od
+	// patch/inventory/CIS scanů výše, které mají vlastní 24h tikery a
+	// odesílání gatují až na konci, tady RunDueProbes samo rozhoduje CO
+	// spustit (podle capability "probe" a per-probe interval_minutes) —
+	// tenhle tiker jen říká "zkontroluj, jestli je něco splatné" v hrubším
+	// společném kroku (1 min), viz RunDueProbes/selectDueProbes doc comment
+	// v internal/ws/client.go pro přesné odůvodnění.
+	go func() {
+		ticker := time.NewTicker(1 * time.Minute)
+		defer ticker.Stop()
+		for {
+			client.RunDueProbes(ctx)
 			select {
 			case <-ctx.Done():
 				return

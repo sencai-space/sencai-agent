@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/sencai/sencai-agent/internal/probe"
 )
 
 const (
@@ -19,6 +21,10 @@ const (
 	ConfigDir = "/etc/sencai-agent"
 	// DefaultConfigPath je výchozí umístění konfiguračního souboru.
 	DefaultConfigPath = "/etc/sencai-agent/config.yaml"
+	// defaultDockerSocketPath je výchozí cesta k Docker Engine API unix
+	// socketu, použitá pokud DockerSocketPath v configu není nastavená
+	// (Modul B, FLEET.B.02).
+	defaultDockerSocketPath = "/var/run/docker.sock"
 )
 
 // Config je perzistovaný stav agenta po enrollmentu.
@@ -35,6 +41,18 @@ type Config struct {
 	LokiURL            string   `yaml:"loki_url"`
 	LogFilePatterns    []string `yaml:"log_file_patterns"`
 	OrgID              string   `yaml:"org_id"`
+
+	// DockerSocketPath je cesta k Docker Engine API unix socketu použitá
+	// při BOM sběru (internal/inventory.CollectDocker). Prázdná hodnota
+	// znamená default "/var/run/docker.sock" — viz Load() níže.
+	DockerSocketPath string `yaml:"docker_socket_path"`
+
+	// Probes je aktuální sada operátorem definovaných custom probe, doručená
+	// server-push zprávou "probes_update" a persistovaná stejně jako
+	// Capabilities (Modul B, FLEET.B.05/B.06). Každý prvek je znovu ověřen
+	// proti internal/probe.AllowedBinaries před uložením — viz
+	// internal/ws/client.go handleProbesUpdate.
+	Probes []probe.ProbeDefinition `yaml:"probes"`
 }
 
 // Load načte konfiguraci ze zadané cesty.
@@ -62,6 +80,9 @@ func Load(path string) (*Config, error) {
 			"/var/log/messages",
 			"/var/log/*.log",
 		}
+	}
+	if c.DockerSocketPath == "" {
+		c.DockerSocketPath = defaultDockerSocketPath
 	}
 	return &c, nil
 }
