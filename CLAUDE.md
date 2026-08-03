@@ -16,8 +16,10 @@ k odvolání přes WebSocket-over-TLS s mTLS klientským certifikátem.
 3. **Capability/Revoke** — přijímat server-push zprávy: aktualizaci sady
    schopností (perzistuje se) nebo odvolání (smaže lokální stav a zastaví službu).
 
-Páruje se se službou **agent-gateway** (port `4400`) a se Strapi content-typem
-`sencai-agent`, který eviduje registrované agenty a jejich stav.
+Páruje se se službou **agent-gateway** (port `4400`) a se **sencai-backend (Go)**'s
+content-typem `sencai-agent` (`/api/v1/sencai-agents`), který eviduje registrované
+agenty a jejich stav — repointed ze Strapi 2026-07-29; Strapi i její databáze byly
+smazány 2026-07-30 (viz monorepo `CLAUDE.md`).
 
 ---
 
@@ -59,7 +61,7 @@ revoke:
 ```
 main.go                       # entrypoint → cmd.Execute()
 cmd/
-  root.go                     # cobra root, --config flag, AgentVersion const
+  root.go                     # cobra root, --config flag, AgentVersion var (ldflags-overridable)
   enroll.go                   # POST /enroll, zápis certů + configu
   start.go                    # signal handling + ws.Client.Run
   status.go                   # config + x509 expiry + TCP dial reachability
@@ -79,7 +81,7 @@ internal/
   ws/client.go                # WSS+mTLS klient, heartbeat, reconnect, revoke, whitelist-gated caps
 .github/
   workflows/ci.yml            # PR build: go build + vet + test
-  workflows/release.yml       # Release: cross-compile + cosign keyless signing + SBOM + GHCR push
+  workflows/release.yml       # Release: cross-compile + cosign KMS (key-based) signing + SBOM + GHCR push + GCS mirror
   workflows/package.yml       # deb/rpm balíčky přes nfpm + GPG signing (F2.FLEET.02)
 nfpm.yaml                     # nfpm konfigurace pro .deb/.rpm balíčky
 scripts/postinstall.sh        # deb/rpm postinstall — systemctl enable
@@ -93,27 +95,55 @@ Dockerfile                    # multi-stage → scratch
 
 ## Supply-chain security (F2.FLEET.01)
 
-### CI/CD — cosign + SBOM
+### Distribuce: privátní repo + veřejný GCS mirror
+
+**`sencai-agent` GitHub repo zůstává privátní.** GitHub Releases tam jsou
+build/versioning zdroj pravdy, ale nejsou anonymně stažitelné (private repo
+release assets vyžadují autentizaci) — proto `install.sh` i tenhle dokument
+míří na veřejný GCS bucket `gs://sencai-agent-downloads`
+(`https://storage.googleapis.com/sencai-agent-downloads`), který
+`release.yml` zrcadlí při každém tagovaném releasu. Layout: `/v<verze>/<artefakt>`
+plus kopie do `/latest/` (binárky, `checksums.txt`, `.sig` soubory, `cosign.pub`,
+`install.sh`).
+
+### CI/CD — cosign (KMS key-based) + SBOM
 
 `.github/workflows/release.yml` je spuštěn na push tagu `v*` nebo manuálně.
 
 Postup:
 
-1. Cross-kompilace pro linux/amd64 a linux/arm64 (`CGO_ENABLED=0`).
+1. Cross-kompilace pro linux/amd64 a linux/arm64 (`CGO_ENABLED=0`), verze
+   injektována přes `-ldflags -X github.com/sencai/sencai-agent/cmd.AgentVersion=<tag>`.
 2. `sha256sum` manifest `checksums.txt`.
-3. `cosign sign-blob --yes` (keyless, přes GitHub OIDC) — každý binární soubor
-   i `checksums.txt` dostane `.sig` a `.pem` certifikát v GitHub Release.
-4. `anchore/sbom-action` generuje `sbom.spdx.json` (SPDX formát).
-5. Docker image pushnut na `ghcr.io/sencai/sencai-agent:<tag>`.
+3. Autentizace ke GCP (`google-github-actions/auth`, Workload Identity
+   Federation nebo service-account-key secret — přesné secrets viz komentář
+   v `release.yml` hlavičce).
+4. `cosign sign-blob --yes --key gcpkms://...` (key-based, **ne** keyless) —
+   podepisovací klíč žije v GCP KMS:
+   `projects/sencaispace/locations/europe-west3/keyRings/sencai-release/cryptoKeys/agent-signing/cryptoKeyVersions/1`
+   (EC_SIGN_P256_SHA256). Každý binární soubor i `checksums.txt` dostane
+   `.sig`; `cosign public-key` exportuje odpovídající veřejný klíč jako
+   `cosign.pub` (žádný `.pem` certifikát — key-based signing negeneruje
+   Fulcio cert). **Proč ne keyless:** repo je privátní, a keyless signing by
+   publikoval identitu repa/workflow do veřejného Rekor transparency logu.
+5. `anchore/sbom-action` generuje `sbom.spdx.json` (SPDX formát).
+6. Docker image pushnut na `ghcr.io/sencai/sencai-agent:<tag>`.
+7. Artefakty (binárky, `checksums.txt`, `.sig`, `cosign.pub`, `install.sh`)
+   nahrány do `gs://sencai-agent-downloads/<verze>/` i `/latest/`.
 
-Verifikace staženého binárního souboru:
+Verifikace staženého binárního souboru (key-based — vyžaduje `cosign.pub`,
+ne `--certificate`):
 
 ```bash
 cosign verify-blob \
-  --certificate sencai-agent-linux-amd64.pem \
+  --key cosign.pub \
   --signature sencai-agent-linux-amd64.sig \
   sencai-agent-linux-amd64
 ```
+
+`install.sh` provádí tohle ověření automaticky, pokud je `cosign`
+nainstalovaný — je to doplněk k povinné sha256 checksum kontrole, ne náhrada;
+bez `cosign` na hostu se krok jen přeskočí s hláškou.
 
 ### Self-update s ring rollout
 

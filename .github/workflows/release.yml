@@ -10,10 +10,33 @@ on:
         description: 'Version to build (e.g. v0.1.0)'
         required: true
 
+# GCP auth (cosign KMS signing + GCS upload) — operator must create these
+# GitHub repo secrets before this workflow can run end-to-end:
+#
+#   GCP_WORKLOAD_IDENTITY_PROVIDER  — full WIF provider resource name
+#                                     (projects/.../locations/global/workloadIdentityPools/.../providers/...)
+#   GCP_SERVICE_ACCOUNT_EMAIL       — service account this repo impersonates via WIF;
+#                                     needs roles/cloudkms.signerVerifier on the
+#                                     agent-signing key and write access
+#                                     (roles/storage.objectAdmin or narrower) on
+#                                     gs://sencai-agent-downloads
+#
+# Alternative if WIF is not set up for this repo: drop the two secrets above and
+# instead pass a service-account JSON key via `credentials_json: ${{ secrets.GCP_SA_KEY }}`
+# to the `google-github-actions/auth` step below — WIF is preferred here because it
+# avoids a long-lived key secret, but both are supported by that action.
 permissions:
   contents: write
-  id-token: write  # required for cosign keyless signing
+  id-token: write  # required for GCP Workload Identity Federation (see comment above)
   packages: write  # for GHCR push
+
+env:
+  # Signing key already provisioned in GCP KMS (see CLAUDE.md / platform decision) —
+  # repo stays private, so keyless cosign (which publishes repo/workflow identity to
+  # the public Rekor transparency log) is not appropriate here; key-based signing
+  # against this KMS key is used instead.
+  KMS_KEY_URI: "gcpkms://projects/sencaispace/locations/europe-west3/keyRings/sencai-release/cryptoKeys/agent-signing/cryptoKeyVersions/1"
+  GCS_BUCKET: "sencai-agent-downloads"
 
 jobs:
   build-and-sign:
@@ -30,20 +53,35 @@ jobs:
         run: |
           VERSION="${{ github.ref_name || github.event.inputs.version }}"
           mkdir -p dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-X main.version=${VERSION}" -o dist/sencai-agent-linux-amd64 .
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-X main.version=${VERSION}" -o dist/sencai-agent-linux-arm64 .
+          # cmd.AgentVersion is a `var` precisely so release builds can inject the
+          # real tag here (see cmd/root.go) — the fallback baked into the source
+          # ("0.1.0-dev") is only ever seen on builds that skip this ldflags override.
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-X github.com/sencai/sencai-agent/cmd.AgentVersion=${VERSION}" -o dist/sencai-agent-linux-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-X github.com/sencai/sencai-agent/cmd.AgentVersion=${VERSION}" -o dist/sencai-agent-linux-arm64 .
           cd dist && sha256sum sencai-agent-linux-* > checksums.txt
 
       - name: Install cosign
         uses: sigstore/cosign-installer@v3
 
-      - name: Sign binaries (keyless via OIDC)
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT_EMAIL }}
+
+      - name: Set up gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Export cosign public key
+        run: cosign public-key --key "${KMS_KEY_URI}" > dist/cosign.pub
+
+      - name: Sign binaries (key-based, GCP KMS)
         run: |
           for f in dist/sencai-agent-linux-*; do
-            cosign sign-blob --yes --output-signature "${f}.sig" --output-certificate "${f}.pem" "$f"
+            cosign sign-blob --yes --key "${KMS_KEY_URI}" --output-signature "${f}.sig" "$f"
           done
           # Sign the checksums manifest
-          cosign sign-blob --yes --output-signature dist/checksums.txt.sig --output-certificate dist/checksums.txt.pem dist/checksums.txt
+          cosign sign-blob --yes --key "${KMS_KEY_URI}" --output-signature dist/checksums.txt.sig dist/checksums.txt
 
       - name: Generate SBOM (syft)
         uses: anchore/sbom-action@v0
@@ -63,8 +101,19 @@ jobs:
       - name: Push to GHCR
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-          docker build -t ghcr.io/sencai/sencai-agent:${{ github.ref_name || github.event.inputs.version }} .
+          docker build --build-arg AGENT_VERSION="${{ github.ref_name || github.event.inputs.version }}" -t ghcr.io/sencai/sencai-agent:${{ github.ref_name || github.event.inputs.version }} .
           docker push ghcr.io/sencai/sencai-agent:${{ github.ref_name || github.event.inputs.version }}
+
+      - name: Upload public release mirror to GCS
+        # The GitHub repo stays private (build/versioning source of truth); this
+        # public GCS bucket is the mirror that install.sh and the website point at.
+        # Layout: gs://sencai-agent-downloads/<version>/<artifact> plus a /latest/
+        # copy, so install.sh's default URLs never need to know the current version.
+        run: |
+          VERSION="${{ github.ref_name || github.event.inputs.version }}"
+          cp install.sh dist/install.sh
+          gcloud storage cp dist/* "gs://${GCS_BUCKET}/${VERSION}/"
+          gcloud storage cp dist/* "gs://${GCS_BUCKET}/latest/"
 
       - name: Register agent-update-policy in Strapi
         env:

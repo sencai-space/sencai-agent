@@ -35,37 +35,32 @@ a alert-triggered runbook executor — vše za deny-by-default whitelistem schop
 
 ### Debian / Ubuntu (apt) / RHEL / CentOS / Fedora (rpm)
 
-Signed `.deb` a `.rpm` balíčky jsou publikovány k tagovaným GitHub Releases
-(viz [Bezpečnost a supply-chain](#security--supply-chain)).
+**No public apt/yum repository is published yet.** The `sencai-agent` GitHub
+repo stays private, so `.deb`/`.rpm` packages built and GPG-signed by
+`.github/workflows/package.yml` (přes `nfpm`) are attached only to GitHub
+Releases in that private repo — not downloadable anonymously (the
+`api.github.com`/`github.com/.../releases/download/...` URLs this section
+used to suggest 404 for an unauthenticated `curl`). The binary install below
+(via `install.sh` or the public GCS mirror) is the supported path for now.
 
-```bash
-# Debian/Ubuntu
-VERSION=$(curl -s https://api.github.com/repos/sencai-space/sencai-agent/releases/latest | grep tag_name | cut -d'"' -f4 | tr -d v)
-curl -LO "https://github.com/sencai-space/sencai-agent/releases/download/v${VERSION}/sencai-agent_${VERSION}_amd64.deb"
-sudo dpkg -i "sencai-agent_${VERSION}_amd64.deb"
-```
-
-```bash
-# RHEL/CentOS/Fedora
-VERSION=$(curl -s https://api.github.com/repos/sencai-space/sencai-agent/releases/latest | grep tag_name | cut -d'"' -f4 | tr -d v)
-curl -LO "https://github.com/sencai-space/sencai-agent/releases/download/v${VERSION}/sencai-agent_${VERSION}_amd64.rpm"
-sudo rpm -i "sencai-agent_${VERSION}_amd64.rpm"
-```
-
-Balíčky (`linux/amd64` + `linux/arm64`) staví a podepisuje GPG
-`.github/workflows/package.yml` (přes `nfpm`) — viz níže. Postinstall skript
-(`scripts/postinstall.sh`) automaticky spustí `systemctl daemon-reload` a
-`enable` službu; `scripts/preremove.sh` ji před odinstalací zastaví.
+If you have authenticated access to the private repo, the packages are
+attached to each tagged release as usual and install with `dpkg -i` /
+`rpm -i`; postinstall (`scripts/postinstall.sh`) runs `systemctl
+daemon-reload` + `enable`, and `scripts/preremove.sh` stops the service
+before removal.
 
 ### Universal (curl)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sencai-space/sencai-agent/dev/install.sh | SENCAI_GATEWAY_URL=https://agent-gateway:4400 SENCAI_TOKEN=<token> bash
+curl -fsSL https://storage.googleapis.com/sencai-agent-downloads/latest/install.sh | SENCAI_GATEWAY_URL=https://agent-gateway:4400 SENCAI_TOKEN=<token> bash
 ```
 
-`install.sh` na Debian/Ubuntu hostech (detekce `apt-get`) nejprve nabídne apt
-instalační cestu (deb balíček) a teprve pokud ji odmítnete, pokračuje
-binárním fallbackem popsaným níže.
+`install.sh` samo o sobě je zrcadleno na stejný veřejný GCS bucket jako
+binárky (repo je privátní, takže `raw.githubusercontent.com` na něm
+nefunguje pro anonymní stažení) — viz [Bezpečnost a
+supply-chain](#security--supply-chain). Na Debian/Ubuntu hostech (detekce
+`apt-get`/`dnf`/`yum`/`zypper`) vypíše poznámku výše (žádný veřejný balíčkový
+repozitář zatím) a pokračuje binárním fallbackem popsaným níže.
 
 After installation via deb/rpm, enroll the agent and start the service:
 
@@ -103,7 +98,10 @@ Environment variables:
 | `SENCAI_GATEWAY_URL` | yes | agent-gateway URL, e.g. `https://agent-gateway:4400` |
 | `SENCAI_TOKEN` | yes | one-time enrollment token (alias: `SENCAI_ENROLLMENT_TOKEN`) |
 | `SENCAI_GATEWAY_FINGERPRINT` | no | SHA-256 fingerprint of the gateway's TLS cert — pins TOFU enrollment against MITM; if omitted the installer falls back to `--insecure-tofu` (unverified) and prints a warning |
-| `BINARY_URL` | no | override the release binary URL (placeholder by default) |
+| `BINARY_URL` | no | override the release binary URL (defaults to the public GCS mirror, `.../latest/sencai-agent-linux-<arch>`) |
+| `CHECKSUMS_URL` | no | override the `checksums.txt` URL (defaults alongside `BINARY_URL`) |
+| `SIG_URL` | no | override the cosign `.sig` URL for the optional key-based signature check (defaults to `${BINARY_URL}.sig`) |
+| `COSIGN_PUBKEY_URL` | no | override the cosign public key URL used for the optional signature check (defaults to the GCS mirror's `cosign.pub`) |
 
 ---
 
@@ -310,25 +308,35 @@ Pairs with the **agent-gateway** (port `4400`) and **sencai-backend (Go)**'s
   whitelistovaná v binárce, jinak je zahozena.
 - **Signed releases** — `.github/workflows/release.yml` cross-kompiluje
   linux/amd64 + linux/arm64, podepisuje binárky a `checksums.txt` přes
-  `cosign sign-blob` (keyless, GitHub OIDC), generuje SPDX SBOM
-  (`anchore/sbom-action`) a publikuje GitHub Release + Docker image na
-  `ghcr.io/sencai/sencai-agent`.
+  `cosign sign-blob --key gcpkms://...` (key-based proti GCP KMS klíči, **ne**
+  keyless — repo je privátní, keyless by publikoval jeho identitu do
+  veřejného Rekor logu), generuje SPDX SBOM (`anchore/sbom-action`),
+  publikuje GitHub Release + Docker image na `ghcr.io/sencai/sencai-agent` a
+  zrcadlí artefakty (binárky, `checksums.txt`, `.sig`, `cosign.pub`,
+  `install.sh`) na veřejný GCS bucket `gs://sencai-agent-downloads` pod
+  `/<verze>/` a `/latest/` — repo samo zůstává privátní, bucket je veřejná
+  distribuční cesta.
 - **Signed packages** — `.github/workflows/package.yml` staví `.deb`/`.rpm`
   přes `nfpm` a na tagované release je GPG podepisuje (detached `.asc`
-  signatures).
+  signatures) — reálný OpenPGP klíč, nezávislý na KMS klíči výše (GCP KMS
+  nemůže držet OpenPGP klíč).
 - **Self-update s ring rollout** (`internal/update`) — `sencai-agent update`
   ověří SHA-256 checksum, provede atomickou výměnu binárky se zálohou
   (`.bak`) a umí rollback; nasazení je řízeno ring-assignmentem
   (10 / 50 / 100 %) podle `agent_id`.
 
-Verifikace staženého binárního souboru:
+Verifikace staženého binárního souboru (key-based — vyžaduje `cosign.pub`,
+ne certifikát):
 
 ```bash
 cosign verify-blob \
-  --certificate sencai-agent-linux-amd64.pem \
+  --key cosign.pub \
   --signature sencai-agent-linux-amd64.sig \
   sencai-agent-linux-amd64
 ```
+
+`install.sh` tohle ověření provádí automaticky, pokud je `cosign` na hostu
+nainstalovaný — doplněk k povinné sha256 checksum kontrole, ne náhrada.
 
 Plné detaily (JSON formáty zpráv, gotchas, kód-struktura) viz
 [`CLAUDE.md`](./CLAUDE.md).
@@ -350,5 +358,5 @@ Plné detaily (JSON formáty zpráv, gotchas, kód-struktura) viz
 | | |
 |---|---|
 | **CI/CD** | `ci.yml` builduje, vetuje a testuje (`go build`/`go vet`/`go test`) na push do `main`/`dev` a na PR. Release (`release.yml`) a balíčkování (`package.yml`) běží samostatně na tag `v*` nebo `workflow_dispatch`. Tento repo nemá samostatné Dependency Audit ani Gitleaks workflow (na rozdíl od některých jiných služeb v monorepu). |
-| **Security** | mTLS, cosign keyless signing binárek + SBOM (SPDX), GPG-podepsané `.deb`/`.rpm` balíčky, deny-by-default capability whitelist, atomické self-update s rollbackem a ring rollout. |
+| **Security** | mTLS, cosign key-based signing binárek (GCP KMS) + SBOM (SPDX), GPG-podepsané `.deb`/`.rpm` balíčky, deny-by-default capability whitelist, atomické self-update s rollbackem a ring rollout. |
 | **Image** | Publikováno na `ghcr.io/sencai/sencai-agent:<tag>` (přes `release.yml`); vedle toho na stejném tagu i signed native `.deb`/`.rpm` balíčky (přes `package.yml`). |

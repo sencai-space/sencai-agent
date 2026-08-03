@@ -9,7 +9,13 @@ import (
 
 // AgentVersion je verze agenta. Posílá se gateway při enrollmentu a hlásí
 // se v `status`.
-const AgentVersion = "0.1.0"
+//
+// var, ne const — release build (Dockerfile, .github/workflows/release.yml)
+// ji přepisuje přes `-ldflags "-X github.com/sencai/sencai-agent/cmd.AgentVersion=<verze>"`.
+// Hodnota níže je jen fallback pro build BEZ ldflags override (lokální `go build`,
+// `go run`) — musí zůstat neprázdná, protože `--version`/`status`/startup log
+// na ni spoléhají bez ohledu na to, jak byla binárka postavena.
+var AgentVersion = "0.1.0-dev"
 
 var (
 	// cfg je načtená konfigurace; nil, pokud agent ještě není enrollovaný.

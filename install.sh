@@ -67,14 +67,18 @@ fi
 
 # --- tipy pro správce balíčků -----------------------------------------------
 
-# Check for package managers first
-if command -v apt-get &>/dev/null; then
-  echo "Tip: Install via apt (recommended for Debian/Ubuntu):"
-  echo "  curl -fsSL https://github.com/sencai-space/sencai-agent/releases/latest/download/sencai_KEY.gpg | sudo gpg --dearmor -o /usr/share/keyrings/sencai.gpg"
-  echo "  echo 'deb [signed-by=/usr/share/keyrings/sencai.gpg] https://github.com/sencai-space/sencai-agent/releases/latest/download/ stable main' | sudo tee /etc/apt/sources.list.d/sencai.list"
-  echo "  sudo apt-get update && sudo apt-get install sencai-agent"
+# Poznámka: .deb/.rpm balíčky se dnes staví a GPG-podepisují
+# (.github/workflows/package.yml), ale přikládají se jen k GitHub Release
+# v privátním sencai-agent repu — anonymně/veřejně nestáhnutelné, a žádný
+# veřejný apt/yum repozitář (signed-by / gpg --dearmor) zatím neexistuje.
+# Dřívější tip sem odkazoval na `github.com/.../releases/.../download/` URL,
+# které by na privátním repu vždy vrátily 404 — nenechávat nefunkční návod.
+if command -v apt-get &>/dev/null || command -v dnf &>/dev/null || command -v yum &>/dev/null || command -v zypper &>/dev/null; then
+  echo "Note: no public apt/yum package repository is published yet."
+  echo "Signed .deb/.rpm packages exist but are attached only to GitHub Releases"
+  echo "in the private sencai-agent repo (not fetchable anonymously)."
+  echo "The binary install below is the supported path for now."
   echo ""
-  echo "Or continue with binary install below..."
 fi
 
 # --- detekce architektury ----------------------------------------------------
@@ -90,10 +94,16 @@ case "${RAW_ARCH}" in
 esac
 log "detected architecture: ${ARCH}"
 
-# Placeholder release URL — nahradit skutečnou GHCR/release adresou,
-# až bude release pipeline aktivní.
-BINARY_URL="${BINARY_URL:-https://github.com/sencai/sencai-agent/releases/latest/download/sencai-agent-linux-${ARCH}}"
-CHECKSUMS_URL="${CHECKSUMS_URL:-https://github.com/sencai/sencai-agent/releases/latest/download/checksums.txt}"
+# Veřejná distribuce: GitHub repo zůstává privátní, takže anonymní stažení
+# musí jít přes veřejný GCS bucket, který release.yml zrcadlí při každém
+# tagovaném releasu (viz .github/workflows/release.yml).
+GCS_BASE_URL="https://storage.googleapis.com/sencai-agent-downloads"
+BINARY_URL="${BINARY_URL:-${GCS_BASE_URL}/latest/sencai-agent-linux-${ARCH}}"
+CHECKSUMS_URL="${CHECKSUMS_URL:-${GCS_BASE_URL}/latest/checksums.txt}"
+# Volitelné cosign key-based ověření (viz níže) — signature souboru a KMS
+# public key mirroruje release.yml na stejné místo jako binárku.
+SIG_URL="${SIG_URL:-${BINARY_URL}.sig}"
+COSIGN_PUBKEY_URL="${COSIGN_PUBKEY_URL:-${GCS_BASE_URL}/latest/cosign.pub}"
 BINARY_NAME="sencai-agent-linux-${ARCH}"
 
 # --- instalace binárky -------------------------------------------------------
@@ -130,6 +140,27 @@ else
     exit 1
   fi
   log "checksum verified: ${ACTUAL_SHA256}"
+
+  # Volitelné ověření cosign key-based podpisem (KMS-signed, viz release.yml).
+  # Toto je doplněk k povinné sha256 kontrole výše, ne náhrada — pokud cosign
+  # není nainstalovaný, krok se přeskočí s jasnou hláškou a sha256 checksum
+  # zůstává jediným (povinným) základem ověření integrity.
+  if command -v cosign &>/dev/null; then
+    log "cosign found — verifying key-based signature (optional, in addition to sha256)"
+    curl -fsSL "${SIG_URL}" -o "${DOWNLOAD_DIR}/${BINARY_NAME}.sig"
+    curl -fsSL "${COSIGN_PUBKEY_URL}" -o "${DOWNLOAD_DIR}/cosign.pub"
+    if cosign verify-blob \
+        --key "${DOWNLOAD_DIR}/cosign.pub" \
+        --signature "${DOWNLOAD_DIR}/${BINARY_NAME}.sig" \
+        "${DOWNLOADED_BINARY}"; then
+      log "cosign signature verified"
+    else
+      err "cosign signature verification failed — refusing to install"
+      exit 1
+    fi
+  else
+    log "cosign not installed — skipping optional signature verification (sha256 checksum above is the mandatory baseline; install cosign to also verify the KMS-signed provenance)"
+  fi
 
   install -m 0755 "${DOWNLOADED_BINARY}" "${BINARY_PATH}"
 fi
