@@ -37,7 +37,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 
 	log.Printf("sencai-agent %s starting (agent_id=%s, gateway=%s)", AgentVersion, cfg.AgentID, cfg.GatewayURL)
 
-	client := ws.New(cfg)
+	client := ws.New(cfg, AgentVersion)
 
 	// Patch-scan goroutina: skenuje dostupné aktualizace jednou za 24 h.
 	go func() {
@@ -96,8 +96,12 @@ func runStart(cmd *cobra.Command, args []string) error {
 	}()
 
 	// Log shipping goroutina: odesílá logy do Loki každých 5 minut.
-	// Spustí se pouze pokud je nakonfigurováno LokiURL.
-	go logshipper.RunShipper(ctx, cfg.LokiURL, cfg.AgentID, cfg.OrgID, cfg.LogFilePatterns)
+	// Spustí se pouze pokud je nakonfigurováno LokiURL; cfg.LogShippingEnabled
+	// a log_shipping:system/log_shipping:app capabilities gatují každý
+	// jednotlivý cyklus (viz internal/logshipper.shipOnce) — cfg se předává
+	// jako sdílený ukazatel, takže capabilities_update doručený za běhu
+	// (internal/ws) se projeví na dalším cyklu bez restartu agenta.
+	go logshipper.RunShipper(ctx, cfg)
 
 	// CIS scan goroutina: Lynis hardening audit jednou za 24 h.
 	go func() {

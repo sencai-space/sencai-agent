@@ -17,6 +17,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/inventory"
 	"github.com/sencai/sencai-agent/internal/patch"
 	"github.com/sencai/sencai-agent/internal/probe"
+	"github.com/sencai/sencai-agent/internal/update"
 )
 
 // newTestClient spins up a real (loopback, no TLS) WebSocket pair and
@@ -563,5 +564,194 @@ func TestRunDueProbes_DoesNotRerunBeforeIntervalElapses(t *testing.T) {
 	second := readNext(t)
 	if second["probe_definition_id"] != "second-probe" {
 		t.Fatalf("probe_definition_id = %v, want second-probe (repeat-check must not have re-run within its interval)", second["probe_definition_id"])
+	}
+}
+
+// --- update_available (F6.FLEET.01, self-update) ---
+//
+// TestCheckAndApply_SuccessReplacesBinary/_PostReplaceHealthcheckFailureRollsBack
+// in internal/update's own package tests already cover the full
+// download->verify->replace->healthcheck->rollback pipeline against real
+// (disposable) temp files. Exercising that same success path THROUGH
+// handleUpdateAvailable here would resolve os.Executable() to this test
+// binary itself (internal/update.resolveExecPath has no test-only override
+// reachable from a different package's tests — export_test.go hooks are
+// only compiled for the update package's own `go test` run) — deliberately
+// not attempted; these tests instead cover the parts specific to this
+// package: capability gating, ignoring a malformed push, and a real (not
+// mocked below the HTTP layer) download failure being reported back.
+
+func TestHandleUpdateAvailable_DeniedWithoutCapability(t *testing.T) {
+	c, readNext := newTestClient(t, nil)
+	c.agentVersion = "0.1.0"
+
+	c.handleUpdateAvailable(serverMsg{Type: "update_available", Version: "v0.2.0", Ring: 100})
+
+	got := readNext(t)
+	if got["type"] != "update_result" {
+		t.Errorf("type = %v, want update_result", got["type"])
+	}
+	if got["status"] != "blocked" {
+		t.Errorf("status = %v, want blocked", got["status"])
+	}
+	if got["to_version"] != "v0.2.0" {
+		t.Errorf("to_version = %v, want v0.2.0", got["to_version"])
+	}
+	if errStr, _ := got["error"].(string); !strings.Contains(errStr, "agent:update") {
+		t.Errorf("error = %q, want it to mention the missing capability", errStr)
+	}
+}
+
+// TestHandleUpdateAvailable_MissingVersionIsIgnored proves a push with no
+// version writes no frame at all (same "leaked frame" technique as
+// TestHandleExec_MissingResultIDIsIgnored above).
+func TestHandleUpdateAvailable_MissingVersionIsIgnored(t *testing.T) {
+	c, readNext := newTestClient(t, []string{"agent:update"})
+	c.agentVersion = "0.1.0"
+
+	c.handleUpdateAvailable(serverMsg{Type: "update_available", Version: ""})
+	c.sendUpdateResult("applied", "0.1.0", "v0.2.0", "")
+
+	got := readNext(t)
+	if got["to_version"] != "v0.2.0" {
+		t.Fatalf("expected only the distinguishing second call's frame, got %v", got)
+	}
+}
+
+// TestHandleUpdateAvailable_DownloadFailureReportsFailed points
+// update.DownloadBaseURL at a server that 404s everything, so
+// CheckAndApply fails fast and deterministically (a real HTTP round trip
+// to a local httptest.Server, nothing mocked below that layer) and the
+// failure must be reported back over update_result, never swallowed.
+func TestHandleUpdateAvailable_DownloadFailureReportsFailed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	orig := update.DownloadBaseURL
+	update.DownloadBaseURL = srv.URL
+	t.Cleanup(func() { update.DownloadBaseURL = orig })
+
+	c, readNext := newTestClient(t, []string{"agent:update"})
+	c.agentVersion = "0.1.0"
+
+	c.handleUpdateAvailable(serverMsg{Type: "update_available", Version: "v0.2.0", Ring: 100})
+
+	got := readNext(t)
+	if got["type"] != "update_result" {
+		t.Errorf("type = %v, want update_result", got["type"])
+	}
+	if got["status"] != "failed" {
+		t.Errorf("status = %v, want failed", got["status"])
+	}
+	if got["from_version"] != "0.1.0" {
+		t.Errorf("from_version = %v, want 0.1.0", got["from_version"])
+	}
+	if errStr, _ := got["error"].(string); errStr == "" {
+		t.Error("expected a non-empty error explaining the download failure")
+	}
+	// A failed download must never signal a restart.
+	select {
+	case <-c.restartRequested:
+		t.Fatal("restart was requested despite the update failing")
+	default:
+	}
+}
+
+// --- apply_patches (F2.AGT.04, patch management apply) ---
+
+func TestHandleApplyPatches_DeniedWithoutCapability(t *testing.T) {
+	c, readNext := newTestClient(t, nil)
+
+	c.handleApplyPatches(context.Background(), serverMsg{
+		Type:               "apply_patches",
+		ResultID:           "r1",
+		MaintenanceWindows: []string{"* * * * *"},
+	})
+
+	got := readNext(t)
+	if got["type"] != "patch_apply_result" {
+		t.Errorf("type = %v, want patch_apply_result", got["type"])
+	}
+	if got["status"] != "blocked" {
+		t.Errorf("status = %v, want blocked", got["status"])
+	}
+	if got["result_id"] != "r1" {
+		t.Errorf("result_id = %v, want r1", got["result_id"])
+	}
+	if errStr, _ := got["error"].(string); !strings.Contains(errStr, "patch_management:apply") {
+		t.Errorf("error = %q, want it to mention the missing capability", errStr)
+	}
+}
+
+// TestHandleApplyPatches_MissingResultIDIsIgnored proves the missing-
+// result_id request writes no frame at all (same "leaked frame" technique
+// as TestHandleExec_MissingResultIDIsIgnored above) — the second,
+// well-formed request is granted AND inside its maintenance window, so it
+// runs for real and (this test container has no apt/dnf/zypper) reports a
+// real package-manager-detection failure, not a fabricated one.
+func TestHandleApplyPatches_MissingResultIDIsIgnored(t *testing.T) {
+	c, readNext := newTestClient(t, []string{"patch_management:apply"})
+
+	c.handleApplyPatches(context.Background(), serverMsg{Type: "apply_patches", MaintenanceWindows: []string{"* * * * *"}})
+	c.handleApplyPatches(context.Background(), serverMsg{Type: "apply_patches", ResultID: "r2", MaintenanceWindows: []string{"* * * * *"}})
+
+	got := readNext(t)
+	if got["result_id"] != "r2" {
+		t.Fatalf("result_id = %v, want r2 (a frame for the missing-result_id request would break ordering)", got["result_id"])
+	}
+}
+
+func TestHandleApplyPatches_OutsideMaintenanceWindowIsSkipped(t *testing.T) {
+	c, readNext := newTestClient(t, []string{"patch_management:apply"})
+
+	c.handleApplyPatches(context.Background(), serverMsg{
+		Type:     "apply_patches",
+		ResultID: "r3",
+		// No maintenance windows at all — InMaintenanceWindow(nil) is
+		// always false, never "anytime".
+	})
+
+	got := readNext(t)
+	if got["type"] != "patch_apply_result" {
+		t.Errorf("type = %v, want patch_apply_result", got["type"])
+	}
+	if got["status"] != "skipped" {
+		t.Errorf("status = %v, want skipped", got["status"])
+	}
+	if got["result_id"] != "r3" {
+		t.Errorf("result_id = %v, want r3", got["result_id"])
+	}
+}
+
+// TestHandleApplyPatches_GrantedAndInWindowReportsRealFailure exercises the
+// real (unmocked) internal/patch.Scan path with the capability granted and
+// an always-matching window. The Go test container has no apt/dnf/zypper
+// (verified: golang:1.22-alpine ships none of the three), so this is a
+// genuine, not simulated, "no supported package manager" failure — same
+// point as the quarantine iptables-unavailable test: the real failure must
+// be surfaced back, never swallowed into a false "completed".
+func TestHandleApplyPatches_GrantedAndInWindowReportsRealFailure(t *testing.T) {
+	c, readNext := newTestClient(t, []string{"patch_management:apply"})
+
+	c.handleApplyPatches(context.Background(), serverMsg{
+		Type:               "apply_patches",
+		ResultID:           "r4",
+		MaintenanceWindows: []string{"* * * * *"},
+	})
+
+	got := readNext(t)
+	if got["type"] != "patch_apply_result" {
+		t.Errorf("type = %v, want patch_apply_result", got["type"])
+	}
+	if got["status"] != "failed" {
+		t.Errorf("status = %v, want failed (no apt/dnf/zypper in this environment)", got["status"])
+	}
+	if got["result_id"] != "r4" {
+		t.Errorf("result_id = %v, want r4", got["result_id"])
+	}
+	if errStr, _ := got["error"].(string); errStr == "" {
+		t.Error("expected a non-empty error explaining the real failure")
 	}
 }

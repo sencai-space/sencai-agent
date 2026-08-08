@@ -32,6 +32,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/pushgateway"
 	"github.com/sencai/sencai-agent/internal/quarantine"
 	"github.com/sencai/sencai-agent/internal/runbook"
+	"github.com/sencai/sencai-agent/internal/update"
 	"github.com/sencai/sencai-agent/internal/whitelist"
 )
 
@@ -49,10 +50,25 @@ const (
 // errRevoked je sentinel signalizující, že agent byl odvolán a má čistě skončit.
 var errRevoked = errors.New("agent revoked")
 
+// errUpdateApplied je sentinel signalizující, že self-update úspěšně
+// vyměnil binárku na disku a proces se má čistě ukončit, aby ho systemd's
+// Restart=always (systemd/sencai-agent.service) restartoval do nové
+// binárky. Stejný vzor jako errRevoked výše — internal/ws nikdy nevolá
+// os.Exit přímo (viz Client.Run's doc comment / README Gotchas); jen vrátí
+// sentinel chybu, kterou cmd/start.go zpracuje jako čisté ukončení (exit 0).
+var errUpdateApplied = errors.New("agent applied self-update, restarting")
+
 // Client je WebSocket klient agenta.
 type Client struct {
 	cfg      *config.Config
 	pgClient *pushgateway.Client // nil pokud SENCAI_PUSHGATEWAY_URL není nastavena
+
+	// agentVersion je verze BĚŽÍCÍ binárky (cmd.AgentVersion, injektovaná
+	// přes New() — internal/ws samo o sobě verzi nezná). Používá se jako
+	// "from" hodnota pro update.New()/update_result zprávy v
+	// handleUpdateAvailable; nikdy se needituje za běhu (self-update
+	// restartuje celý proces místo hot-swapu verze v paměti).
+	agentVersion string
 
 	mu   sync.Mutex // chrání zápisy do conn (heartbeat vs. control)
 	conn *websocket.Conn
@@ -73,13 +89,26 @@ type Client struct {
 	// který si zaslouží explicitní zámek.
 	probesMu     sync.Mutex
 	probeLastRun map[string]time.Time
+
+	// restartRequested signalizuje runOnce's hlavní select, že
+	// handleUpdateAvailable's goroutina úspěšně aplikovala self-update a
+	// proces se má ukončit (viz errUpdateApplied výše). Bufferováno na 1 —
+	// non-blocking send, jen jednou za běh procesu.
+	restartRequested chan struct{}
 }
 
-// New vytvoří klienta nad danou konfigurací.
+// New vytvoří klienta nad danou konfigurací a verzí BĚŽÍCÍ binárky
+// (cmd.AgentVersion — jediný zdroj pravdy pro "od jaké verze" self-update
+// vychází, viz agentVersion pole výše).
 // Pokud je nastavena ENV SENCAI_PUSHGATEWAY_URL, inicializuje také
 // Pushgateway klienta pro push hostitelských metrik.
-func New(cfg *config.Config) *Client {
-	c := &Client{cfg: cfg, configPath: config.DefaultConfigPath}
+func New(cfg *config.Config, agentVersion string) *Client {
+	c := &Client{
+		cfg:              cfg,
+		agentVersion:     agentVersion,
+		configPath:       config.DefaultConfigPath,
+		restartRequested: make(chan struct{}, 1),
+	}
 	if url := pushgateway.URL(); url != "" {
 		c.pgClient = pushgateway.New(url, cfg.AgentID)
 		log.Printf("pushgateway: enabled (url=%s, agent=%s)", url, cfg.AgentID)
@@ -130,6 +159,19 @@ type serverMsg struct {
 	// timeout_seconds/interval_minutes), so no separate decode type is
 	// needed.
 	Probes []probe.ProbeDefinition `json:"probes,omitempty"`
+	// Pole pro update_available (F6.FLEET.01, self-update) — přesný tvar,
+	// jaký odesílá agent-gateway's POST /bulk-action's force_update akce
+	// ({"type":"update_available","version":...,"ring":...},
+	// internal/server/server.go's handleBulkAction). Ring je jen
+	// informativní/auditní, viz handleUpdateAvailable's doc comment.
+	Version string `json:"version,omitempty"`
+	Ring    int    `json:"ring,omitempty"`
+	// Pole pro apply_patches (F2.AGT.04 patch apply) — přesný tvar, jaký
+	// odesílá agent-gateway's POST /dispatch-patch-apply handler
+	// (handleDispatchPatchApply, internal/server/server.go):
+	// {"type":"apply_patches","result_id":...,"maintenance_windows":[...]}.
+	// ResultID pole výše se sdílí s "exec".
+	MaintenanceWindows []string `json:"maintenance_windows,omitempty"`
 }
 
 // runbookResultMsg je zpráva odesílaná zpět na gateway po dokončení runbooku.
@@ -251,6 +293,9 @@ func (c *Client) Run(ctx context.Context) error {
 		case errors.Is(err, errRevoked):
 			log.Println("ws: agent revoked, shutting down")
 			return nil
+		case errors.Is(err, errUpdateApplied):
+			log.Println("ws: self-update applied, shutting down for systemd to restart into the new binary")
+			return nil
 		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 			return cleanCtxErr(err)
 		}
@@ -324,6 +369,11 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer, wsURL st
 	case err := <-errCh:
 		// První chyba ukončí relaci; cancel zastaví druhou goroutinu.
 		return err
+	case <-c.restartRequested:
+		// handleUpdateAvailable's goroutina úspěšně vyměnila binárku na
+		// disku (F6.FLEET.01, self-update) — ukonči relaci čistě stejným
+		// sentinel-návratovým vzorem jako revoke, viz errUpdateApplied.
+		return errUpdateApplied
 	}
 }
 
@@ -417,6 +467,10 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 			c.handleQuarantine(msg.Reason)
 		case "quarantine_release":
 			c.handleQuarantineRelease(msg.Reason)
+		case "update_available":
+			c.handleUpdateAvailable(msg)
+		case "apply_patches":
+			c.handleApplyPatches(ctx, msg)
 		default:
 			log.Printf("ws: ignoring unknown message type %q", msg.Type)
 		}
@@ -773,6 +827,196 @@ func (c *Client) sendQuarantineAck(msgType string, success bool, errMsg string) 
 	if err := c.conn.WriteJSON(reply); err != nil {
 		log.Printf("ws: %s: send ack failed: %v", msgType, err)
 	}
+}
+
+// updateResultMsg reports the outcome of a self-update attempt back to the
+// gateway (F6.FLEET.01). status is one of "applied" (binary replaced,
+// process about to restart), "failed" (download/verify/replace/healthcheck
+// error — see Error), "skipped" (already at the requested version — not an
+// error), or "blocked" (agent lacks the agent:update capability grant).
+type updateResultMsg struct {
+	Type        string `json:"type"`
+	AgentID     string `json:"agent_id"`
+	Status      string `json:"status"`
+	FromVersion string `json:"from_version,omitempty"`
+	ToVersion   string `json:"to_version,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+// sendUpdateResult odešle update_result zprávu zpět na gateway
+// (fire-and-forget, stejný vzor jako patch/inventory/cis scan reporty —
+// sendResult už řeší mutex-guarded zápis a "connection closed" případ).
+func (c *Client) sendUpdateResult(status, fromVersion, toVersion, errMsg string) {
+	c.sendResult("update_result", updateResultMsg{
+		Type:        "update_result",
+		AgentID:     c.cfg.AgentID,
+		Status:      status,
+		FromVersion: fromVersion,
+		ToVersion:   toVersion,
+		Error:       errMsg,
+	})
+}
+
+// handleUpdateAvailable zpracuje server-push zprávu update_available
+// (F6.FLEET.01, self-update) — poslanou z agent-gateway's POST
+// /bulk-action's force_update akce
+// ({"type":"update_available","version":...,"ring":...}, viz
+// agent-gateway/internal/server/server.go's handleBulkAction).
+//
+// Vyžaduje lokálně grantovanou capability "agent:update" (SEC-192 defense
+// in depth — stejná disciplína jako runbook:execute/exec/quarantine:* výše;
+// chrání i případ, kdy by gateway kanál byl kompromitován a poslal
+// update_available bez odpovídajícího grantu).
+//
+// msg.Ring je jen informativní/auditní, ne druhá brána — gateway zprávu
+// poslala PŘÍMO tomuto konkrétnímu spojení (bulk-action's dispatch už
+// vybral, které agent_id message dostanou, ring tam slouží jen k sestavení
+// "cohorts" odpovědi operátorovi), takže tady by re-enforcement ringu jen
+// duplikoval rozhodnutí, které fleet control plane (operátor přes admin UI)
+// už udělal, a mohl by aktivně bránit legitimnímu override (např. hotfix
+// mimo běžné pořadí ringů). Viz update.CheckAndApply's doc comment pro
+// stejné zdůvodnění na druhé straně volání.
+//
+// Stahování/ověření/výměna binárky běží v goroutině (může trvat desítky
+// sekund) — nesmí blokovat readLoop od zpracování dalších zpráv (heartbeat
+// jde samostatnou goroutinou, ale exec/runbook by čekaly). Po úspěšné
+// aplikaci signalizuje restart přes c.restartRequested (viz errUpdateApplied
+// / runOnce) — proces se ukončí čistě, systemd's Restart=always ho vrátí
+// zpátky už s novou binárkou na disku.
+func (c *Client) handleUpdateAvailable(msg serverMsg) {
+	if msg.Version == "" {
+		log.Printf("ws: update_available: missing version, ignoring")
+		return
+	}
+
+	if !hasCapability(c.cfg.Capabilities, "agent:update") {
+		log.Printf("ws: update_available: version=%s denied — agent lacks agent:update capability", msg.Version)
+		c.sendUpdateResult("blocked", c.agentVersion, msg.Version, "denied: agent lacks agent:update capability grant")
+		return
+	}
+
+	go func() {
+		log.Printf("ws: update_available: version=%s ring=%d%%", msg.Version, msg.Ring)
+
+		updater := update.New(c.agentVersion, c.cfg.AgentID)
+		// context.Background(), ne readLoop's relační ctx: stahování/ověření
+		// má vlastní vnitřní timeouty (internal/update's downloadTimeout/
+		// healthcheckTimeout) a nesmí být zrušeno pouhým WS
+		// odpojením/reconnectem uprostřed — AtomicReplace se navíc spustí
+		// teprve PO ověřeném checksum+healthcheck, takže není žádný nebezpečný
+		// částečný stav, který by bylo potřeba zrušením ctx chránit.
+		updated, newVersion, err := updater.CheckAndApply(context.Background(), msg.Version, msg.Ring)
+		if err != nil {
+			log.Printf("ws: update_available: version=%s failed: %v", msg.Version, err)
+			c.sendUpdateResult("failed", c.agentVersion, msg.Version, err.Error())
+			return
+		}
+		if !updated {
+			log.Printf("ws: update_available: version=%s no-op (already at %s)", msg.Version, newVersion)
+			c.sendUpdateResult("skipped", c.agentVersion, newVersion, "")
+			return
+		}
+
+		log.Printf("ws: update_available: applied %s -> %s", c.agentVersion, newVersion)
+		c.sendUpdateResult("applied", c.agentVersion, newVersion, "")
+
+		select {
+		case c.restartRequested <- struct{}{}:
+		default:
+			// Už je nastavené (nemělo by nastat, jedno spuštění na proces) —
+			// nic dalšího udělat netřeba, runOnce se stejně ukončí.
+		}
+	}()
+}
+
+// patchApplyResultMsg reports the outcome of a server-triggered
+// "apply_patches" command (F2.AGT.04) back to the gateway. status is one of
+// "completed" (patch.Apply ran, AppliedCount/Error reflect its outcome —
+// note a package-manager error surfaces as status "failed", not a
+// "completed" with a non-empty Error, to keep this consistent with
+// exec_result's own completed/failed distinction), "blocked" (agent lacks
+// patch_management:apply), or "skipped" (capability granted, but the
+// current time is outside every window in maintenance_windows — not an
+// error, just not the right moment).
+type patchApplyResultMsg struct {
+	Type         string `json:"type"`
+	ResultID     string `json:"result_id"`
+	AppliedCount int    `json:"applied_count"`
+	PackageMgr   string `json:"package_mgr,omitempty"`
+	Error        string `json:"error,omitempty"`
+	Status       string `json:"status"`
+}
+
+// sendPatchApplyResult odešle patch_apply_result zprávu zpět na gateway
+// (fire-and-forget, sendResult už řeší mutex-guarded zápis).
+func (c *Client) sendPatchApplyResult(resultID, status string, appliedCount int, pkgMgr, errMsg string) {
+	c.sendResult("patch_apply_result", patchApplyResultMsg{
+		Type:         "patch_apply_result",
+		ResultID:     resultID,
+		AppliedCount: appliedCount,
+		PackageMgr:   pkgMgr,
+		Error:        errMsg,
+		Status:       status,
+	})
+}
+
+// handleApplyPatches zpracuje server-push zprávu apply_patches (F2.AGT.04,
+// patch management — poslanou z agent-gateway's POST
+// /dispatch-patch-apply). Na rozdíl od patch.Scan (cmd/start.go's 24h
+// goroutina, běží vždy) je patch.Apply destruktivní/rušivá operace, gated
+// DVOJITĚ:
+//  1. lokálně grantovaná capability "patch_management:apply" (SEC-192
+//     defense in depth, stejný vzor jako runbook:execute/exec/
+//     quarantine:*/agent:update výše — gateway sama capability taky
+//     kontroluje před dispatchem, tohle je druhá, nezávislá brána).
+//  2. `patch.InMaintenanceWindow(msg.MaintenanceWindows)` — MUSÍ být true.
+//     `InMaintenanceWindow` vrací `false` pro PRÁZDNÝ seznam oken (žádné
+//     okno nakonfigurováno = nikdy neaplikovat, ne "kdykoliv") — volající
+//     (gateway/operátor) musí explicitně poslat aspoň jedno okno, ve
+//     kterém se aplikace právě nachází, jinak se apply vždy odmítne jako
+//     "skipped", i s grantovanou capability.
+//
+// Package manager se zjišťuje čerstvým `patch.Scan` těsně před `patch.Apply`
+// (ne z výsledku předchozí 24h scan goroutiny) — jednodušší a spolehlivější
+// než sdílet stav napříč nezávislými goroutinami jen kvůli jednomu poli.
+func (c *Client) handleApplyPatches(ctx context.Context, msg serverMsg) {
+	if msg.ResultID == "" {
+		log.Printf("ws: apply_patches: missing result_id, ignoring")
+		return
+	}
+
+	if !hasCapability(c.cfg.Capabilities, "patch_management:apply") {
+		log.Printf("ws: apply_patches: result_id=%s denied — agent lacks patch_management:apply capability", msg.ResultID)
+		c.sendPatchApplyResult(msg.ResultID, "blocked", 0, "", "denied: agent lacks patch_management:apply capability grant")
+		return
+	}
+
+	if !patch.InMaintenanceWindow(msg.MaintenanceWindows) {
+		log.Printf("ws: apply_patches: result_id=%s skipped — outside all configured maintenance windows", msg.ResultID)
+		c.sendPatchApplyResult(msg.ResultID, "skipped", 0, "", "current time is outside every configured maintenance window")
+		return
+	}
+
+	go func() {
+		log.Printf("ws: apply_patches: result_id=%s starting (maintenance_windows=%v)", msg.ResultID, msg.MaintenanceWindows)
+
+		scanResult := patch.Scan(ctx)
+		if scanResult.Error != "" {
+			log.Printf("ws: apply_patches: result_id=%s package manager detection failed: %s", msg.ResultID, scanResult.Error)
+			c.sendPatchApplyResult(msg.ResultID, "failed", 0, "", scanResult.Error)
+			return
+		}
+
+		count, errStr := patch.Apply(ctx, scanResult.PackageMgr)
+		if errStr != "" {
+			log.Printf("ws: apply_patches: result_id=%s apply failed: %s", msg.ResultID, errStr)
+			c.sendPatchApplyResult(msg.ResultID, "failed", count, scanResult.PackageMgr, errStr)
+			return
+		}
+
+		log.Printf("ws: apply_patches: result_id=%s completed (package_mgr=%s)", msg.ResultID, scanResult.PackageMgr)
+		c.sendPatchApplyResult(msg.ResultID, "completed", count, scanResult.PackageMgr, "")
+	}()
 }
 
 // SendPatchScanResult reports a completed patch-scan cycle to the gateway
