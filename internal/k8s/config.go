@@ -13,6 +13,16 @@ import (
 // chart/flat manifest ConfigMap default (SENCAI_HEARTBEAT_INTERVAL: "30").
 const defaultHeartbeatIntervalSeconds = 30
 
+// defaultIdentitySecretName matches k8s-agent's own Helm chart/flat
+// manifest default for the Secret this agent uses to persist its
+// registration identity (agentId + connectionToken) across restarts — see
+// identity.go's own doc comment for why this exists. A fixed, well-known
+// default lets the flat manifest (which has no Helm release-name
+// templating) work without setting SENCAI_IDENTITY_SECRET_NAME at all; the
+// Helm chart sets it explicitly to a release-name-prefixed value so
+// multiple releases in the same namespace never collide.
+const defaultIdentitySecretName = "sencai-agent-identity"
+
 // Config is this binary's env-derived configuration. Field names below
 // are chosen for Go readability; the env var names LoadConfig actually
 // reads are fixed by k8s-agent's already-deployed Helm chart/flat
@@ -45,6 +55,12 @@ type Config struct {
 	// HeartbeatInterval is how often Run sends a heartbeat
 	// (SENCAI_HEARTBEAT_INTERVAL, seconds). Defaults to 30s.
 	HeartbeatInterval time.Duration
+	// IdentitySecretName is the name of the Kubernetes Secret, in this
+	// agent's own namespace (see Namespace above), used to persist the
+	// registration identity (agentId + connectionToken) across restarts
+	// (SENCAI_IDENTITY_SECRET_NAME). Optional — defaults to
+	// defaultIdentitySecretName. Never empty after LoadConfig returns.
+	IdentitySecretName string
 }
 
 // LoadConfig reads Config from the environment and validates it
@@ -91,12 +107,18 @@ func LoadConfig() (*Config, error) {
 		interval = n
 	}
 
+	identitySecretName := os.Getenv("SENCAI_IDENTITY_SECRET_NAME")
+	if identitySecretName == "" {
+		identitySecretName = defaultIdentitySecretName
+	}
+
 	return &Config{
-		APIURL:            apiURL,
-		ClusterName:       clusterName,
-		OrganisationID:    os.Getenv("SENCAI_ORGANISATION_ID"),
-		RegistrationToken: registrationToken,
-		Namespace:         os.Getenv("SENCAI_NAMESPACE"),
-		HeartbeatInterval: time.Duration(interval) * time.Second,
+		APIURL:             apiURL,
+		ClusterName:        clusterName,
+		OrganisationID:     os.Getenv("SENCAI_ORGANISATION_ID"),
+		RegistrationToken:  registrationToken,
+		Namespace:          os.Getenv("SENCAI_NAMESPACE"),
+		HeartbeatInterval:  time.Duration(interval) * time.Second,
+		IdentitySecretName: identitySecretName,
 	}, nil
 }

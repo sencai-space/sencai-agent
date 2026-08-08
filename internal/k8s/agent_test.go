@@ -1,7 +1,9 @@
 package k8s
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -11,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -24,6 +28,19 @@ func withFastBackoff(t *testing.T) {
 	RegisterMaxBackoff = 20 * time.Millisecond
 	t.Cleanup(func() {
 		RegisterInitialBackoff, RegisterMaxBackoff = origInitial, origMax
+	})
+}
+
+// withFastReRegistrationCooldown overrides ReRegistrationCooldown for the
+// duration of a test — same rationale as withFastBackoff above, needed by
+// any test that drives Run() through more than one heartbeat-triggered
+// re-registration.
+func withFastReRegistrationCooldown(t *testing.T, d time.Duration) {
+	t.Helper()
+	orig := ReRegistrationCooldown
+	ReRegistrationCooldown = d
+	t.Cleanup(func() {
+		ReRegistrationCooldown = orig
 	})
 }
 
@@ -52,10 +69,11 @@ func TestRun_RegistersAndHeartbeats(t *testing.T) {
 	defer srv.Close()
 
 	cfg := &Config{
-		APIURL:            srv.URL,
-		ClusterName:       "my-cluster",
-		RegistrationToken: "reg-tok",
-		HeartbeatInterval: 10 * time.Millisecond,
+		APIURL:             srv.URL,
+		ClusterName:        "my-cluster",
+		RegistrationToken:  "reg-tok",
+		IdentitySecretName: testIdentitySecretName,
+		HeartbeatInterval:  10 * time.Millisecond,
 	}
 	deps := Deps{
 		Config:       cfg,
@@ -123,10 +141,11 @@ func TestRun_ReRegistersOnTokenInvalid(t *testing.T) {
 	defer srv.Close()
 
 	cfg := &Config{
-		APIURL:            srv.URL,
-		ClusterName:       "my-cluster",
-		RegistrationToken: "reg-tok",
-		HeartbeatInterval: 10 * time.Millisecond,
+		APIURL:             srv.URL,
+		ClusterName:        "my-cluster",
+		RegistrationToken:  "reg-tok",
+		IdentitySecretName: testIdentitySecretName,
+		HeartbeatInterval:  10 * time.Millisecond,
 	}
 	deps := Deps{
 		Config:       cfg,
@@ -161,10 +180,11 @@ func TestRun_PermanentRegistrationFailureReturnsError(t *testing.T) {
 	defer srv.Close()
 
 	cfg := &Config{
-		APIURL:            srv.URL,
-		ClusterName:       "my-cluster",
-		RegistrationToken: "bad-tok",
-		HeartbeatInterval: 10 * time.Millisecond,
+		APIURL:             srv.URL,
+		ClusterName:        "my-cluster",
+		RegistrationToken:  "bad-tok",
+		IdentitySecretName: testIdentitySecretName,
+		HeartbeatInterval:  10 * time.Millisecond,
 	}
 	deps := Deps{
 		Config:       cfg,
@@ -203,10 +223,11 @@ func TestRun_TransientRegistrationFailureThenSucceeds(t *testing.T) {
 	defer srv.Close()
 
 	cfg := &Config{
-		APIURL:            srv.URL,
-		ClusterName:       "my-cluster",
-		RegistrationToken: "reg-tok",
-		HeartbeatInterval: 50 * time.Millisecond,
+		APIURL:             srv.URL,
+		ClusterName:        "my-cluster",
+		RegistrationToken:  "reg-tok",
+		IdentitySecretName: testIdentitySecretName,
+		HeartbeatInterval:  50 * time.Millisecond,
 	}
 	deps := Deps{
 		Config:       cfg,
@@ -237,10 +258,11 @@ func TestRun_CleanShutdownOnContextCancel(t *testing.T) {
 	defer srv.Close()
 
 	cfg := &Config{
-		APIURL:            srv.URL,
-		ClusterName:       "my-cluster",
-		RegistrationToken: "reg-tok",
-		HeartbeatInterval: 5 * time.Second, // long enough that only shutdown ends the test
+		APIURL:             srv.URL,
+		ClusterName:        "my-cluster",
+		RegistrationToken:  "reg-tok",
+		IdentitySecretName: testIdentitySecretName,
+		HeartbeatInterval:  5 * time.Second, // long enough that only shutdown ends the test
 	}
 	deps := Deps{
 		Config:       cfg,
@@ -267,5 +289,362 @@ func TestRun_CleanShutdownOnContextCancel(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run() did not return within 2s of context cancellation")
+	}
+}
+
+// --- Identity persistence ---------------------------------------------
+
+func TestRun_PersistedIdentitySkipsRegistration(t *testing.T) {
+	withFastBackoff(t)
+
+	var registerCalls int32
+	var heartbeatCalls int32
+	var capturedToken atomic.Value
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/register"):
+			// Must never be hit — a valid persisted identity means Run
+			// skips registration entirely (see CLAUDE.md "Hotovo znamená").
+			atomic.AddInt32(&registerCalls, 1)
+			t.Errorf("unexpected call to /register — a valid persisted identity was available and should have been reused")
+			w.WriteHeader(http.StatusInternalServerError)
+		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			atomic.AddInt32(&heartbeatCalls, 1)
+			capturedToken.Store(r.Header.Get("X-K8s-Agent-Token"))
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cs := fake.NewSimpleClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: testIdentitySecretName, Namespace: "sencai-system"},
+		Data: map[string][]byte{
+			secretKeyAgentID:         []byte("persisted-agent-id"),
+			secretKeyConnectionToken: []byte("persisted-conn-tok"),
+		},
+	})
+
+	cfg := &Config{
+		APIURL:             srv.URL,
+		ClusterName:        "my-cluster",
+		RegistrationToken:  "reg-tok",
+		Namespace:          "sencai-system",
+		IdentitySecretName: testIdentitySecretName,
+		HeartbeatInterval:  10 * time.Millisecond,
+	}
+	deps := Deps{
+		Config:       cfg,
+		Backend:      NewBackendClient(srv.URL, nil, "0.1.0-test"),
+		Clientset:    cs,
+		AgentVersion: "0.1.0-test",
+		Logger:       discardLogger(),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	if err := Run(ctx, deps); err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+
+	if got := atomic.LoadInt32(&registerCalls); got != 0 {
+		t.Errorf("register calls = %d, want exactly 0 (persisted identity must be reused, never re-registered)", got)
+	}
+	if got := atomic.LoadInt32(&heartbeatCalls); got < 1 {
+		t.Errorf("heartbeat calls = %d, want at least 1", got)
+	}
+	if got := capturedToken.Load(); got != "persisted-conn-tok" {
+		t.Errorf("heartbeat token = %v, want the persisted connection token", got)
+	}
+}
+
+func TestRun_NoPersistedIdentityRegistersAndWritesSecret(t *testing.T) {
+	withFastBackoff(t)
+
+	var registerCalls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/register"):
+			atomic.AddInt32(&registerCalls, 1)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"data":{"agentId":"fresh-agent-id","connectionToken":"fresh-conn-tok","clusterName":"c"}}`))
+		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cs := fake.NewSimpleClientset() // no identity secret present
+
+	cfg := &Config{
+		APIURL:             srv.URL,
+		ClusterName:        "my-cluster",
+		RegistrationToken:  "reg-tok",
+		Namespace:          "sencai-system",
+		IdentitySecretName: testIdentitySecretName,
+		HeartbeatInterval:  10 * time.Millisecond,
+	}
+	deps := Deps{
+		Config:       cfg,
+		Backend:      NewBackendClient(srv.URL, nil, "0.1.0-test"),
+		Clientset:    cs,
+		AgentVersion: "0.1.0-test",
+		Logger:       discardLogger(),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	if err := Run(ctx, deps); err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+
+	if got := atomic.LoadInt32(&registerCalls); got != 1 {
+		t.Errorf("register calls = %d, want exactly 1", got)
+	}
+
+	secret, err := cs.CoreV1().Secrets("sencai-system").Get(context.Background(), testIdentitySecretName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("expected identity secret to have been written, Get() failed: %v", err)
+	}
+	if got := string(secret.Data[secretKeyAgentID]); got != "fresh-agent-id" {
+		t.Errorf("secret agentId = %q, want fresh-agent-id", got)
+	}
+	if got := string(secret.Data[secretKeyConnectionToken]); got != "fresh-conn-tok" {
+		t.Errorf("secret connectionToken = %q, want fresh-conn-tok", got)
+	}
+}
+
+func TestRun_HeartbeatTokenInvalidDiscardsIdentityAndReRegisters(t *testing.T) {
+	withFastBackoff(t)
+	withFastReRegistrationCooldown(t, time.Millisecond)
+
+	var registerCalls int32
+	var heartbeatCalls int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/register"):
+			n := atomic.AddInt32(&registerCalls, 1)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"data":{"agentId":"agent-1","connectionToken":"conn-tok-` + strconv.Itoa(int(n)) + `","clusterName":"c"}}`))
+		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			n := atomic.AddInt32(&heartbeatCalls, 1)
+			if n == 1 {
+				// The persisted identity is stale — the server no longer
+				// recognizes it (record deleted / DB restored / etc).
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cs := fake.NewSimpleClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: testIdentitySecretName, Namespace: "sencai-system"},
+		Data: map[string][]byte{
+			secretKeyAgentID:         []byte("stale-agent-id"),
+			secretKeyConnectionToken: []byte("stale-conn-tok"),
+		},
+	})
+
+	cfg := &Config{
+		APIURL:             srv.URL,
+		ClusterName:        "my-cluster",
+		RegistrationToken:  "reg-tok",
+		Namespace:          "sencai-system",
+		IdentitySecretName: testIdentitySecretName,
+		HeartbeatInterval:  10 * time.Millisecond,
+	}
+	deps := Deps{
+		Config:       cfg,
+		Backend:      NewBackendClient(srv.URL, nil, "0.1.0-test"),
+		Clientset:    cs,
+		AgentVersion: "0.1.0-test",
+		Logger:       discardLogger(),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	if err := Run(ctx, deps); err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+
+	if got := atomic.LoadInt32(&registerCalls); got != 1 {
+		t.Errorf("register calls = %d, want exactly 1 (one re-registration after the stale identity was rejected)", got)
+	}
+
+	secret, err := cs.CoreV1().Secrets("sencai-system").Get(context.Background(), testIdentitySecretName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get() identity secret after re-registration: unexpected error: %v", err)
+	}
+	if got := string(secret.Data[secretKeyAgentID]); got != "agent-1" {
+		t.Errorf("secret agentId after re-registration = %q, want agent-1 (the fresh identity, not the stale one)", got)
+	}
+	if got := string(secret.Data[secretKeyConnectionToken]); got != "conn-tok-1" {
+		t.Errorf("secret connectionToken after re-registration = %q, want conn-tok-1 (the stale identity must have been discarded)", got)
+	}
+}
+
+func TestRun_RepeatedHeartbeatRejectionDoesNotLoopForever(t *testing.T) {
+	withFastBackoff(t)
+	// A very short cooldown so this test doesn't need to wait real
+	// wall-clock minutes, but still non-zero so the cooldown-skip branch
+	// genuinely executes at least once (proving it is not silently a
+	// no-op) rather than every attempt racing straight past it.
+	withFastReRegistrationCooldown(t, 5*time.Millisecond)
+
+	var registerCalls int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/register"):
+			atomic.AddInt32(&registerCalls, 1)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"data":{"agentId":"agent-1","connectionToken":"conn-tok","clusterName":"c"}}`))
+		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			// The backend NEVER accepts a heartbeat, no matter how many
+			// times this agent re-registers — the pathological case
+			// maxReRegistrationAttempts/ReRegistrationCooldown exist to
+			// bound.
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &Config{
+		APIURL:             srv.URL,
+		ClusterName:        "my-cluster",
+		RegistrationToken:  "reg-tok",
+		Namespace:          "sencai-system",
+		IdentitySecretName: testIdentitySecretName,
+		HeartbeatInterval:  time.Millisecond, // deliberately faster than the cooldown
+	}
+	deps := Deps{
+		Config:       cfg,
+		Backend:      NewBackendClient(srv.URL, nil, "0.1.0-test"),
+		Clientset:    fake.NewSimpleClientset(),
+		AgentVersion: "0.1.0-test",
+		Logger:       discardLogger(),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var runErr error
+	done := make(chan struct{})
+	go func() {
+		runErr = Run(ctx, deps)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(4 * time.Second):
+		t.Fatal("Run() did not give up and return within 4s — repeated heartbeat rejection must eventually stop retrying, not loop forever")
+	}
+
+	if runErr == nil {
+		t.Fatal("Run() error = nil, want a give-up error after repeated re-registration attempts")
+	}
+
+	// The whole point: with a 1ms heartbeat interval racing against this
+	// bound, an unbounded implementation would call /register hundreds or
+	// thousands of times before the 4s test deadline. A bounded one calls
+	// it once for the initial registration plus at most
+	// maxReRegistrationAttempts re-registrations.
+	got := atomic.LoadInt32(&registerCalls)
+	want := int32(1 + maxReRegistrationAttempts)
+	if got != want {
+		t.Errorf("register calls = %d, want exactly %d (1 initial + %d bounded re-registration attempts) — got a runaway or under-firing loop instead",
+			got, want, maxReRegistrationAttempts)
+	}
+}
+
+func TestRun_ConnectionTokenNeverLogged(t *testing.T) {
+	withFastBackoff(t)
+	withFastReRegistrationCooldown(t, time.Millisecond)
+
+	const initialToken = "super-secret-initial-connection-token"
+	const reRegisteredToken = "super-secret-rotated-connection-token"
+
+	var heartbeatCalls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/register"):
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"data":{"agentId":"agent-1","connectionToken":"` + reRegisteredToken + `","clusterName":"c"}}`))
+		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			n := atomic.AddInt32(&heartbeatCalls, 1)
+			if n == 1 {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Start from a persisted identity (exercises the "reusing persisted
+	// identity" log line) whose token then gets rejected and replaced via
+	// re-registration (exercises the "re-registered" log line) — between
+	// the two, every log call site in Run() that touches a connection
+	// token is exercised at least once.
+	cs := fake.NewSimpleClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: testIdentitySecretName, Namespace: "sencai-system"},
+		Data: map[string][]byte{
+			secretKeyAgentID:         []byte("agent-1"),
+			secretKeyConnectionToken: []byte(initialToken),
+		},
+	})
+
+	var logBuf bytes.Buffer
+	logger := log.New(&logBuf, "", 0)
+
+	cfg := &Config{
+		APIURL:             srv.URL,
+		ClusterName:        "my-cluster",
+		RegistrationToken:  "reg-tok",
+		Namespace:          "sencai-system",
+		IdentitySecretName: testIdentitySecretName,
+		HeartbeatInterval:  10 * time.Millisecond,
+	}
+	deps := Deps{
+		Config:       cfg,
+		Backend:      NewBackendClient(srv.URL, nil, "0.1.0-test"),
+		Clientset:    cs,
+		AgentVersion: "0.1.0-test",
+		Logger:       logger,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	if err := Run(ctx, deps); err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if atomic.LoadInt32(&heartbeatCalls) < 2 {
+		t.Fatalf("heartbeat calls = %d, want at least 2 (need both the rejection and a follow-up)", heartbeatCalls)
+	}
+
+	logged := logBuf.String()
+	if strings.Contains(logged, initialToken) {
+		t.Errorf("log output contains the persisted connection token — it must never be logged:\n%s", logged)
+	}
+	if strings.Contains(logged, reRegisteredToken) {
+		t.Errorf("log output contains the freshly re-registered connection token — it must never be logged:\n%s", logged)
 	}
 }

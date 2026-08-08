@@ -21,6 +21,41 @@ var (
 	RegisterMaxBackoff     = 60 * time.Second
 )
 
+// maxReRegistrationAttempts caps how many times in a row Run will attempt
+// to re-register after a heartbeat rejects the current connection token
+// (ErrHeartbeatTokenInvalid) before giving up and returning an error. A
+// SINGLE re-registration already handles the overwhelmingly common real
+// cause (the backend's own record for this agent is gone — deleted via the
+// fleet UI, a database restore, a revoked/expired registration situation
+// resolved by a fresh token, ...): the very next heartbeat succeeds with
+// the freshly issued connection token, and the counter resets. Needing
+// MORE than a handful of consecutive re-registrations points at something
+// structurally broken (the backend accepting a registration it then
+// immediately, repeatedly treats as invalid) that no amount of
+// client-side retrying can fix — bounding attempts here matches this
+// package's wider "never spin forever on something that can never
+// succeed" discipline (see registerWithBackoff's own Permanent()
+// handling) and lets the failure surface loudly (a real, visible
+// CrashLoopBackOff/non-zero exit an operator can act on) instead of
+// looping quietly forever.
+const maxReRegistrationAttempts = 5
+
+// ReRegistrationCooldown is the minimum spacing Run enforces between two
+// heartbeat-triggered re-registration ATTEMPTS — as opposed to
+// registerWithBackoff's own per-attempt retry pacing, which already
+// governs transient failures WITHIN a single such attempt. Without this,
+// a backend that keeps rejecting freshly issued connection tokens would
+// call /register once per HeartbeatInterval forever (default 30s) —
+// exactly the flood this mechanism exists to prevent, and one that isn't
+// bounded by maxReRegistrationAttempts alone if HeartbeatInterval is set
+// low. Decoupling this from HeartbeatInterval (an operator-adjustable,
+// per-deployment value) means the anti-flood pacing holds regardless of
+// how a given cluster is configured. Package var, not a const — tests
+// override it the same way they override RegisterInitialBackoff/
+// RegisterMaxBackoff above, so a test proving "this doesn't loop forever"
+// doesn't have to wait real wall-clock minutes.
+var ReRegistrationCooldown = 5 * time.Minute
+
 // registerWithBackoff retries Register with capped exponential backoff
 // (1s → 60s doubling by default, mirroring sencai-agent's own WS
 // reconnect backoff convention documented in this repo's CLAUDE.md) — the
@@ -80,6 +115,7 @@ type Deps struct {
 // package exists to close (see package doc comment).
 func Run(ctx context.Context, d Deps) error {
 	kubernetesVersion := ServerVersion(ctx, d.Clientset, d.Logger)
+	ns := namespaceOrDefault(d.Config.Namespace)
 
 	registerParams := RegisterParams{
 		RegistrationToken: d.Config.RegistrationToken,
@@ -90,18 +126,62 @@ func Run(ctx context.Context, d Deps) error {
 		KubernetesVersion: kubernetesVersion,
 	}
 
-	result, err := registerWithBackoff(ctx, d.Backend, registerParams, d.Logger)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return nil
-		}
-		return fmt.Errorf("initial registration failed: %w", err)
+	var agentID, connectionToken string
+
+	// Prefer an identity persisted by a previous run over registering
+	// fresh — this is the whole point of this mechanism (see identity.go's
+	// own doc comment): a restart must not mint a brand-new cluster record
+	// and must not depend on the one-time registration token still being
+	// valid (it may have long since expired, or been revoked, once this
+	// agent is already registered — that's fine, it's never needed
+	// again unless the persisted identity itself turns out to be stale,
+	// see the ErrHeartbeatTokenInvalid handling below).
+	identity, loadErr := LoadIdentity(ctx, d.Clientset, ns, d.Config.IdentitySecretName)
+	if loadErr != nil {
+		// A genuine Kubernetes API problem reading our own Secret (as
+		// opposed to it simply not existing yet, which LoadIdentity
+		// reports as (nil, nil) with no error) — fall back to registering
+		// fresh rather than aborting startup: a fresh registration is
+		// always a safe, if suboptimal, recovery, and refusing to start
+		// over a Secret-read glitch would reintroduce exactly the
+		// unnecessary-crash failure mode this whole mechanism exists to
+		// close.
+		d.Logger.Printf("failed to read persisted identity Secret %s/%s (will register fresh): %v", ns, d.Config.IdentitySecretName, loadErr)
 	}
-	agentID, connectionToken := result.AgentID, result.ConnectionToken
-	d.Logger.Printf("registered: agent_id=%s cluster=%s", agentID, result.ClusterName)
+
+	if identity != nil {
+		agentID, connectionToken = identity.AgentID, identity.ConnectionToken
+		d.Logger.Printf("reusing persisted identity: agent_id=%s (skipping registration)", agentID)
+	} else {
+		result, err := registerWithBackoff(ctx, d.Backend, registerParams, d.Logger)
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return nil
+			}
+			return fmt.Errorf("initial registration failed: %w", err)
+		}
+		agentID, connectionToken = result.AgentID, result.ConnectionToken
+		d.Logger.Printf("registered: agent_id=%s cluster=%s", agentID, result.ClusterName)
+		if serr := SaveIdentity(ctx, d.Clientset, ns, d.Config.IdentitySecretName, Identity{AgentID: agentID, ConnectionToken: connectionToken}); serr != nil {
+			// Best-effort — see SaveIdentity's own doc comment. Worst
+			// case, the next restart just fails to find a valid identity
+			// and registers again, same as every restart did before this
+			// mechanism existed.
+			d.Logger.Printf("failed to persist identity Secret %s/%s (a future restart will register again): %v", ns, d.Config.IdentitySecretName, serr)
+		}
+	}
 
 	ticker := time.NewTicker(d.Config.HeartbeatInterval)
 	defer ticker.Stop()
+
+	// reRegistrationAttempts counts consecutive heartbeat ticks that
+	// needed a re-registration, in a row, with no successful heartbeat in
+	// between — reset to 0 on any successful heartbeat. lastReRegistrationAt
+	// paces re-registration ATTEMPTS at least ReRegistrationCooldown apart.
+	// See maxReRegistrationAttempts/ReRegistrationCooldown's own doc
+	// comments above for the full reasoning.
+	var reRegistrationAttempts int
+	var lastReRegistrationAt time.Time
 
 	for {
 		select {
@@ -114,11 +194,27 @@ func Run(ctx context.Context, d Deps) error {
 
 			switch {
 			case hbErr == nil:
+				reRegistrationAttempts = 0
 				d.Logger.Printf("heartbeat ok: nodes=%s pods=%s namespaces=%s kubernetes_version=%q",
 					fmtCount(m.NodeCount), fmtCount(m.PodCount), fmtCount(m.NamespaceCount), m.KubernetesVersion)
 
 			case errors.Is(hbErr, ErrHeartbeatTokenInvalid):
-				d.Logger.Printf("heartbeat rejected (token invalid or agent record gone) — re-registering: %v", hbErr)
+				if !lastReRegistrationAt.IsZero() {
+					if remaining := ReRegistrationCooldown - time.Since(lastReRegistrationAt); remaining > 0 {
+						d.Logger.Printf("heartbeat rejected (token invalid or agent record gone) — re-registration on cooldown (%s remaining), waiting for a later tick: %v",
+							remaining.Round(time.Second), hbErr)
+						continue
+					}
+				}
+				reRegistrationAttempts++
+				if reRegistrationAttempts > maxReRegistrationAttempts {
+					return fmt.Errorf("giving up after %d consecutive re-registration attempts triggered by heartbeat rejection — "+
+						"the backend keeps rejecting a freshly issued connection token, which retrying can never fix on its own; "+
+						"check this cluster's k8s-agent record on the backend (%w)", maxReRegistrationAttempts, hbErr)
+				}
+				lastReRegistrationAt = time.Now()
+				d.Logger.Printf("heartbeat rejected (token invalid or agent record gone) — re-registering (attempt %d/%d): %v",
+					reRegistrationAttempts, maxReRegistrationAttempts, hbErr)
 				newResult, rerr := registerWithBackoff(ctx, d.Backend, registerParams, d.Logger)
 				if rerr != nil {
 					if errors.Is(rerr, context.Canceled) {
@@ -130,14 +226,15 @@ func Run(ctx context.Context, d Deps) error {
 					}
 					// Transient failure re-registering — don't spin a
 					// second retry loop inside this tick; the outer
-					// heartbeat ticker already paces the next attempt,
-					// so this naturally rate-limits to once per
-					// HeartbeatInterval rather than busy-looping.
+					// heartbeat ticker already paces the next attempt.
 					d.Logger.Printf("re-registration failed, will retry at next heartbeat tick: %v", rerr)
 					continue
 				}
 				agentID, connectionToken = newResult.AgentID, newResult.ConnectionToken
 				d.Logger.Printf("re-registered: agent_id=%s", agentID)
+				if serr := SaveIdentity(ctx, d.Clientset, ns, d.Config.IdentitySecretName, Identity{AgentID: agentID, ConnectionToken: connectionToken}); serr != nil {
+					d.Logger.Printf("failed to persist identity Secret %s/%s after re-registration (a future restart will register again): %v", ns, d.Config.IdentitySecretName, serr)
+				}
 
 			default:
 				d.Logger.Printf("heartbeat failed: %v", hbErr)

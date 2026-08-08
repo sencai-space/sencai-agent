@@ -42,4 +42,34 @@
 //     bearer-auth API might. This package treats 404 as the primary
 //     real-world "re-register" signal and 401/403 as defense-in-depth,
 //     see client.go's ErrHeartbeatTokenInvalid doc comment.
+//
+// # Identity persistence (identity.go) — closes a second, related gap
+//
+// Closing the "never even tried to register" gap above left a second,
+// quieter one: with no persisted state, EVERY restart of this process —
+// not just the first one ever — called Register again, no matter the
+// cause (rollout, node drain, OOM kill, eviction, ...). Two consequences:
+// (1) the one-time registration token (SENCAI_REGISTRATION_TOKEN) has a
+// TTL — default 24h, capped at 7 days server-side, see sencai-backend's
+// internal/k8sagent/regtoken.go — so a restart after that window expired
+// made Register fail permanently (a 4xx, RegisterError.Permanent()==true)
+// and the process exit non-zero with no way to recover on its own:
+// CrashLoopBackOff forever. (2) every restart, successful or not, minted a
+// brand-new cluster record server-side (the server-side half of this
+// problem is out of this package's scope — see the task that closed this
+// gap for the server-side dedup fix), duplicating the same physical
+// cluster in the fleet view.
+//
+// Run now persists the agentId+connectionToken pair a successful
+// Register/re-Register returns into a Kubernetes Secret in this agent's
+// own namespace (identity.go's LoadIdentity/SaveIdentity — never on disk;
+// the pod's root filesystem is read-only and only /tmp, an emptyDir, is
+// writable, neither of which survives a restart) and reads it back FIRST
+// on every start, registering only when no valid identity is found. A
+// heartbeat that comes back ErrHeartbeatTokenInvalid (the persisted
+// identity turned out to be stale — the backend record was deleted,
+// database restored, etc.) still re-registers, but that path is now
+// bounded (see agent.go's own maxReRegistrationAttempts/
+// ReRegistrationCooldown) rather than able to retry once per
+// HeartbeatInterval forever.
 package k8s

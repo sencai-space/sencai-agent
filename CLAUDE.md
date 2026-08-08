@@ -107,10 +107,12 @@ kontraktem a s in-cluster Kubernetes API (`k8s.io/client-go`,
 `rest.InClusterConfig()`).
 
 Nasazuje ho sourozenecký repo **`k8s-agent`** (Helm chart / flat manifest)
-jako DaemonSet — image `ghcr.io/sencai-space/sencai-k8s-agent:dev-latest`,
-publikovaný z tohoto repa vedle host-fleet `sencai-agent` image
-(`.github/workflows/ci.yml`'s `publish-dev` job, oba images stejným
-workflow během).
+jako `Deployment` s `replicas: 1` (do 2026-08-08 to byl `DaemonSet` — jeden
+pod na node vyráběl jednu nezávislou registraci clusteru na node, viz
+`k8s-agent/CLAUDE.md` sekce „Workload: Deployment, ne DaemonSet") — image
+`ghcr.io/sencai-space/sencai-k8s-agent:dev-latest`, publikovaný z tohoto
+repa vedle host-fleet `sencai-agent` image (`.github/workflows/ci.yml`'s
+`publish-dev` job, oba images stejným workflow během).
 
 **Vznikl proto, že DaemonSet předtím nasazoval `sencai-agent` image a
 nastavoval čtyři env proměnné, které ta binárka nikdy nečetla** (ověřeno
@@ -120,7 +122,7 @@ zdravý a nedělal nic. `internal/inventory/kubernetes.go`'s vlastní
 komentář na tenhle in-cluster proces odkazoval už dřív, ale kód pro něj
 neexistoval.
 
-### Tok (register → heartbeat)
+### Tok (identita → register → heartbeat)
 
 ```
 enroll (fail-closed při startu):
@@ -128,12 +130,23 @@ enroll (fail-closed při startu):
   nebo SENCAI_HEARTBEAT_INTERVAL neparsuje jako kladné celé číslo
     → exit 1, nikdy nespustí smyčku
 
-register (retry + exponenciální backoff 1s→60s, jako WSS reconnect výše):
+identita (přednost před register, od 2026-08-08):
+  GET Secret <SENCAI_IDENTITY_SECRET_NAME> v namespace agenta
+    (`sencai-agent-identity` default, viz k8s-agent Helm/manifest)
+  existuje a obsahuje agentId+connectionToken → SKIP register,
+    rovnou heartbeat smyčka s touhle identitou
+  chybí / poškozený / API chyba čtení → register jako dřív
+
+register (jen když žádná platná identita neexistuje; retry +
+exponenciální backoff 1s→60s, jako WSS reconnect výše):
   POST {SENCAI_API_URL}/api/v1/k8s-agents/register
     {registrationToken, clusterName, organisationId?, namespace?,
      agentVersion?, kubernetesVersion?}   ← ŽÁDNÁ auth hlavička,
                                              secret jde jen v těle
     ← {"data":{"agentId","connectionToken","clusterName"}}
+  úspěch → zapiš agentId+connectionToken do identity Secretu
+    (best-effort — chyba zápisu se jen zaloguje, Run nespadne;
+     příští restart prostě zaregistruje znovu)
   4xx (špatný/expirovaný token) → trvalé selhání, exit s chybou
     (retry nikdy nepomůže, ať běží donekonečna)
   síťová chyba / 5xx → retry s backoffem donekonečna
@@ -143,16 +156,41 @@ heartbeat (každých SENCAI_HEARTBEAT_INTERVAL, default 30s):
     hlavička X-K8s-Agent-Token: <connectionToken>   ← NIKDY Authorization,
                                                         NIKDY registrationToken
     {nodeCount?, podCount?, namespaceCount?, agentVersion?, kubernetesVersion?}
-  404/401/403 → connectionToken už neplatí → registruj znovu
+  404/401/403 → connectionToken už neplatí → re-registruj (bounded, viz níže)
     (backend dnes vždy vrací 404 pro obojí "agent neexistuje" i "token
      nesedí" — existence-oracle-safe kolaps, viz
      sencai-backend/internal/k8sagent/handler.go — 401/403 se zpracovává
      stejně jen jako defense-in-depth pro budoucí změnu kontraktu)
   jiná chyba (5xx apod.) → zaloguj, zkus znovu za SENCAI_HEARTBEAT_INTERVAL
 
+re-registrace (bounded):
+  úspěšná re-registrace → zapiš NOVOU identitu do Secretu (přepíše starou)
+  strop 5 po sobě jdoucích pokusů (reset na 0 při jakémkoliv úspěšném
+  heartbeatu) + minimální prodleva ReRegistrationCooldown (5 min, na
+  SENCAI_HEARTBEAT_INTERVAL nezávislá) mezi jednotlivými pokusy →
+    bez toho by opakovaná 404 zaplavovala backend jedním /register
+    voláním za každý heartbeat tick (default 30s, méně pokud operátor
+    interval zkrátí)
+  po vyčerpání stropu → Run vrátí chybu, proces skončí nenulovým exit
+    kódem (viditelný CrashLoopBackOff, který operátor může řešit —
+    typicky obnovení registračního tokenu — místo tichého nekonečného
+    opakování)
+
 shutdown:
   SIGTERM/SIGINT → signal.NotifyContext zruší kontext → čisté ukončení
 ```
+
+**Proč perzistence vůbec existuje (nález 2026-08-08).** Bez ní se agent po
+KAŽDÉM restartu (rollout, upgrade uzlu, OOM kill, evikce) registroval od
+nuly. Registrační token má výchozí TTL 24 h (strop 7 dní,
+`sencai-backend/internal/k8sagent/regtoken.go`), takže restart po
+expiraci tokenu znamenal trvale odmítnutou re-registraci → `Fatalf` →
+exit 1 → **CrashLoopBackOff, ze kterého se agent sám nikdy nedostal**. I
+"úspěšný" restart navíc vyráběl nový duplicitní záznam clusteru na
+serveru (server-side dedup je mimo scope tohoto repa). Identita se
+ukládá do Kubernetes Secretu (`internal/k8s/identity.go`), nikdy na disk
+— pod má `readOnlyRootFilesystem: true` a `/tmp` je `emptyDir`, který
+restart nepřežije, Secret ano.
 
 ### Sběr metrik (`internal/k8s/collector.go`)
 
@@ -177,6 +215,15 @@ volajícího defaultně).
 (přesný tvar požadavků/hlaviček, 404/401/403→re-register, permanent-vs-
 transient registrace), Kubernetes přes `k8s.io/client-go/kubernetes/fake`
 (counting logic, partial-failure-never-zeroes-other-fields, server verze).
+`identity_test.go` pokrývá `LoadIdentity`/`SaveIdentity` samostatně
+(chybějící/částečný/cizí-namespace Secret, create-vs-update). `agent_test.go`
+pokrývá celý `Run()` běh end-to-end přes fake klienty: uložená identita →
+žádné volání `/register`; chybějící identita → registrace + zápis do
+Secretu se správným obsahem; heartbeat 404 → zahození identity +
+re-registrace + přepsání Secretu; opakovaná 404 nikdy nevede k nekonečné
+smyčce (bounded pokusy, ověřeno počtem volání `/register`, ne jen
+timeoutem); `connectionToken` se nikdy neobjeví v zachyceném log výstupu
+(assertnuto na obsahu bufferu, ne jen že kód "neloguje").
 
 ---
 
