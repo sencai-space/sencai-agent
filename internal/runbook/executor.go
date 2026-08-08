@@ -21,9 +21,9 @@ import (
 // AllowedActions je neměnný whitelist povolených typů runbook akcí.
 // Rozšíření whitelist vyžaduje security review.
 var AllowedActions = map[string]bool{
-	"restart_service":    true,
-	"clear_disk_space":   true,
-	"kill_process":       true,
+	"restart_service":     true,
+	"clear_disk_space":    true,
+	"kill_process":        true,
 	"run_approved_script": true,
 }
 
@@ -63,8 +63,8 @@ type rateLimitEntry struct {
 }
 
 var (
-	rateMu      sync.Mutex
-	rateLimits  = make(map[string]*rateLimitEntry)
+	rateMu     sync.Mutex
+	rateLimits = make(map[string]*rateLimitEntry)
 )
 
 // checkRateLimit vrátí chybu pokud byl limit překročen.
@@ -248,7 +248,7 @@ func execApprovedScript(ctx context.Context, params map[string]string, dryRun bo
 	if !strings.HasPrefix(script, approvedScriptDir) {
 		return Result{
 			Success: false,
-			Error: fmt.Sprintf("script %q is not in approved directory %s", script, approvedScriptDir),
+			Error:   fmt.Sprintf("script %q is not in approved directory %s", script, approvedScriptDir),
 		}
 	}
 	// Ochrana proti path traversal.
