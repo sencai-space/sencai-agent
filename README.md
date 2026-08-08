@@ -138,19 +138,28 @@ schopnost explicitně přiznat, jinak se scan/akce neprovede.
 
 | Funkce | Balíček | Start delay | Perioda | Capability |
 |--------|---------|-------------|---------|-----------|
-| Patch management (scan + apply, maintenance window) | `internal/patch` | 5 min | 24 h | `patch_management:scan` / `patch_management:apply` |
+| Patch scan | `internal/patch` | 5 min | 24 h | `patch_management:scan` |
+| Patch apply (reaktivní, viz níže) | `internal/patch` | — | — (server-push) | `patch_management:apply` + maintenance window |
 | Software inventory + EOL detekce (endoflife.date API) | `internal/inventory` | 10 min | 24 h | `inventory:scan` |
 | CIS/Lynis hardening scan | `internal/cis` | 15 min | 24 h | — (spuštěno lokálně, vyžaduje `lynis` binárku na hostu) |
-| Log shipping do Loki (journald + soubory, PII redakce) | `internal/logshipper` | ihned, tick 5 min | 5 min | `log_shipping:system` / `log_shipping:app` |
+| Log shipping do Loki (journald + soubory, PII redakce) | `internal/logshipper` | ihned, tick 5 min | 5 min | `log_shipping:system` / `log_shipping:app` + `log_shipping_enabled: true` v config.yaml |
 | Prometheus Pushgateway export (opt-in) | `internal/pushgateway` | při každém heartbeatu | 30 s | — (opt-in přes `SENCAI_PUSHGATEWAY_URL`) |
 | Alert-triggered runbook executor | `internal/runbook` | reaktivní (server-push) | — | `runbook:execute` |
+| Self-update | `internal/update` | reaktivní (server-push) | — | `agent:update` |
 
 ### Patch management
 
-`internal/patch` detekuje `apt`/`dnf`/`zypper`, vypíše dostupné aktualizace
-(`Scan()`) a umí je nainstalovat (`Apply()` — vyžaduje capability
-`patch_management:apply`). `InMaintenanceWindow()` parsuje zjednodušený cron
-formát (hodina + den v týdnu) pro plánovaná okna údržby.
+`internal/patch` detekuje `apt`/`dnf`/`zypper` a vypíše dostupné aktualizace
+(`Scan()`) na vlastním 24h tikeru, vždy — beze změny stavem `patch_management:apply`
+capability, tahle jen gatuje odeslání skenu (`patch_management:scan`, viz
+JSON kontrakty). `Apply()` nainstaluje dostupné aktualizace, ale **nespouští
+se sama** — vyžaduje server-push `apply_patches` zprávu (F2.AGT.04, přidáno
+2026-08-08 — dřív bylo `patch_management:apply`'s udělení úplný no-op,
+protože nic tuhle zprávu neposílalo ani neobsluhovalo) — viz „JSON
+kontrakty" níže pro přesný tvar a dvojí gating (capability A maintenance
+window). `InMaintenanceWindow()` parsuje zjednodušený cron formát (hodina +
+den v týdnu) pro plánovaná okna údržby — prázdný seznam oken znamená
+"nikdy", ne "kdykoliv".
 
 ### Software inventory + EOL detekce
 

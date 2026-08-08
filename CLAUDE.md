@@ -77,7 +77,7 @@ internal/
   pushgateway/                # Prometheus Pushgateway push klient (F2.AGT.02)
   quarantine/                 # síťová izolace TOHOTO hostitele — iptables OUTPUT DROP (F2.FLEET.08)
   runbook/                     # alert-triggered runbook executor (F2.AGT.07)
-  update/updater.go           # self-update: VerifyChecksum, AtomicReplace, Rollback, RingAssignment
+  update/updater.go           # self-update: CheckAndApply, VerifyChecksum, AtomicReplace, Rollback, RingAssignment
   whitelist/whitelist.go      # deny-by-default capability whitelist (F2.FLEET.01)
   ws/client.go                # WSS+mTLS klient, heartbeat, reconnect, revoke, whitelist-gated caps
 .github/
@@ -148,7 +148,10 @@ bez `cosign` na hostu se krok jen přeskočí s hláškou.
 
 ### Self-update s ring rollout
 
-`internal/update/updater.go` implementuje:
+`internal/update/updater.go` implementuje (od 2026-08-08 skutečně zapojené,
+dřív byl `CheckAndApply` trvalý stub — logoval verzi/ring a vždy vrátil
+`(false, currentVersion, nil)`, roky-starý komentář odkazoval na
+"WAVE-10"):
 
 - **`RingAssignment(agentID)`** — zařadí agenta do ring-skupiny (10 / 50 / 100 %)
   na základě prvního bajtu `agent_id`. Ring 10 dostane aktualizaci jako první.
@@ -157,10 +160,33 @@ bez `cosign` na hostu se krok jen přeskočí s hláškou.
 - **`AtomicReplace(execPath, newBinaryPath)`** — atomické nahrazení binárního
   souboru přes `os.Rename`; záloha v `<path>.bak` pro rollback.
 - **`Rollback(execPath)`** — obnoví zálohu pokud healthcheck selže.
+- **`CheckAndApply(ctx, targetVersion, ring)`** — skutečná implementace:
+  stáhne `sencai-agent-linux-<arch>` + `checksums.txt` ze stejného veřejného
+  GCS mirroru, který používá `install.sh` (`update.DownloadBaseURL`,
+  `var`, ne `const`, aby ho testy mohly přesměrovat), ověří SHA-256
+  (fail-closed — chybějící/neshodující se checksum = žádná výměna),
+  volitelně ověří cosign podpis (stejný best-effort vzor jako `install.sh`:
+  chybějící `cosign` binárka nebo nedostupný `.sig`/`cosign.pub` se
+  přeskočí s logem, ale PŘÍTOMNÝ `cosign` s NEÚSPĚŠNOU verifikací update
+  odmítne), healthcheckne staženou binárku (`<binary> --version` musí
+  obsahovat `targetVersion` — cobra's vestavěný `--version` flag to
+  splňuje automaticky, protože release build injektuje `AgentVersion` přes
+  ldflags), teprve pak `AtomicReplace`, a healthcheckne znovu už na místě —
+  při selhání `Rollback` a chyba se vrátí volajícímu (nikdy tichý částečný
+  úspěch). `targetVersion` se nikdy nezjišťuje samo — přichází buď ze
+  server-push `update_available` zprávy (`internal/ws/client.go`'s
+  `handleUpdateAvailable`, viz JSON formáty níže), nebo z `sencai-agent
+  update --version <verze>` pro ruční/offline použití. `ring` je jen
+  informativní/auditní (loguje se) — volající (gateway push, nebo operátor
+  přes CLI flag) už tuhle konkrétní instanci vybral, takže `CheckAndApply`
+  ring znovu neověřuje jako druhou bránu.
 
-Příkaz `sencai-agent update` respektuje ring assignment agenta. Plné stahování
-podepsaného releasu ze serveru gateway je připraveno pro WAVE-10 (server-push
-manifest bude nést tag verze a checksum).
+Příkaz `sencai-agent update` vyžaduje lokálně grantovanou capability
+`agent:update` (deny-by-default, stejná disciplína jako `runbook:execute`/
+`exec`/`quarantine:*`) — bez ní odmítne spustit. Po úspěšné aplikaci
+server-push cestou (`update_available`) proces sám čistě skončí
+(`errUpdateApplied` sentinel, mirror `errRevoked`), aby ho systemd's
+`Restart=always` vrátil zpátky už s novou binárkou na disku.
 
 ### Whitelist schopností (deny-by-default)
 
@@ -197,6 +223,36 @@ spustit jen binárku z `internal/probe.AllowedBinaries` (pevná, compile-time
 množina — `docker`, `kubectl`, `systemctl`, `journalctl`, `cat` omezené na
 `/etc/os-release`, `dpkg-query`, `rpm`). Rozšíření té množiny vyžaduje nový
 release agenta, ne runtime/server-side změnu.
+
+**`log_shipping:system`/`log_shipping:app` — od 2026-08-08 skutečně
+kontrolované, dřív ve whitelistu existovaly, ale nic je nekontrolovalo.**
+`internal/logshipper.RunShipper` (respektive `shipOnce`, vytčené kvůli
+testovatelnosti) na každém cyklu čte `cfg.Capabilities` znovu (živý
+ukazatel sdílený s `ws.Client`, takže se `capabilities_update` doručený za
+běhu projeví bez restartu) — `log_shipping:system` gatuje sběr z journald
+(`CollectJournal`), `log_shipping:app` nezávisle gatuje sběr ze souborů
+(`CollectFiles`), symetricky k tomu, jak `quarantine:isolate`/
+`quarantine:release` negrantují jedna druhou. **`config.LogShippingEnabled`
+(`log_shipping_enabled` v config.yaml) je od stejného data taky skutečně
+čtené** — AND s neprázdným `cfg.LokiURL` (dřív gatoval shipping jen
+`LokiURL != ""`, pole `LogShippingEnabled` nemělo žádný efekt).
+
+**`agent:update` — od 2026-08-08 skutečně kontrolované** (viz „Self-update
+s ring rollout" výše) — jak CLI `sencai-agent update`, tak server-push
+`update_available` cesta odmítnou pokračovat bez tohohle grantu.
+
+**`agent:status` — vědomě zůstává NEkontrolované, rozhodnutí, ne
+přehlédnutí.** `sencai-agent status` je čistě lokální, read-only
+diagnostický příkaz (config, platnost certu, TCP dial dostupnosti gateway)
+spouštěný s právy, které už na hostu vyžadují root/shell přístup — negatuje
+tedy nic, co by šlo zneužít vzdáleně, a defaultní capability set po
+enrollmentu je `["monitor"]` (`agent:update`/`agent:status` se negrantují
+automaticky), takže by gatování téhle konkrétní CLI příkaz rozbilo pro
+úplně každého čerstvě enrollovaného agenta bez jakéhokoliv bezpečnostního
+přínosu (nic přes `status` neopouští host). Pokud v budoucnu vznikne
+skutečná vzdálená "status report" funkce (dnes žádná neexistuje — capability
+byla čistě aspirační), tahle capability je pro ni připravená; gatovat samotný
+lokální CLI výpis bez takového reálného cíle by byl regres, ne oprava.
 
 ---
 
@@ -252,10 +308,25 @@ zápisem do `cfg.Probes` (`internal/ws/client.go` `handleProbesUpdate`) —
 definice s nepovolenou binárkou se ze seznamu tiše zahodí (zaloguje se jako
 varování), zbytek dávky se zpracuje normálně, stejná fail-closed disciplína
 jako u `capabilities_update`. Persistuje se do `config.yaml` stejným
-mechanismem jako `capabilities`. `agent-gateway`/`sencai-backend`'s strana
-tohoto řetězce (kde `probes_update` vzniká, `GET
-/probe-definitions/for-agent/{agentId}`) mimo scope tohoto repa — viz
-`ai-context-staging/fleet/agent-plan.md` Modul B, FLEET.B.04/B.05.
+mechanismem jako `capabilities`. `agent-gateway`'s strana tohoto řetězce
+(kde `probes_update` vzniká — `bridge()` pollne sencai-backend `GET
+/probe-definitions/for-agent/{agentId}` a pushne při změně) byla dostavěna
+2026-08-08 (dřív tahle brána o probes neměla ani řádek kódu, i když obě
+strany — tenhle repo i sencai-backend — byly hotové); viz
+`agent-gateway/CLAUDE.md`.
+
+Aktualizace dostupné verze (F6.FLEET.01, self-update — přidáno 2026-08-08,
+posílá `agent-gateway`'s `/bulk-action`'s `force_update` akce):
+
+```json
+{ "type": "update_available", "version": "v0.5.0", "ring": 100 }
+```
+
+Vyžaduje lokálně grantovanou capability `agent:update` — viz „Self-update
+s ring rollout" výše pro plný popis `handleUpdateAvailable`'s chování
+(stažení+ověření+výměna binárky, healthcheck, rollback při selhání,
+`update_result` zpět). `ring` je jen informativní — zpráva je adresovaná
+přímo tomuto spojení, agent proto ring znovu neověřuje jako druhou bránu.
 
 Odvolání:
 
@@ -276,6 +347,34 @@ nespustí. `command` se dělí čistě na whitespace a spouští jako argv
 (`exec.CommandContext`), **nikdy** přes shell — uvozovky/escapování v
 `command` se tedy nechovají jako v shellu, jen se doslova rozdělí na
 whitespace.
+
+Patch apply (F2.AGT.04, přidáno 2026-08-08 — `POST /dispatch-patch-apply`
+na agent-gateway, viz `handleDispatchPatchApply` v
+`agent-gateway/internal/server/server.go`). Dřív byla `patch_management:apply`
+capability grantovatelná z UI, ale agent na žádnou server-push zprávu
+tohoto typu nikdy nereagoval (`patch.Apply`/`patch.InMaintenanceWindow`
+neměly volajícího) — grant byl úplný no-op:
+
+```json
+{ "type": "apply_patches", "result_id": "...", "maintenance_windows": ["* 2-4 * * *"] }
+```
+
+Vyžaduje **dvě** nezávislé podmínky: lokálně grantovanou capability
+`patch_management:apply` A `patch.InMaintenanceWindow(maintenance_windows)`
+musí vrátit `true` pro aktuální čas — **prázdný/chybějící
+`maintenance_windows` znamená "žádné okno nakonfigurováno", ne "kdykoliv",
+takže se apply vždy odmítne jako `status: "skipped"`**, i s grantovanou
+capability. Package manager (apt/dnf/zypper) se zjišťuje čerstvým
+`patch.Scan` těsně před `patch.Apply`. Odpověď:
+
+```json
+{ "type": "patch_apply_result", "result_id": "...", "applied_count": 1, "package_mgr": "apt", "error": "", "status": "completed" }
+```
+
+`status` je jedno z `completed`/`failed`/`blocked`/`skipped`. Gateway
+tuhle zprávu dnes jen loguje jako audit řádek — sencai-backend nemá
+vyhrazenou ingest routu pro apply výsledky (jen `POST
+/patch-runs/report-scan` pro skeny).
 
 Síťová izolace (F2.FLEET.08) — **stav 2026-07-31: agent-gateway dnes
 tohle nikdy neodešle** (jeho `/bulk-action` whitelist akce `quarantine`/
@@ -347,10 +446,11 @@ Vyžadují capability `patch_management:scan`, `inventory:scan` resp.
 `cis:scan` — bez grantu se zpráva vůbec neodešle (zaloguje se jen "not
 sent", žádné potvrzení zamítnutí navíc, na rozdíl od `exec_result`
 `status:"blocked"`, protože žádnou operaci na příkaz zvenčí nespouští,
-jen lokálně už proběhlý scan neuploaduje). Gateway je má přeposlat na
+jen lokálně už proběhlý scan neuploaduje). Gateway je přeposílá na
 sencai-backend's `POST /patch-runs/report-scan`, `POST
 /software-inventories/report` resp. `POST /cis-scans/report`
-(accessServiceSecret, existují a čekají na volajícího).
+(accessServiceSecret) — zapojeno na gateway straně 2026-08-03
+(F6.FLEET.01 B15), viz `agent-gateway/CLAUDE.md`.
 
 **`inventory_result`'s `docker`/`kubernetes_version` pole (Modul B,
 FLEET.B.02).** `docker` je `null`/chybí, pokud tenhle host nemá dosažitelný
@@ -382,8 +482,22 @@ grantu `RunDueProbes` nikdy nezavolá `internal/probe.Execute`, ať je v
 proti `AllowedBinaries` (defense in depth — stejná kontrola už proběhla při
 `probes_update` příjmu výše), vynutí rate limit 6 spuštění/hodinu na probe
 ID (in-memory, mirror `internal/runbook`'s per-action limiteru), a ořízne
-kombinovaný stdout+stderr na 64 KiB s `truncated: true`. Gateway/backend
-strana (`POST /probe-results/report`) mimo scope tohoto repa.
+kombinovaný stdout+stderr na 64 KiB s `truncated: true`. Gateway relayuje
+na sencai-backend's `POST /probe-results/report` (accessServiceSecret) —
+zapojeno na gateway straně 2026-08-08, viz `agent-gateway/CLAUDE.md`.
+
+**Výsledek self-update pokusu (F6.FLEET.01, self-update).**
+`handleUpdateAvailable` (`internal/ws/client.go`) odešle po dokončení
+(úspěšném i neúspěšném) pokusu:
+
+```json
+{ "type": "update_result", "agent_id": "...", "status": "applied", "from_version": "0.4.2", "to_version": "v0.5.0", "error": "" }
+```
+
+`status` je jedno z `applied`/`failed`/`skipped`/`blocked` (viz „Self-update
+s ring rollout" výše pro plný popis). Gateway dnes tuhle zprávu jen loguje
+jako audit řádek — sencai-backend nemá vyhrazenou ingest routu pro
+update-result.
 
 ---
 
