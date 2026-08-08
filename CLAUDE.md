@@ -376,12 +376,15 @@ tuhle zprávu dnes jen loguje jako audit řádek — sencai-backend nemá
 vyhrazenou ingest routu pro apply výsledky (jen `POST
 /patch-runs/report-scan` pro skeny).
 
-Síťová izolace (F2.FLEET.08) — **stav 2026-07-31: agent-gateway dnes
-tohle nikdy neodešle** (jeho `/bulk-action` whitelist akce `quarantine`/
-`quarantine_release` neobsahuje a `sencai-backend`'s `quarantine-event`
-handlery jsou záměrně nezapojené, viz `sencai-backend/internal/
-quarantineevent/types.go`'s WAVE-21 poznámka) — tvar níže je tedy
-návrh/kontrakt pro agenta, ne dnes ověřený provoz:
+Síťová izolace (F2.FLEET.08) — **stav 2026-08-08: živé, ne jen kontrakt.**
+Dřívější tvrzení ("agent-gateway dnes tohle nikdy neodešle", platilo
+2026-07-31) je zastaralé — `sencai-backend`'s `quarantineevent.QuarantineHandler`/
+`ReleaseHandler` dnes reálně volá `/bulk-action`'s `quarantine`/
+`quarantine_release` akce (`internal/agentgatewayclient/bulkaction.go`),
+gateway strana kontroluje `quarantine:isolate`/`quarantine:release`
+capability PŘED dispatchem (SEC-192, doplněno 2026-08-08 — viz
+`agent-gateway/CLAUDE.md`). `reason` je u dnešního volajícího vždy prázdný
+řetězec (Payload se neposílá):
 
 ```json
 { "type": "quarantine", "reason": "manual_trigger" }
