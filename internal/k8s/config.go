@@ -1,0 +1,102 @@
+package k8s
+
+import (
+	"fmt"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// defaultHeartbeatIntervalSeconds matches k8s-agent's own Helm
+// chart/flat manifest ConfigMap default (SENCAI_HEARTBEAT_INTERVAL: "30").
+const defaultHeartbeatIntervalSeconds = 30
+
+// Config is this binary's env-derived configuration. Field names below
+// are chosen for Go readability; the env var names LoadConfig actually
+// reads are fixed by k8s-agent's already-deployed Helm chart/flat
+// manifest (see that repo's manifest/sencai-agent-daemonset.yaml
+// ConfigMap+Secret) — this binary must never require renaming any of
+// them, or every existing deployment silently breaks on the next image
+// upgrade with no manifest change to blame.
+type Config struct {
+	// APIURL is sencai-backend's base URL (SENCAI_API_URL), e.g.
+	// "https://app.sencai.space". Required.
+	APIURL string
+	// ClusterName is this cluster's human-readable name
+	// (SENCAI_CLUSTER_NAME). Required.
+	ClusterName string
+	// OrganisationID is the target organisation's documentId
+	// (SENCAI_ORGANISATION_ID). Optional as of 2026-08-08 — the real
+	// registration token already resolves the target organisation
+	// authoritatively; when set, it is only ever used server-side as a
+	// consistency check against that derived org (see sencai-backend's
+	// internal/k8sagent/handler.go RegisterHandler doc comment).
+	OrganisationID string
+	// RegistrationToken is the one-time-use-until-revoked, org-scoped
+	// registration secret (SENCAI_REGISTRATION_TOKEN). Required. Never
+	// logged.
+	RegistrationToken string
+	// Namespace is where this agent believes it's deployed
+	// (SENCAI_NAMESPACE). Optional — the backend defaults to
+	// "sencai-system" server-side when empty/omitted.
+	Namespace string
+	// HeartbeatInterval is how often Run sends a heartbeat
+	// (SENCAI_HEARTBEAT_INTERVAL, seconds). Defaults to 30s.
+	HeartbeatInterval time.Duration
+}
+
+// LoadConfig reads Config from the environment and validates it
+// fail-closed: a missing SENCAI_API_URL, SENCAI_CLUSTER_NAME, or
+// SENCAI_REGISTRATION_TOKEN — or a SENCAI_HEARTBEAT_INTERVAL set to
+// something that doesn't parse as a positive number of seconds — is a
+// hard error, never a silently-degraded default. This discipline is the
+// entire reason this package exists (see package doc comment): the
+// previous state of the world was a DaemonSet running forever, reporting
+// healthy, having never read its own configuration at all. LoadConfig
+// must never let that class of failure happen again by tolerating a
+// missing/malformed critical setting and looping anyway.
+func LoadConfig() (*Config, error) {
+	apiURL := os.Getenv("SENCAI_API_URL")
+	clusterName := os.Getenv("SENCAI_CLUSTER_NAME")
+	registrationToken := os.Getenv("SENCAI_REGISTRATION_TOKEN")
+
+	var missing []string
+	if apiURL == "" {
+		missing = append(missing, "SENCAI_API_URL")
+	}
+	if clusterName == "" {
+		missing = append(missing, "SENCAI_CLUSTER_NAME")
+	}
+	if registrationToken == "" {
+		missing = append(missing, "SENCAI_REGISTRATION_TOKEN")
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("missing required environment variable(s): %s — refusing to start "+
+			"rather than run a loop that can never successfully register (see k8s-agent's Helm "+
+			"chart/flat manifest for how these are meant to be set)", strings.Join(missing, ", "))
+	}
+
+	if parsed, err := url.Parse(apiURL); err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return nil, fmt.Errorf("SENCAI_API_URL %q is not a valid absolute URL", apiURL)
+	}
+
+	interval := defaultHeartbeatIntervalSeconds
+	if raw := os.Getenv("SENCAI_HEARTBEAT_INTERVAL"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("SENCAI_HEARTBEAT_INTERVAL %q must be a positive integer number of seconds", raw)
+		}
+		interval = n
+	}
+
+	return &Config{
+		APIURL:            apiURL,
+		ClusterName:       clusterName,
+		OrganisationID:    os.Getenv("SENCAI_ORGANISATION_ID"),
+		RegistrationToken: registrationToken,
+		Namespace:         os.Getenv("SENCAI_NAMESPACE"),
+		HeartbeatInterval: time.Duration(interval) * time.Second,
+	}, nil
+}

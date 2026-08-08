@@ -89,8 +89,94 @@ scripts/postinstall.sh        # deb/rpm postinstall — systemctl enable
 scripts/preremove.sh          # deb/rpm preremove — systemctl stop
 systemd/sencai-agent.service  # systemd unit (root, CAP_NET_ADMIN)
 install.sh                    # root installer (curl|bash)
-Dockerfile                    # multi-stage → scratch
+Dockerfile                    # multi-stage → scratch — host-fleet sencai-agent binary
+cmd/k8sagent/main.go          # entrypoint — samostatná binárka, viz sekce níže
+internal/k8s/                 # config, register/heartbeat HTTP klient, client-go collector, Run smyčka
+Dockerfile.k8sagent           # multi-stage → scratch — cmd/k8sagent binárka (sencai-k8s-agent image)
 ```
+
+---
+
+## `cmd/k8sagent` — in-cluster Kubernetes agent (jiná binárka, jiný image)
+
+**Není totéž co host-fleet `sencai-agent` výše** — sdílí jen tenhle repo/`go.mod`,
+za běhu spolu vůbec nemluví. `cmd/k8sagent` se nikdy neenrolluje do
+`agent-gateway`, nepoužívá mTLS certifikáty ani `/etc/sencai-agent/` — jediné,
+co dělá, je mluvit s `sencai-backend`'s `/api/v1/k8s-agents/*` HTTP
+kontraktem a s in-cluster Kubernetes API (`k8s.io/client-go`,
+`rest.InClusterConfig()`).
+
+Nasazuje ho sourozenecký repo **`k8s-agent`** (Helm chart / flat manifest)
+jako DaemonSet — image `ghcr.io/sencai-space/sencai-k8s-agent:dev-latest`,
+publikovaný z tohoto repa vedle host-fleet `sencai-agent` image
+(`.github/workflows/ci.yml`'s `publish-dev` job, oba images stejným
+workflow během).
+
+**Vznikl proto, že DaemonSet předtím nasazoval `sencai-agent` image a
+nastavoval čtyři env proměnné, které ta binárka nikdy nečetla** (ověřeno
+`grep -rhoE 'os\.Getenv\("[A-Z_]+"\)'` napříč celým repem — jediný hit je
+`SENCAI_PUSHGATEWAY_URL`) — DaemonSet tedy vždy jen běžel, hlásil se jako
+zdravý a nedělal nic. `internal/inventory/kubernetes.go`'s vlastní
+komentář na tenhle in-cluster proces odkazoval už dřív, ale kód pro něj
+neexistoval.
+
+### Tok (register → heartbeat)
+
+```
+enroll (fail-closed při startu):
+  chybí SENCAI_API_URL / SENCAI_CLUSTER_NAME / SENCAI_REGISTRATION_TOKEN
+  nebo SENCAI_HEARTBEAT_INTERVAL neparsuje jako kladné celé číslo
+    → exit 1, nikdy nespustí smyčku
+
+register (retry + exponenciální backoff 1s→60s, jako WSS reconnect výše):
+  POST {SENCAI_API_URL}/api/v1/k8s-agents/register
+    {registrationToken, clusterName, organisationId?, namespace?,
+     agentVersion?, kubernetesVersion?}   ← ŽÁDNÁ auth hlavička,
+                                             secret jde jen v těle
+    ← {"data":{"agentId","connectionToken","clusterName"}}
+  4xx (špatný/expirovaný token) → trvalé selhání, exit s chybou
+    (retry nikdy nepomůže, ať běží donekonečna)
+  síťová chyba / 5xx → retry s backoffem donekonečna
+
+heartbeat (každých SENCAI_HEARTBEAT_INTERVAL, default 30s):
+  POST {SENCAI_API_URL}/api/v1/k8s-agents/{agentId}/heartbeat
+    hlavička X-K8s-Agent-Token: <connectionToken>   ← NIKDY Authorization,
+                                                        NIKDY registrationToken
+    {nodeCount?, podCount?, namespaceCount?, agentVersion?, kubernetesVersion?}
+  404/401/403 → connectionToken už neplatí → registruj znovu
+    (backend dnes vždy vrací 404 pro obojí "agent neexistuje" i "token
+     nesedí" — existence-oracle-safe kolaps, viz
+     sencai-backend/internal/k8sagent/handler.go — 401/403 se zpracovává
+     stejně jen jako defense-in-depth pro budoucí změnu kontraktu)
+  jiná chyba (5xx apod.) → zaloguj, zkus znovu za SENCAI_HEARTBEAT_INTERVAL
+
+shutdown:
+  SIGTERM/SIGINT → signal.NotifyContext zruší kontext → čisté ukončení
+```
+
+### Sběr metrik (`internal/k8s/collector.go`)
+
+Node/pod/namespace počty přes `k8s.io/client-go` (`v0.31.14`, poslední
+verze deklarující `go 1.22.0` — sedí s tímhle repem pinnutým toolchainem
+beze změny). `List` s `Limit: 1` + čtení `ListMeta.RemainingItemCount` je
+levnější než tahat všechny objekty; pokud server `RemainingItemCount`
+nevyplní, fallback na skutečný neomezený `List`. RBAC pro tohle stačí
+`list`/`watch` — žádné `Get` se nikde nevolá, takže existující, dnes už
+zúžené ClusterRole (SEC-259, `k8s-agent` repo) nepotřebovalo žádnou změnu.
+
+Selhání čtení jednoho typu zdroje (např. `pods`) nikdy nezastaví ostatní a
+nikdy se nepošle jako `0` — pole se v heartbeat těle prostě vynechá
+(`omitempty` na `nil` pointeru). Server verze (`kubernetesVersion`) se
+čte přes `Discovery().ServerVersion()` — nevyžaduje žádné extra RBAC
+(`/version` je bindnutý na `system:discovery` pro každého autentizovaného
+volajícího defaultně).
+
+### Testování
+
+`internal/k8s/*_test.go` — HTTP kontrakt přes `httptest.Server`
+(přesný tvar požadavků/hlaviček, 404/401/403→re-register, permanent-vs-
+transient registrace), Kubernetes přes `k8s.io/client-go/kubernetes/fake`
+(counting logic, partial-failure-never-zeroes-other-fields, server verze).
 
 ---
 
