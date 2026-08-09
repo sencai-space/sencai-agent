@@ -8,6 +8,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Changed
+
+- **[2026-08-09] `README.md` never mentioned the second binary this repo builds (doc-only, no behaviour change).** `cmd/k8sagent` — the in-cluster Kubernetes agent, its own `Dockerfile.k8sagent`, its own `sencai-k8s-agent` image — has existed since 2026-08-08 and appeared nowhere in the README. The only trace was a "Related components" line pointing at the sibling `k8s-agent` repo as "a separate project", which reads as though the code lived there; it does not — that repo ships no source at all. A reader had no way to learn from the README that `go build .` and `docker build .` cover only half of what this module produces.
+
+  Added a "Two binaries in one repo" section contrasting the two (package, Dockerfile, image, where it runs, what it talks to, how it stores state, who deploys it), and corrected the sections that silently assumed the host-fleet binary: Build from source and Docker build now cover both targets and point at `scripts/go-docker.sh`; Configuration gained the Kubernetes agent's env-var contract (verified against `internal/k8s/config.go` — three required, `SENCAI_HEALTH_ADDR` validated to 1–65535, an explicitly empty value disabling the listener) and the two host-fleet config keys that were missing (`docker_socket_path`, `probes`); "How it works" is now explicitly scoped to the host-fleet agent.
+
+  Two facts recorded that were previously undocumented anywhere: `release.yml` publishes **only** the host-fleet image, so `sencai-k8s-agent` has no tagged release path at all and exists only as `dev-latest`; and the two publishing paths disagree on the GHCR org (`ghcr.io/sencai/…` for tagged releases vs. `ghcr.io/sencai-space/…` for `dev-latest`). Both are the state of the code, not doc errors — left unfixed here, since changing an image-publishing path is not a documentation change.
+
+  `CLAUDE.md`: build section rewritten around `scripts/go-docker.sh` and both targets, with a note that `go build ./...` does not compile test files (a package whose tests fail to compile passes the build and its tests simply never run); tech-stack table now marks which entries belong to which binary and records `k8s.io/client-go v0.31.14`.
+
 ### Fixed
 
 - **[2026-08-09] `SENCAI_HEALTH_ADDR` validation was not actually fail-closed — `net.SplitHostPort` never checks that the port is a number.** The check added the same day was `if _, _, err := net.SplitHostPort(healthAddr); err != nil`, and `SplitHostPort` only splits on the last colon: `":abc"`, `":-1"`, `":0"`, `":"`, `": "`, `":65536"` and `":99999"` all come back with `err == nil` (verified directly, not assumed). So the documented "an unparseable value fails closed rather than binding somewhere unexpected" was false for every one of them.

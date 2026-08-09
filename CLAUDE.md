@@ -505,12 +505,14 @@ lokální CLI výpis bez takového reálného cíle by byl regres, ne oprava.
 
 | Vrstva | Technologie |
 |--------|------------|
-| Jazyk | Go 1.22 |
-| CLI | spf13/cobra |
-| WebSocket | gorilla/websocket |
-| Telemetrie | shirou/gopsutil/v3 (cpu, mem, disk, host) |
-| Konfigurace | gopkg.in/yaml.v3 |
-| TLS | stdlib `crypto/tls` (mTLS klientský cert) |
+| Jazyk | Go 1.22 (`go.mod`: `go 1.22.0`, toolchain `go1.22.12`) |
+| CLI | spf13/cobra (jen host-fleet binárka — `cmd/k8sagent` cobru nepoužívá) |
+| WebSocket | gorilla/websocket (jen host-fleet) |
+| Telemetrie | shirou/gopsutil/v3 (cpu, mem, disk, host) — jen host-fleet |
+| Konfigurace | gopkg.in/yaml.v3 (host-fleet); `cmd/k8sagent` čte výhradně env proměnné, žádný config soubor |
+| TLS | stdlib `crypto/tls` (mTLS klientský cert) — jen host-fleet |
+| Kubernetes | `k8s.io/client-go` `v0.31.14` (poslední verze deklarující `go 1.22.0`, sedí s pinnutým toolchainem beze změny) — jen `cmd/k8sagent` |
+| Build targets | `Dockerfile` → `sencai-agent`; `Dockerfile.k8sagent` → `sencai-k8s-agent`; oba `FROM scratch` |
 
 ---
 
@@ -813,16 +815,38 @@ Certy v `/etc/sencai-agent/certs/` (adresář `0700`, `key.pem` `0600`).
 
 ## Build a běh
 
+Go na vývojovém stroji **není** — `scripts/go-docker.sh` pouští `go` uvnitř
+`golang:1.22-alpine` s cache volumy (sourozenec `sencai-backend`'s
+stejnojmenného skriptu, pinnutý na toolchain z `go.mod`, ne na backendový).
+
 ```bash
-# build (Docker — Go není lokálně)
-docker run --rm -v "$PWD":/app -w /app golang:1.22-alpine \
-  sh -c "go build -o /tmp/sencai-agent . && echo OK"
+# testy + vet přes helper (preferovaná cesta)
+./scripts/go-docker.sh build ./...
+./scripts/go-docker.sh vet ./...
+./scripts/go-docker.sh test ./...
 
-# nebo image
+# obě binárky
+./scripts/go-docker.sh build -o /tmp/sencai-agent .
+./scripts/go-docker.sh build -o /tmp/sencai-k8s-agent ./cmd/k8sagent
+
+# images (dva Dockerfily, dva různé image)
 docker build -t sencai-agent .
+docker build -f Dockerfile.k8sagent -t sencai-k8s-agent .
 
-# lokální běh
+# lokální běh host-fleet agenta
 ./sencai-agent enroll --gateway https://agent-gateway:4400 --token <token>
 ./sencai-agent start
 ./sencai-agent status
 ```
+
+`cmd/k8sagent` **nejde smysluplně spustit mimo cluster** — skončí na
+`rest.InClusterConfig()` s hláškou, že je určený jen pro běh jako pod
+s namountovaným ServiceAccount tokenem. To je správné chování, ne chyba;
+testovat ho lokálně jde přes `internal/k8s/*_test.go` (`httptest.Server`
+pro HTTP kontrakt, `client-go/kubernetes/fake` pro Kubernetes stranu).
+
+⚠️ **`go build ./...` nezkompiluje testovací soubory.** Balíček, jehož
+`_test.go` se nezkompiluje, projde buildem zeleně a jeho testy prostě
+**neběží** — zelený build a rozbitý test suite vypadají zvenčí stejně
+(stejná třída chyby, jakou zaznamenává monorepo root `CLAUDE.md` u smazání
+`dbsync`). Proto vždy `vet` **i** `test`, ne jen `build`.

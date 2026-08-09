@@ -13,10 +13,17 @@ a přijímá příkazy přes WSS s mTLS. Kromě toho běží na pozadí patch ma
 software inventář + EOL detekce, CIS/Lynis hardening scan, Loki log shipping
 a alert-triggered runbook executor — vše za deny-by-default whitelistem schopností.
 
+> **Pozor: tenhle repo staví DVĚ binárky.** Vedle host-fleet agenta popsaného
+> výše je tu `cmd/k8sagent/` — in-cluster Kubernetes agent, samostatný image
+> `sencai-k8s-agent`, žádné mTLS ani agent-gateway. Nasazuje ho sourozenecký
+> repo `k8s-agent`, který sám žádný kód neobsahuje. Viz
+> [Dvě binárky v jednom repu](#two-binaries-in-one-repo).
+
 ---
 
 ## Obsah
 
+- [Dvě binárky v jednom repu](#two-binaries-in-one-repo)
 - [Instalace](#installation)
 - [Příkazy](#commands)
 - [Co agent dělá na pozadí](#background-features)
@@ -28,6 +35,38 @@ a alert-triggered runbook executor — vše za deny-by-default whitelistem schop
 - [Bezpečnost a supply-chain](#security--supply-chain)
 - [Související komponenty](#related-components)
 - [GitHub Overview](#github-overview)
+
+---
+
+## Two binaries in one repo
+
+Tenhle repozitář staví **dva samostatné programy a dva samostatné images**.
+Sdílejí `go.mod`/`go.sum` a nic víc — za běhu spolu vůbec nemluví.
+
+| | host-fleet agent | Kubernetes agent |
+|---|---|---|
+| Balíček | `main` v kořeni + `cmd/{enroll,start,status,update}.go` | `cmd/k8sagent/` |
+| Dockerfile | `Dockerfile` | `Dockerfile.k8sagent` |
+| Image | `ghcr.io/sencai-space/sencai-agent` | `ghcr.io/sencai-space/sencai-k8s-agent` |
+| Kde běží | na hostu (VM/server), systemd | jako pod v clusteru zákazníka |
+| Protějšek | `agent-gateway` (WSS + mTLS, port 4400) | `sencai-backend`'s `/api/v1/k8s-agents/*` (HTTP) |
+| Stav / identita | `/etc/sencai-agent/` (certy + `config.yaml`) | Kubernetes Secret ve vlastním namespace |
+| Nasazuje | `install.sh`, `.deb`/`.rpm` | sourozenecký repo `k8s-agent` (Helm chart / flat manifest) |
+
+**Zbytek tohohle README popisuje host-fleet agenta**, pokud není řečeno jinak.
+Kubernetes agent má vlastní kontrakt a vlastní gotchas — plný popis (identita,
+health endpointy, redakce URL, HTTP klient bez redirectů) je v
+[`CLAUDE.md`](./CLAUDE.md) v sekci „`cmd/k8sagent`".
+
+`cmd/k8sagent` vznikl proto, že `k8s-agent`'s DaemonSet do 2026-08-08
+nasazoval **host-fleet** image, který ani jednu z env proměnných z jeho
+ConfigMapy nikdy nečetl — kontejner startoval, hlásil se jako zdravý a
+nedělal nic. Od téhož data je ten workload navíc `Deployment` s jednou
+replikou, ne DaemonSet: agent čte výhradně clusterová data, takže jeden pod
+na uzel vyráběl jednu nezávislou registraci téhož clusteru na uzel.
+
+Oba images publikuje jeden `publish-dev` job v `.github/workflows/ci.yml`
+(push do `dev` → `dev-latest`).
 
 ---
 
@@ -206,7 +245,7 @@ s per-akčním výsledkem a celkovým success flagem.
 
 ## Configuration
 
-`/etc/sencai-agent/config.yaml`:
+### Host-fleet agent — `/etc/sencai-agent/config.yaml`
 
 ```yaml
 gateway_url: https://agent-gateway:4400
@@ -223,21 +262,57 @@ log_file_patterns:
   - /var/log/messages
   - /var/log/*.log
 org_id: ""
+docker_socket_path: /var/run/docker.sock
+probes:
+  - id: "..."
+    name: "keycloak image check"
+    binary: docker
+    args: ["inspect", "--format", "{{.Config.Image}}", "keycloak"]
+    timeout_seconds: 30
+    interval_minutes: 60
 ```
 
 Certy v `/etc/sencai-agent/certs/` (adresář `0700`, `key.pem` `0600`).
 
+`probes` se needituje ručně — plní ho server-push zpráva `probes_update`,
+a každá `binary` se ověřuje proti pevné compile-time množině
+`internal/probe.AllowedBinaries`. Viz [`CLAUDE.md`](./CLAUDE.md).
+
 Prometheus Pushgateway export je konfigurován výhradně přes proměnnou
 prostředí `SENCAI_PUSHGATEWAY_URL` (není v `config.yaml`).
+
+### Kubernetes agent — pouze proměnné prostředí
+
+`cmd/k8sagent` **nemá `config.yaml`** ani nic v `/etc`. Čte jen tyhle
+proměnné (`internal/k8s/config.go`), které mu nastavuje ConfigMap/Secret
+z repa `k8s-agent`:
+
+| Proměnná | Povinná | Popis |
+|---|---|---|
+| `SENCAI_API_URL` | ano | URL platformního API (absolutní `http://`/`https://`) |
+| `SENCAI_CLUSTER_NAME` | ano | Jméno clusteru v dashboardu |
+| `SENCAI_REGISTRATION_TOKEN` | ano | Registrační token (ze Secretu, ne z ConfigMapy) |
+| `SENCAI_HEARTBEAT_INTERVAL` | ne | Sekundy, default `30`; musí být kladné celé číslo |
+| `SENCAI_NAMESPACE` | ne | Namespace, kde agent běží — určuje, kde hledá identity Secret |
+| `SENCAI_IDENTITY_SECRET_NAME` | ne | Secret, do kterého se persistuje identita po registraci |
+| `SENCAI_ORGANISATION_ID` | ne | Volitelný consistency check; špatná hodnota registraci jen rozbije |
+| `SENCAI_HEALTH_ADDR` | ne | Adresa probe listeneru, default `:8081`; **explicitně prázdná hodnota ho vypne** |
+
+Chybějící povinná proměnná (nebo neparsovatelný interval) je fail-closed:
+proces skončí nenulově a nikdy nespustí smyčku.
 
 ---
 
 ## Build from source
 
-Go 1.22+:
+Go 1.22+ (`go.mod` declares `go 1.22.0`, toolchain `go1.22.12`):
 
 ```bash
+# host-fleet agent (repo root package)
 go build -ldflags="-s -w" -o sencai-agent .
+
+# Kubernetes agent (separate binary)
+go build -ldflags="-s -w" -o sencai-k8s-agent ./cmd/k8sagent
 ```
 
 Cross-compile for a Linux host:
@@ -246,16 +321,37 @@ Cross-compile for a Linux host:
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o sencai-agent-linux-amd64 .
 ```
 
+Go není na vývojovém stroji nainstalované — použij `./scripts/go-docker.sh`,
+nebo přímo:
+
+```bash
+docker run --rm -v "$PWD":/app -w /app golang:1.22-alpine \
+  sh -c "go build ./... && go vet ./... && go test ./..."
+```
+
 ---
 
 ## Docker build
 
+Dva images, dva Dockerfily:
+
 ```bash
+# host-fleet agent
 docker build -t sencai-agent .
 docker run --rm sencai-agent --help
+
+# Kubernetes agent — vyžaduje in-cluster prostředí, mimo cluster
+# skončí na rest.InClusterConfig (to je správné chování, ne chyba)
+docker build -f Dockerfile.k8sagent -t sencai-k8s-agent .
 ```
 
-The image is a minimal `scratch` image containing only the static binary.
+Obojí je minimální `scratch` image obsahující jen statickou binárku. Verze se
+injektuje přes `-ldflags -X`; `Dockerfile.k8sagent` na to má
+`--build-arg AGENT_VERSION`, default `0.1.0-dev`.
+
+> `sencai-k8s-agent` běží pod `readOnlyRootFilesystem: true` a nemá shell —
+> proto má liveness/readiness přes HTTP (`/healthz`, `/readyz`), ne `exec`
+> probe. Viz [`CLAUDE.md`](./CLAUDE.md).
 
 ---
 
@@ -280,6 +376,11 @@ The service runs as `root` (required for host-level metrics) with
 
 ## How it works
 
+> Tahle sekce popisuje **host-fleet** agenta. Kubernetes agent
+> (`cmd/k8sagent`) se neenrolluje, nemá mTLS ani WebSocket — registruje se
+> HTTP POSTem, persistuje identitu do Kubernetes Secretu a heartbeatuje
+> hlavičkou `X-K8s-Agent-Token`. Viz [`CLAUDE.md`](./CLAUDE.md).
+
 - **Enroll** POSTs `{enrollment_token, hostname, os, arch, version}` to
   `<gateway>/enroll`. The first contact uses trust-on-first-use (the gateway's
   self-signed cert), and the response delivers the CA the agent trusts from then
@@ -303,7 +404,8 @@ The service runs as `root` (required for host-level metrics) with
 
 Pairs with the **agent-gateway** (port `4400`) and **sencai-backend (Go)**'s
 `sencai-agent` content-type (`/api/v1/sencai-agents`) — repointed from Strapi
-2026-07-29. See [`CLAUDE.md`](./CLAUDE.md) for full architecture details.
+2026-07-29. See [`CLAUDE.md`](./CLAUDE.md) for full architecture details,
+including the separate `cmd/k8sagent` contract.
 
 ---
 
@@ -354,9 +456,9 @@ Plné detaily (JSON formáty zpráv, gotchas, kód-struktura) viz
 
 ## Related components
 
-- **agent-gateway** (port `4400`) — C2 brána, se kterou se agent páruje (WS + REST, enrollment, server-push).
-- **sencai-backend (Go) `sencai-agent` content-type** (`/api/v1/sencai-agents`) — eviduje registrované agenty a jejich stav (repointed from Strapi 2026-07-29).
-- **k8s-agent** — obdobná role pro Kubernetes clustery (Helm chart / manifesty), samostatný projekt.
+- **agent-gateway** (port `4400`) — C2 brána, se kterou se páruje **host-fleet** agent (WS + REST, enrollment, server-push). Kubernetes agent přes ni nejde vůbec.
+- **sencai-backend (Go)** — `sencai-agent` content-type (`/api/v1/sencai-agents`) eviduje host-fleet agenty; `k8s-agent` content-type (`/api/v1/k8s-agents/*`) eviduje clustery a přijímá jejich register/heartbeat (repointed from Strapi 2026-07-29).
+- **k8s-agent** — deployment artefakty (Helm chart + flat manifest) pro Kubernetes agenta. **Neobsahuje žádný zdrojový kód** — binárka, kterou nasazuje, se staví tady z `cmd/k8sagent/`. Jméno toho repa svádí k opačnému čtení.
 
 ---
 
@@ -366,6 +468,6 @@ Plné detaily (JSON formáty zpráv, gotchas, kód-struktura) viz
 
 | | |
 |---|---|
-| **CI/CD** | `ci.yml` builduje, vetuje a testuje (`go build`/`go vet`/`go test`) na push do `main`/`dev` a na PR. Release (`release.yml`) a balíčkování (`package.yml`) běží samostatně na tag `v*` nebo `workflow_dispatch`. Tento repo nemá samostatné Dependency Audit ani Gitleaks workflow (na rozdíl od některých jiných služeb v monorepu). |
+| **CI/CD** | `ci.yml` builduje, vetuje a testuje (`go build`/`go vet`/`go test`) na push do `main`/`dev` a na PR, plus `govulncheck` (pinnutý na `v1.1.4` — poslední verze kompatibilní s Go 1.22, `continue-on-error: true`, takže **nález pipeline neshodí**). Na push do `dev` navíc job `publish-dev` staví a pushuje oba `dev-latest` images. Release (`release.yml`) a balíčkování (`package.yml`) běží samostatně na tag `v*` nebo `workflow_dispatch`. Tento repo nemá samostatné Dependency Audit ani Gitleaks workflow (na rozdíl od některých jiných služeb v monorepu). |
 | **Security** | mTLS, cosign key-based signing binárek (GCP KMS) + SBOM (SPDX), GPG-podepsané `.deb`/`.rpm` balíčky, deny-by-default capability whitelist, atomické self-update s rollbackem a ring rollout. |
-| **Image** | Publikováno na `ghcr.io/sencai/sencai-agent:<tag>` (přes `release.yml`); vedle toho na stejném tagu i signed native `.deb`/`.rpm` balíčky (přes `package.yml`). |
+| **Image** | Dva images, viz [Dvě binárky v jednom repu](#two-binaries-in-one-repo). `dev-latest` pro **oba** publikuje `ci.yml`'s `publish-dev` job pod org `sencai-space`. Tagovaný release publikuje `release.yml` — ale jen **host-fleet** image, a pod jinou org (`ghcr.io/sencai/sencai-agent:<tag>`). Obojí je stav kódu, ne překlep: `sencai-k8s-agent` dnes **nemá tagovanou release cestu vůbec**, existuje jen jako `dev-latest`, a org názvy (`sencai` vs. `sencai-space`) jsou nesjednocené. Vedle toho na stejném tagu signed `.deb`/`.rpm` balíčky (přes `package.yml`). |
