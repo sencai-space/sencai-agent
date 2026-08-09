@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -220,7 +221,26 @@ func TestLoadConfig_HealthAddrInvalidFailsClosed(t *testing.T) {
 	// Not host:port. Accepting these would produce a listener that binds
 	// somewhere unexpected (or not at all) while the probes keep pointing
 	// at the manifest's port — a green config with red probes.
-	for _, raw := range []string{"8081", "not a port", "http://0.0.0.0:8081"} {
+	//
+	// The second group is the one that regressed: net.SplitHostPort splits
+	// on the last colon and never inspects what follows, so it returns
+	// err == nil for every one of them. A check that only tested
+	// SplitHostPort's error looked fail-closed and was not — which is why
+	// these are asserted individually rather than trusted to one helper.
+	cases := []string{
+		"8081",                // no colon at all — SplitHostPort does reject this
+		"not a port",          // ditto
+		"http://0.0.0.0:8081", // too many colons — rejected too
+		":abc",                // SplitHostPort: host="", port="abc", err=nil
+		":-1",                 // negative
+		":0",                  // binds! to a random ephemeral port, see below
+		":",                   // empty port
+		": ",                  // whitespace port
+		":65536",              // one past the top of the range
+		":99999",              // well past it
+		"127.0.0.1:abc",       // host is fine, port is not
+	}
+	for _, raw := range cases {
 		t.Run(raw, func(t *testing.T) {
 			setRequiredEnv(t)
 			t.Setenv("SENCAI_HEALTH_ADDR", raw)
@@ -229,4 +249,32 @@ func TestLoadConfig_HealthAddrInvalidFailsClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHealthAddrZeroPortWouldBindSomewhereElse pins down why ":0" is in the
+// reject list above even though it is a syntactically valid listen address.
+//
+// It is the worst of the accepted-but-wrong values, not the most harmless:
+// ListenAndServe SUCCEEDS on it, binding a random ephemeral port. So the
+// agent logs "health endpoints listening on :0", reports no error at all,
+// and the kubelet goes on probing the port in the manifest — where nothing
+// is listening — restarting the pod forever while the logs insist the
+// listener came up fine. This test asserts the OS behaviour that makes that
+// true, so nobody later "relaxes" the check on the grounds that :0 parses.
+func TestHealthAddrZeroPortWouldBindSomewhereElse(t *testing.T) {
+	ln, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Skipf("cannot bind :0 in this environment: %v", err)
+	}
+	defer ln.Close()
+
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort(%q): %v", ln.Addr().String(), err)
+	}
+	if port == "0" {
+		t.Fatalf("expected :0 to bind an ephemeral port, got %q — if this ever holds, "+
+			"revisit the reasoning above", port)
+	}
+	t.Logf(":0 bound successfully on port %s — a listener up on a port no probe targets", port)
 }

@@ -245,6 +245,18 @@ listener vypne — `LoadConfig` používá `os.LookupEnv`, takže „nastaveno n
 prázdno" a „nenastaveno" jsou schválně různé vstupy; neparsovatelná
 hodnota je fail-closed chyba).
 
+⚠️ **`net.SplitHostPort` NENÍ validace portu** — dělí jen na posledním
+dvojtečce a co je za ní vůbec nezkoumá. `":abc"`, `":-1"`, `":0"`, `":"`
+i `":99999"` z něj vyjdou s `err == nil`. `LoadConfig` proto port navíc
+parsuje a vynucuje rozsah 1–65535. Nejzrádnější z těch hodnot je `":0"`:
+ta se **úspěšně nabinduje** na náhodný ephemeral port, takže startovní
+log hlásí naslouchající health endpointy, kubelet probuje port z
+manifestu, kde nikdo neodpovídá, a pod se restartuje donekonečna z
+důvodu, který jeho vlastní log popírá. Bind chyba je tu záměrně
+nefatální (zabít funkčního agenta kvůli konfliktu portu je horší
+výsledek), takže špatnou hodnotu nezachytí nic jiného než tahle
+validace.
+
 | Endpoint | Otázka | Selže když |
 |----------|--------|------------|
 | `/healthz` (liveness) | Postupuje register→heartbeat smyčka vůbec? | `max(4× interval, 2 min)` bez jakéhokoliv pokroku |

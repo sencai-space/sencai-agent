@@ -137,9 +137,31 @@ func LoadConfig() (*Config, error) {
 		healthAddr = raw
 	}
 	if healthAddr != "" {
-		if _, _, err := net.SplitHostPort(healthAddr); err != nil {
+		// SplitHostPort alone is NOT validation: it only splits on the last
+		// colon and never looks at what follows it. ":abc", ":-1", ":0" and
+		// even ":" all come back with err == nil, so a config that looked
+		// fail-closed accepted every one of them. The port has to be checked
+		// explicitly.
+		//
+		// This matters more than a typo usually would, because none of those
+		// values produces a loud failure downstream. cmd/k8sagent treats a
+		// bind error as non-fatal on purpose (killing a working agent over a
+		// port conflict is the worse outcome), so ":abc" gives a pod that
+		// runs, logs one line, and fails every probe. ":0" is worse still:
+		// it BINDS, successfully, to a random ephemeral port — the startup
+		// log says the listener is up, and the kubelet keeps probing 8081
+		// where nothing answers, restarting the pod forever for a reason the
+		// logs actively contradict.
+		_, port, err := net.SplitHostPort(healthAddr)
+		if err != nil {
 			return nil, fmt.Errorf("SENCAI_HEALTH_ADDR %q must be a host:port listen address (e.g. \":8081\"), "+
 				"or explicitly empty to disable the liveness/readiness listener: %w", healthAddr, err)
+		}
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return nil, fmt.Errorf("SENCAI_HEALTH_ADDR %q has port %q, which is not a number between 1 and 65535 — "+
+				"refusing to start rather than run with a listener that binds somewhere unexpected (or not at all) "+
+				"while the manifest's probes keep pointing at the configured port", healthAddr, port)
 		}
 	}
 

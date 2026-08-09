@@ -8,6 +8,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed
+
+- **[2026-08-09] `SENCAI_HEALTH_ADDR` validation was not actually fail-closed — `net.SplitHostPort` never checks that the port is a number.** The check added the same day was `if _, _, err := net.SplitHostPort(healthAddr); err != nil`, and `SplitHostPort` only splits on the last colon: `":abc"`, `":-1"`, `":0"`, `":"`, `": "`, `":65536"` and `":99999"` all come back with `err == nil` (verified directly, not assumed). So the documented "an unparseable value fails closed rather than binding somewhere unexpected" was false for every one of them.
+
+  This is not a cosmetic typo check, because nothing downstream reports it either. `cmd/k8sagent` treats a bind error as non-fatal **on purpose** — killing a working agent over a port conflict is the worse outcome — so `":abc"` yields a pod that runs, logs a single line, and fails every probe from then on. `":0"` is worse still: it **binds successfully**, to a random ephemeral port (asserted by a new test, which observed port 39181). The startup banner then says the health endpoints are listening, the kubelet keeps probing the port in the manifest where nothing answers, and the pod restarts forever for a reason its own logs actively contradict.
+
+  `LoadConfig` now parses the port and requires 1–65535. `config_test.go`'s fail-closed table grew from 3 cases to 11 — the 3 original ones were exactly the cases where `SplitHostPort` itself errors (no colon, or too many), which is why the gap survived the test that was supposed to cover it. Reverting the fix makes 7 of the 11 fail, confirming they are a real regression guard rather than restating the implementation. A separate test pins the `":0"` binding behaviour itself, so nobody later relaxes the range check on the grounds that `":0"` parses fine.
+
 ### Added
 
 - **[2026-08-09] `cmd/k8sagent` serves liveness/readiness endpoints — the binary had no HTTP surface at all, so the `k8s-agent` Deployment could not have a probe of any kind.** Both deployment artifacts in `k8s-agent` (Helm chart and flat manifest) shipped a container with no `livenessProbe` and no `readinessProbe`, which for this particular workload is the worst possible default: its documented, already-once-real failure mode is a container that starts, stays `Running`, reports Healthy, and does nothing. New `internal/k8s/health.go` adds `Health` (the state behind the probes) and two endpoints on a listener bound to the new `SENCAI_HEALTH_ADDR` (optional, defaults to `:8081`; an *explicitly empty* value disables the listener — `LoadConfig` uses `os.LookupEnv`, so "set to empty" and "not set" are deliberately different inputs, and an unparseable value fails closed rather than binding somewhere unexpected).
