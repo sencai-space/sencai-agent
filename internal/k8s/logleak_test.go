@@ -21,6 +21,143 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 )
 
+// TestAPIURLPasswordNeverReachesLog drives a SENCAI_API_URL carrying
+// basic-auth userinfo through every path that renders it for a human, and
+// asserts on the bytes that actually landed in the log buffer.
+//
+// The three paths are not variations on one theme — they are three
+// different functions that each independently had a way to print the
+// password, and the two that came after the first fix were only reachable
+// with a URL malformed enough that url.Parse either failed or produced an
+// opaque URL with no userinfo section to strip:
+//
+//	start            Config.StartupLogLine — the first line of every pod log
+//	malformed value  LoadConfig's rejection, which main() hands to Fatalf
+//	parse failure    the register/heartbeat error path (redactedEndpoint,
+//	                 plus the *url.Error net/http hands back, whose own URL
+//	                 field is unredacted when the URL was never parseable)
+//
+// Every subtest writes into one shared buffer, and the final check is over
+// the whole of it: the guarantee is "this password appears nowhere in the
+// captured log", not "each line was individually fine".
+func TestAPIURLPasswordNeverReachesLog(t *testing.T) {
+	const password = "hunter2-must-never-be-logged"
+
+	// Three shapes, deliberately: one well-formed (the ordinary
+	// authenticating-proxy case), one that url.Parse accepts only as an
+	// OPAQUE URL — u.User is nil there, so a "parse it and check u.User"
+	// redactor waves it through — and one url.Parse rejects outright.
+	const (
+		wellFormed  = "http://svc:" + password + "@backend.internal"
+		opaque      = "svc:" + password + "@backend.internal"
+		unparseable = "http://svc:" + password + "@backend.internal:notaport"
+	)
+
+	var logBuf bytes.Buffer
+	logger := log.New(&logBuf, "k8s-agent: ", 0)
+
+	// Each subtest calls this on the slice of log it just produced, so a
+	// regression names the path that leaked rather than only tripping the
+	// whole-buffer check at the end.
+	assertClean := func(t *testing.T, what, apiURL, logged string) {
+		t.Helper()
+		if strings.Contains(logged, password) {
+			t.Errorf("%s leaked SENCAI_API_URL=%q's password into the log: %q", what, apiURL, logged)
+		}
+	}
+
+	t.Run("startup line", func(t *testing.T) {
+		for _, apiURL := range []string{wellFormed, opaque, unparseable} {
+			before := logBuf.Len()
+			cfg := &Config{APIURL: apiURL, ClusterName: "my-cluster", HeartbeatInterval: 30 * time.Second}
+			logger.Print(cfg.StartupLogLine("0.1.0-test"))
+
+			line := logBuf.String()[before:]
+			if !strings.Contains(line, "starting: ") || !strings.Contains(line, "cluster=my-cluster") {
+				t.Fatalf("startup line for %q did not render, so the assertion below would pass vacuously: %q", apiURL, line)
+			}
+			if !strings.Contains(line, "backend.internal") {
+				t.Errorf("startup line for %q dropped the hostname — redaction must hide the credential, not the endpoint: %q", apiURL, line)
+			}
+			assertClean(t, "Config.StartupLogLine", apiURL, line)
+		}
+	})
+
+	t.Run("malformed SENCAI_API_URL rejected by LoadConfig", func(t *testing.T) {
+		// Only the two malformed shapes reach this branch; wellFormed is a
+		// valid absolute URL and LoadConfig accepts it.
+		for _, apiURL := range []string{opaque, unparseable} {
+			t.Setenv("SENCAI_API_URL", apiURL)
+			t.Setenv("SENCAI_CLUSTER_NAME", "my-cluster")
+			t.Setenv("SENCAI_REGISTRATION_TOKEN", "reg-tok")
+
+			before := logBuf.Len()
+			cfg, err := LoadConfig()
+			if err == nil {
+				t.Fatalf("LoadConfig() with SENCAI_API_URL=%q returned config %+v, want a rejection", apiURL, cfg)
+			}
+			// Exactly what cmd/k8sagent does with it (log.Fatalf's format).
+			logger.Printf("fatal: %v", err)
+
+			line := logBuf.String()[before:]
+			if !strings.Contains(line, "is not a valid absolute URL") {
+				t.Fatalf("LoadConfig rejection for %q did not reach the log: %q", apiURL, line)
+			}
+			assertClean(t, "LoadConfig's rejection", apiURL, line)
+		}
+	})
+
+	t.Run("unparseable URL through the register path", func(t *testing.T) {
+		// url.Parse rejects this, so http.NewRequestWithContext fails
+		// before any request is built — the error carries the raw URL
+		// unless this package rewrites it.
+		before := logBuf.Len()
+		c := NewBackendClient(unparseable, &http.Client{Timeout: time.Second}, "0.1.0-test")
+		if _, err := c.Register(context.Background(), RegisterParams{RegistrationToken: "reg-tok", ClusterName: "my-cluster"}); err != nil {
+			logger.Printf("registration attempt failed: %v", err)
+		} else {
+			t.Fatal("Register() error = nil, want a request-build failure")
+		}
+		if err := c.Heartbeat(context.Background(), "agent-1", "conn-tok", Metrics{}, "0.1.0-test"); err != nil {
+			logger.Printf("heartbeat failed: %v", err)
+		} else {
+			t.Fatal("Heartbeat() error = nil, want a request-build failure")
+		}
+
+		lines := logBuf.String()[before:]
+		if !strings.Contains(lines, "registration attempt failed") || !strings.Contains(lines, "heartbeat failed") {
+			t.Fatalf("neither error reached the log, so the assertions would pass vacuously: %q", lines)
+		}
+		if !strings.Contains(lines, redactedUserinfo) {
+			t.Errorf("no %s marker — the userinfo was dropped silently or not redacted at all: %q", redactedUserinfo, lines)
+		}
+		assertClean(t, "Register/Heartbeat request-build failure", unparseable, lines)
+	})
+
+	t.Run("dial failure against a well-formed URL", func(t *testing.T) {
+		// Port 1 is never listening, so this fails in Client.Do — the
+		// branch that formats redactedEndpoint into the message.
+		before := logBuf.Len()
+		c := NewBackendClient("http://svc:"+password+"@127.0.0.1:1", &http.Client{Timeout: 5 * time.Second}, "0.1.0-test")
+		if _, err := c.Register(context.Background(), RegisterParams{RegistrationToken: "reg-tok", ClusterName: "my-cluster"}); err != nil {
+			logger.Printf("registration attempt failed: %v", err)
+		} else {
+			t.Fatal("Register() error = nil, want a dial failure")
+		}
+
+		line := logBuf.String()[before:]
+		if !strings.Contains(line, "svc:xxxxx@") {
+			t.Errorf("want url.Redacted()'s marker for a well-formed URL (username kept, password masked): %q", line)
+		}
+		assertClean(t, "Register dial failure", "http://svc:"+password+"@127.0.0.1:1", line)
+	})
+
+	// The whole point, stated once over everything captured above.
+	if logged := logBuf.String(); strings.Contains(logged, password) {
+		t.Fatalf("SENCAI_API_URL's password reached the log:\n%s", logged)
+	}
+}
+
 // TestRun_ReflectedTokenNeverReachesLog drives the real Run loop against a
 // backend that echoes the X-K8s-Agent-Token it received straight back into
 // its own error body, and asserts on what actually landed in the log

@@ -107,8 +107,11 @@ func main() {
 			"remove the liveness/readiness probes from your manifest to match")
 	}
 
-	logger.Printf("starting: version=%s cluster=%s api=%s heartbeat_interval=%s",
-		AgentVersion, cfg.ClusterName, cfg.APIURL, cfg.HeartbeatInterval)
+	// Formatted by k8s.Config, not here: SENCAI_API_URL may carry
+	// basic-auth userinfo, and this line used to print it verbatim. See
+	// StartupLogLine's doc comment for why the formatting lives in a
+	// testable function rather than as a Printf in an untestable main().
+	logger.Print(cfg.StartupLogLine(AgentVersion))
 
 	if err := k8s.Run(ctx, k8s.Deps{
 		Config:       cfg,

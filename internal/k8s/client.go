@@ -65,22 +65,18 @@ func refuseRedirect(req *http.Request, _ []*http.Request) error {
 }
 
 // redactedEndpoint renders a URL for inclusion in an error string that
-// WILL be logged (agent.go logs every failed register/heartbeat). Callers
+// WILL be logged (agent.go logs every failed register/heartbeat, and
+// health.go serves the last heartbeat error in /readyz's body). Callers
 // must keep using the un-redacted URL to build the actual request.
 //
-// SENCAI_API_URL is operator-supplied and may legitimately carry basic-auth
-// userinfo (a backend behind an authenticating proxy). net/http's own
-// *url.Error already strips the password from ITS message for exactly
-// this reason — this keeps the endpoint that this package formats in
-// alongside it from putting the password back.
+// net/http's own *url.Error already strips the password from ITS message
+// where it can — this keeps the endpoint that this package formats in
+// alongside it from putting the password back. See redact.go for why the
+// underlying redactURL is fail-closed rather than "parse it and check
+// u.User", which this function used to be and which two different shapes
+// of malformed SENCAI_API_URL walked straight through.
 func redactedEndpoint(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil || u.User == nil {
-		// Nothing to redact (the overwhelmingly common case) — return the
-		// input byte-for-byte rather than a re-serialized equivalent.
-		return rawURL
-	}
-	return u.Redacted()
+	return redactURL(rawURL)
 }
 
 // sanitizeErrorBody prepares a server-supplied response body for an error
@@ -242,14 +238,17 @@ func (c *BackendClient) Register(ctx context.Context, p RegisterParams) (*Regist
 	endpoint := c.baseURL + "/api/v1/k8s-agents/register"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return nil, fmt.Errorf("build register request: %w", err)
+		// redactURLError, not the bare err: this is url.Parse's own
+		// *url.Error, and its URL field is the raw endpoint — password and
+		// all. registerWithBackoff logs whatever comes back from here.
+		return nil, fmt.Errorf("build register request: %w", redactURLError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", c.userAgent)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("register request to %s failed: %w", redactedEndpoint(endpoint), err)
+		return nil, fmt.Errorf("register request to %s failed: %w", redactedEndpoint(endpoint), redactURLError(err))
 	}
 	defer resp.Body.Close()
 
@@ -331,7 +330,9 @@ func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken 
 	endpoint := c.baseURL + "/api/v1/k8s-agents/" + url.PathEscape(agentID) + "/heartbeat"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return fmt.Errorf("build heartbeat request: %w", err)
+		// See Register's twin of this branch — url.Parse's *url.Error
+		// carries the raw endpoint, and agent.go logs this every tick.
+		return fmt.Errorf("build heartbeat request: %w", redactURLError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-K8s-Agent-Token", connectionToken)
@@ -339,7 +340,7 @@ func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken 
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("heartbeat request to %s failed: %w", redactedEndpoint(endpoint), err)
+		return fmt.Errorf("heartbeat request to %s failed: %w", redactedEndpoint(endpoint), redactURLError(err))
 	}
 	defer resp.Body.Close()
 

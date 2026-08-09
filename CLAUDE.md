@@ -199,8 +199,40 @@ tělo odpovědi serveru do textu chyby a `Run` tu chybu loguje při každém
 neúspěšném ticku — takže error page proxy/WAF, která cituje inkriminovanou
 hlavičku, by zapsala živý `connectionToken` do logu podu. Obě místa proto
 jdou přes `sanitizeErrorBody` (odstranění secretu, který ten hovor poslal,
-a teprve pak ořez na 512 B). `SENCAI_API_URL` se do textu chyby vypisuje
-přes `url.Redacted()` — basic-auth heslo v té URL do logu nepatří.
+a teprve pak ořez na 512 B).
+
+**`SENCAI_API_URL` se nikdy nevypisuje syrově — jediná cesta je
+`internal/k8s/redact.go`'s `redactURL` (2026-08-09).** Ta proměnná smí
+legitimně nést basic-auth userinfo (`http://uzivatel:heslo@host`, backend za
+autentizující proxy), takže jde o reálný únik credentials, ne teorii. Místa,
+která ji renderují pro člověka, jsou **tři** — startovní banner
+(`Config.StartupLogLine`, úplně první řádek logu každého podu),
+`LoadConfig`'s hláška „is not a valid absolute URL" (kterou `main.go` posílá
+do `log.Fatalf`) a endpoint v chybách `Register`/`Heartbeat` (loguje
+`agent.go` při každém neúspěšném ticku a `health.go` ho navíc servíruje v
+těle `/readyz`). Všechny tři to dřív pouštěly ven: první bez jakékoliv
+redakce, zbylé dvě proto, že tehdejší kontrola byla `if err != nil ||
+u.User == nil { return rawURL }` — tedy přesně obráceně, než měla být.
+
+`redactURL` je **fail-closed**: dobře utvořená URL bez userinfo se vrací
+byte-for-byte, s userinfo přes `url.Redacted()`, a **cokoliv jiného**
+(neparsovatelná URL, nebo opaque URL typu `svc:heslo@host` — `url.Parse`
+uspěje, ale `u.User` je `nil`) dostane textový scrub, který celou userinfo
+sekci nahradí `[redacted]`. Scrub pracuje jen s authority částí, takže `@`
+v cestě nestojí operátora hostname, ale heslo obsahující `@` zmizí celé
+(vyhrává poslední `@` v authority). `redactURLError` totéž dělá s
+`*url.Error` z `net/http` — `http.NewRequestWithContext` vrací ten od
+`url.Parse` se **syrovým** URL polem, a `net/http`'s vlastní
+`stripPassword` je no-op na URL bez naparsované userinfo sekce.
+
+**Proč `StartupLogLine` není prostý `Printf` v `main()`:** `main()` je z
+testu nedosažitelný (skončí na `rest.InClusterConfig` dávno předtím, než
+cokoliv zaloguje), takže `Printf` tam jde pojistit jen testem, který si
+formátovací řetězec přepíše a assertuje na vlastní kopii. Formátování proto
+žije v `internal/k8s/config.go` a binárka volá tutéž funkci jako test.
+`TestAPIURLPasswordNeverReachesLog` (v `logleak_test.go`) prožene URL s
+heslem všemi třemi cestami a assertuje **obsah zachyceného log bufferu**,
+ne to, že „kód neloguje".
 
 ### Liveness/readiness endpointy (`internal/k8s/health.go`, 2026-08-09)
 

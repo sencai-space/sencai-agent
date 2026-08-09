@@ -103,7 +103,13 @@ func LoadConfig() (*Config, error) {
 	}
 
 	if parsed, err := url.Parse(apiURL); err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return nil, fmt.Errorf("SENCAI_API_URL %q is not a valid absolute URL", apiURL)
+		// redactURL, not apiURL: cmd/k8sagent hands this error straight to
+		// log.Fatalf, and the URLs that reach this branch are by definition
+		// the malformed ones — including "svc:pw@host" (no scheme, so
+		// url.Parse yields an opaque URL with no userinfo to strip) and
+		// "http://svc:pw@host:notaport" (url.Parse fails outright). Both
+		// carry a live basic-auth password into the pod log otherwise.
+		return nil, fmt.Errorf("SENCAI_API_URL %q is not a valid absolute URL", redactURL(apiURL))
 	}
 
 	interval := defaultHeartbeatIntervalSeconds
@@ -147,4 +153,19 @@ func LoadConfig() (*Config, error) {
 		IdentitySecretName: identitySecretName,
 		HealthAddr:         healthAddr,
 	}, nil
+}
+
+// StartupLogLine renders the single line cmd/k8sagent logs before handing
+// off to Run — the very first line in every pod's log, on every restart.
+//
+// It lives here, next to the Config it renders, rather than as a Printf in
+// main(), for one reason: main() is not reachable from a test (it exits at
+// rest.InClusterConfig long before it would log anything), so a Printf
+// there can only ever be guarded by a test that re-types the same format
+// string and asserts on its own copy. This function is the real thing the
+// binary calls, so TestAPIURLPasswordNeverReachesLog asserts on real
+// output. APIURL goes through redactURL for the reason redact.go explains.
+func (c *Config) StartupLogLine(agentVersion string) string {
+	return fmt.Sprintf("starting: version=%s cluster=%s api=%s heartbeat_interval=%s",
+		agentVersion, c.ClusterName, redactURL(c.APIURL), c.HeartbeatInterval)
 }
