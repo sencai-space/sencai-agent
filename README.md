@@ -58,12 +58,37 @@ Kubernetes agent má vlastní kontrakt a vlastní gotchas — plný popis (ident
 health endpointy, redakce URL, HTTP klient bez redirectů) je v
 [`CLAUDE.md`](./CLAUDE.md) v sekci „`cmd/k8sagent`".
 
-`cmd/k8sagent` vznikl proto, že `k8s-agent`'s DaemonSet do 2026-08-08
-nasazoval **host-fleet** image, který ani jednu z env proměnných z jeho
-ConfigMapy nikdy nečetl — kontejner startoval, hlásil se jako zdravý a
-nedělal nic. Od téhož data je ten workload navíc `Deployment` s jednou
-replikou, ne DaemonSet: agent čte výhradně clusterová data, takže jeden pod
-na uzel vyráběl jednu nezávislou registraci téhož clusteru na uzel.
+`cmd/k8sagent` přidal commit `3ea9500` (2026-08-08) a jako důvod ve své
+commit message uvádí, že `k8s-agent`'s DaemonSet do té doby nasazoval
+**host-fleet** image, který ani jednu z env proměnných z jeho ConfigMapy
+nikdy nečetl.
+
+**Doložitelné z gitu:** `k8s-agent`'s flat manifest i chart odkazovaly
+`ghcr.io/sencai-space/sencai-agent` (host-fleet image) až do commitu
+`a523a80` (`k8s-agent`, 2026-08-08) a nastavovaly mu šest env proměnných
+(`SENCAI_API_URL`, `SENCAI_CLUSTER_NAME`, `SENCAI_NAMESPACE`,
+`SENCAI_ORGANISATION_ID`, `SENCAI_HEARTBEAT_INTERVAL`,
+`SENCAI_REGISTRATION_TOKEN`), zatímco jediný `os.Getenv` v celém tomhle
+stromě byl tehdy `SENCAI_PUSHGATEWAY_URL` (`git grep os.Getenv 3ea9500^`).
+Host-fleet binárka tedy z těch šesti nečetla ani jednu.
+
+**Interpretace, kterou kód nepodporuje:** formulace „kontejner startoval,
+hlásil se jako zdravý a nedělal nic" (převzatá z téže commit message).
+DaemonSet nenastavoval `command` ani `args`, `Dockerfile`'s ENTRYPOINT je
+holá binárka a `rootCmd` (`cmd/root.go`) nemá `Run`/`RunE` — cobra tedy jen
+vypíše nápovědu a `Execute()` vrátí nil, proces skončí s 0. Při
+`restartPolicy: Always` to není tiše běžící pod, ale restart smyčka
+(`CrashLoopBackOff`). Tag `sencai-agent:dev-latest` navíc do stejného
+commitu nepublikoval žádný CI job (`publish-dev` vznikl až v něm), takže
+není jisté, že se ten pod vůbec kdy rozběhl. **Co ten DaemonSet dělal na
+živém clusteru, z tohohle repa ověřit nejde.**
+
+Přepnutí workloadu na `Deployment` s jednou replikou je samostatná, pozdější
+změna (`k8s-agent` commit `0b31c3e`, 2026-08-09 — dřív tu stálo „od téhož
+data", což git nedokládá): agent čte výhradně clusterová data, takže jeden
+pod na uzel vyráběl jednu nezávislou registraci téhož clusteru na uzel. Ta
+duplicita je živé pozorování z GKE (2 uzly) zapsané v commit message —
+z repa neověřitelné.
 
 Oba images publikuje jeden `publish-dev` job v `.github/workflows/ci.yml`
 (push do `dev` → `dev-latest`).

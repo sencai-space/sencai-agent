@@ -279,8 +279,15 @@ by pod, který registraci přeskočil, hlásil NotReady po celý svůj život.
 **Ani jeden endpoint nevrací statickou 200** — statický health je horší
 než žádný, protože z „zaseknuto / nikdy nezaregistrováno / všechny
 heartbeaty odmítnuté" udělá zelené zaškrtnutí. Tělo (JSON) nese čítače,
-stáří a poslední chybu heartbeatu (ořez 256 B), aby `kubectl describe pod`
-řekl důvod. `Health` **nikdy nedostane ani neuloží** agentId ani žádný
+stáří a poslední chybu heartbeatu (ořez 256 B). **Pozor: `kubectl describe
+pod` to tělo neukáže** — kubelet do události dává jen `HTTP probe failed
+with statuscode: <kód>` a tělo odpovědi z ní záměrně vynechává (upstream
+`pkg/probe/http/http.go`, viz kubernetes/kubernetes#99425; chování upstream
+Kubernetes, odsud neověřitelné). Čte se `kubectl port-forward … 8081:8081`
++ `curl -s localhost:8081/readyz`; do 2026-08-09 tady stálo, že ho ukáže
+`kubectl describe pod`.
+
+`Health` **nikdy nedostane ani neuloží** agentId ani žádný
 token — tělo je čitelné pro cokoliv, co dosáhne na pod IP (assertnuto
 testem, ne jen konvencí).
 
