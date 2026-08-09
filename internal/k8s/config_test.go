@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"os"
 	"testing"
 	"time"
 )
@@ -152,5 +153,80 @@ func TestLoadConfig_OptionalFieldsPassThrough(t *testing.T) {
 	}
 	if cfg.Namespace != "custom-ns" {
 		t.Errorf("Namespace = %q, want %q", cfg.Namespace, "custom-ns")
+	}
+}
+
+// setRequiredEnv sets the three fail-closed-required variables and clears
+// every optional one this package reads, so a test only sees the values it
+// sets itself. SENCAI_HEALTH_ADDR is deliberately UNSET (os.Unsetenv) and
+// not set-to-empty: for that variable the two are different inputs — unset
+// means "give me the default listener", explicitly empty means "run no
+// listener at all" (see LoadConfig's LookupEnv call).
+func setRequiredEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{"SENCAI_ORGANISATION_ID", "SENCAI_NAMESPACE", "SENCAI_HEARTBEAT_INTERVAL", "SENCAI_IDENTITY_SECRET_NAME"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("SENCAI_HEALTH_ADDR", "")
+	if err := os.Unsetenv("SENCAI_HEALTH_ADDR"); err != nil {
+		t.Fatalf("unset SENCAI_HEALTH_ADDR: %v", err)
+	}
+	t.Setenv("SENCAI_API_URL", "https://backend.example")
+	t.Setenv("SENCAI_CLUSTER_NAME", "my-cluster")
+	t.Setenv("SENCAI_REGISTRATION_TOKEN", "tok")
+}
+
+func TestLoadConfig_HealthAddrDefault(t *testing.T) {
+	setRequiredEnv(t)
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig() unexpected error: %v", err)
+	}
+	if cfg.HealthAddr != defaultHealthAddr {
+		t.Errorf("HealthAddr = %q, want the %q default — a deployment whose manifest configures probes "+
+			"but never sets SENCAI_HEALTH_ADDR must still get a listener", cfg.HealthAddr, defaultHealthAddr)
+	}
+}
+
+func TestLoadConfig_HealthAddrOverrideAndDisable(t *testing.T) {
+	t.Run("override", func(t *testing.T) {
+		setRequiredEnv(t)
+		t.Setenv("SENCAI_HEALTH_ADDR", "127.0.0.1:9999")
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig() unexpected error: %v", err)
+		}
+		if cfg.HealthAddr != "127.0.0.1:9999" {
+			t.Errorf("HealthAddr = %q, want %q", cfg.HealthAddr, "127.0.0.1:9999")
+		}
+	})
+
+	t.Run("explicitly empty disables the listener", func(t *testing.T) {
+		setRequiredEnv(t)
+		t.Setenv("SENCAI_HEALTH_ADDR", "")
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig() unexpected error: %v", err)
+		}
+		if cfg.HealthAddr != "" {
+			t.Errorf("HealthAddr = %q, want empty — an explicitly empty value must not silently fall back "+
+				"to the default", cfg.HealthAddr)
+		}
+	})
+}
+
+func TestLoadConfig_HealthAddrInvalidFailsClosed(t *testing.T) {
+	// Not host:port. Accepting these would produce a listener that binds
+	// somewhere unexpected (or not at all) while the probes keep pointing
+	// at the manifest's port — a green config with red probes.
+	for _, raw := range []string{"8081", "not a port", "http://0.0.0.0:8081"} {
+		t.Run(raw, func(t *testing.T) {
+			setRequiredEnv(t)
+			t.Setenv("SENCAI_HEALTH_ADDR", raw)
+			if _, err := LoadConfig(); err == nil {
+				t.Fatalf("LoadConfig() with SENCAI_HEALTH_ADDR=%q: error = nil, want fail-closed error", raw)
+			}
+		})
 	}
 }

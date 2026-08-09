@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -61,6 +62,13 @@ type Config struct {
 	// (SENCAI_IDENTITY_SECRET_NAME). Optional — defaults to
 	// defaultIdentitySecretName. Never empty after LoadConfig returns.
 	IdentitySecretName string
+	// HealthAddr is the listen address for the liveness/readiness probe
+	// endpoints (SENCAI_HEALTH_ADDR, e.g. ":8081"). Optional — defaults
+	// to defaultHealthAddr. An explicitly EMPTY value disables the
+	// listener entirely (os.LookupEnv, not os.Getenv, is what lets
+	// "set to empty" mean something different from "not set"), which is
+	// only sensible for a deployment that also removes the probes.
+	HealthAddr string
 }
 
 // LoadConfig reads Config from the environment and validates it
@@ -112,6 +120,23 @@ func LoadConfig() (*Config, error) {
 		identitySecretName = defaultIdentitySecretName
 	}
 
+	// LookupEnv, not Getenv: an operator who deliberately sets
+	// SENCAI_HEALTH_ADDR="" is asking for no probe listener at all (and
+	// must remove the probes from their manifest to match), which is a
+	// different intent from never having set the variable — the latter
+	// gets the default so a stock deployment's probes work with no extra
+	// configuration.
+	healthAddr := defaultHealthAddr
+	if raw, ok := os.LookupEnv("SENCAI_HEALTH_ADDR"); ok {
+		healthAddr = raw
+	}
+	if healthAddr != "" {
+		if _, _, err := net.SplitHostPort(healthAddr); err != nil {
+			return nil, fmt.Errorf("SENCAI_HEALTH_ADDR %q must be a host:port listen address (e.g. \":8081\"), "+
+				"or explicitly empty to disable the liveness/readiness listener: %w", healthAddr, err)
+		}
+	}
+
 	return &Config{
 		APIURL:             apiURL,
 		ClusterName:        clusterName,
@@ -120,5 +145,6 @@ func LoadConfig() (*Config, error) {
 		Namespace:          os.Getenv("SENCAI_NAMESPACE"),
 		HeartbeatInterval:  time.Duration(interval) * time.Second,
 		IdentitySecretName: identitySecretName,
+		HealthAddr:         healthAddr,
 	}, nil
 }

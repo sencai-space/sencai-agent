@@ -11,19 +11,23 @@
 // the in-cluster Kubernetes API (client-go, rest.InClusterConfig).
 //
 // Deployed by the sibling k8s-agent repo's Helm chart
-// (helm/sencai-agent/templates/daemonset.yaml) or flat manifest
-// (manifest/sencai-agent-daemonset.yaml) as a DaemonSet — this binary
-// reads exactly the env var names those manifests already set
-// (internal/k8s/config.go's LoadConfig), so shipping this binary needed
-// no manifest changes at all beyond the image reference itself.
+// (helm/sencai-agent/templates/deployment.yaml) or flat manifest
+// (manifest/sencai-agent-deployment.yaml) as a single-replica Deployment
+// — this binary reads exactly the env var names those manifests already
+// set (internal/k8s/config.go's LoadConfig). (Both were DaemonSets, and
+// this comment named the old filenames, until 2026-08-08; one pod per
+// node produced one independent cluster registration per node.)
 package main
 
 import (
 	"context"
+	"errors"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -70,6 +74,39 @@ func main() {
 
 	backend := k8s.NewBackendClient(cfg.APIURL, nil, AgentVersion)
 
+	// Liveness/readiness probe listener (see internal/k8s/health.go for
+	// why this binary has an HTTP surface at all, and why the answers are
+	// computed rather than a static 200). Started before Run so the very
+	// first probe after container start gets a real "not registered yet"
+	// answer instead of a connection refused.
+	health := k8s.NewHealth(cfg.HeartbeatInterval)
+	if cfg.HealthAddr != "" {
+		srv := health.Server(cfg.HealthAddr)
+		go func() {
+			// A bind failure is NOT fatal here: the agent's actual job —
+			// register + heartbeat — works without a probe listener, and
+			// killing a functioning agent over a port conflict would be a
+			// worse outcome than degraded observability. It is logged
+			// loudly because with probes configured (the default in both
+			// k8s-agent deployment artifacts) this WILL show up as a
+			// failing liveness probe, and the operator needs the real
+			// reason in the logs, not a bare "connection refused".
+			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Printf("ERROR: health listener on %s failed — liveness/readiness probes will fail "+
+					"(the agent itself keeps running): %v", cfg.HealthAddr, err)
+			}
+		}()
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(shutdownCtx)
+		}()
+		logger.Printf("health endpoints listening on %s (/healthz liveness, /readyz readiness)", cfg.HealthAddr)
+	} else {
+		logger.Println("health listener disabled (SENCAI_HEALTH_ADDR is explicitly empty) — " +
+			"remove the liveness/readiness probes from your manifest to match")
+	}
+
 	logger.Printf("starting: version=%s cluster=%s api=%s heartbeat_interval=%s",
 		AgentVersion, cfg.ClusterName, cfg.APIURL, cfg.HeartbeatInterval)
 
@@ -79,6 +116,7 @@ func main() {
 		Clientset:    clientset,
 		AgentVersion: AgentVersion,
 		Logger:       logger,
+		Health:       health,
 	}); err != nil {
 		logger.Fatalf("fatal: %v", err)
 	}

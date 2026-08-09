@@ -202,6 +202,52 @@ jdou přes `sanitizeErrorBody` (odstranění secretu, který ten hovor poslal,
 a teprve pak ořez na 512 B). `SENCAI_API_URL` se do textu chyby vypisuje
 přes `url.Redacted()` — basic-auth heslo v té URL do logu nepatří.
 
+### Liveness/readiness endpointy (`internal/k8s/health.go`, 2026-08-09)
+
+Binárka do 2026-08-09 **neměla žádný HTTP povrch**, takže `k8s-agent`'s
+Deployment nemohl mít probe žádného druhu — a to zrovna u workloadu,
+jehož zdokumentovaná, jednou už reálně nastalá porucha je „kontejner
+běží, hlásí se jako zdravý, nedělá nic". Naslouchá se na
+`SENCAI_HEALTH_ADDR` (default `:8081`; **explicitně prázdná** hodnota
+listener vypne — `LoadConfig` používá `os.LookupEnv`, takže „nastaveno na
+prázdno" a „nenastaveno" jsou schválně různé vstupy; neparsovatelná
+hodnota je fail-closed chyba).
+
+| Endpoint | Otázka | Selže když |
+|----------|--------|------------|
+| `/healthz` (liveness) | Postupuje register→heartbeat smyčka vůbec? | `max(4× interval, 2 min)` bez jakéhokoliv pokroku |
+| `/readyz` (readiness) | Je agent zaregistrovaný A přijímá backend jeho heartbeaty? | není identita, nebo `max(3× interval, 90 s)` bez přijatého heartbeatu |
+
+**Liveness je záměrně NEZÁVISLÁ na dostupnosti backendu.** Restart cizí
+výpadek neopraví; liveness navázaná na vzdálenou závislost udělá z jednoho
+incidentu fleet-wide CrashLoopBackOff, který ten incident přežije. Pokrok
+značí každý pokus o registraci (včetně každého backoff retry, strop 60 s)
+i každý pokus o heartbeat — takže ji shodí jen skutečně zaseknutý proces.
+
+**Readiness je ta provozně zajímavá.** Před nasazením není žádná Service,
+takže její selhání nic neodřízne — přináší (a) viditelný, alertovatelný
+NotReady stav a (b) gating rolloutu: s `maxUnavailable: 0`/`maxSurge: 1`
+se nový pod, který se nedokáže zaregistrovat, nikdy nestane Ready, takže
+rollout uvázne místo aby nahradil funkční pod rozbitým. Identita načtená
+z persistovaného Secretu se počítá stejně jako čerstvá registrace — jinak
+by pod, který registraci přeskočil, hlásil NotReady po celý svůj život.
+
+**Ani jeden endpoint nevrací statickou 200** — statický health je horší
+než žádný, protože z „zaseknuto / nikdy nezaregistrováno / všechny
+heartbeaty odmítnuté" udělá zelené zaškrtnutí. Tělo (JSON) nese čítače,
+stáří a poslední chybu heartbeatu (ořez 256 B), aby `kubectl describe pod`
+řekl důvod. `Health` **nikdy nedostane ani neuloží** agentId ani žádný
+token — tělo je čitelné pro cokoliv, co dosáhne na pod IP (assertnuto
+testem, ne jen konvencí).
+
+**Proč HTTP, a ne `exec` probe:** image je `FROM scratch` — znovu
+spuštěný potomek by neviděl in-memory stav rodiče a musel by si vyrobit
+IPC přes soubor v `/tmp`, aby odpověděl na otázku, na kterou dva HTTP
+handlery odpovídají přímo. Selhání bindu listeneru se hlasitě loguje, ale
+**není fatální** — vlastní práce agenta funguje i bez probes a zabít
+funkčního agenta kvůli konfliktu portu je horší výsledek než zhoršená
+observabilita.
+
 **Proč perzistence vůbec existuje (nález 2026-08-08).** Bez ní se agent po
 KAŽDÉM restartu (rollout, upgrade uzlu, OOM kill, evikce) registroval od
 nuly. Registrační token má výchozí TTL 24 h (strop 7 dní,

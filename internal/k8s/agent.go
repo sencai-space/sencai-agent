@@ -65,9 +65,15 @@ var ReRegistrationCooldown = 5 * time.Minute
 // rejected as-is) is never retried: no amount of waiting fixes a bad
 // token, so it's returned immediately for the caller to fail loudly
 // instead of looping forever on something that can never succeed.
-func registerWithBackoff(ctx context.Context, backend *BackendClient, params RegisterParams, logger *log.Logger) (*RegisterResult, error) {
+//
+// health may be nil (no probe listener wired) — every Health method is a
+// no-op on a nil receiver. Each attempt marks progress so that a long
+// backend outage, which this function absorbs by design, never reads as a
+// wedged process to the liveness probe (see health.go's own header).
+func registerWithBackoff(ctx context.Context, backend *BackendClient, params RegisterParams, logger *log.Logger, health *Health) (*RegisterResult, error) {
 	backoff := RegisterInitialBackoff
 	for {
+		health.MarkProgress()
 		result, err := backend.Register(ctx, params)
 		if err == nil {
 			return result, nil
@@ -101,6 +107,11 @@ type Deps struct {
 	Clientset    kubernetes.Interface
 	AgentVersion string
 	Logger       *log.Logger
+	// Health, when non-nil, is updated as the loop registers and
+	// heartbeats so the liveness/readiness endpoints answer from real
+	// state (see health.go). May be nil — every Mark* call is a no-op on
+	// a nil receiver, so a caller that serves no probes needs no changes.
+	Health *Health
 }
 
 // Run performs the full register→heartbeat lifecycle described in this
@@ -152,8 +163,12 @@ func Run(ctx context.Context, d Deps) error {
 	if identity != nil {
 		agentID, connectionToken = identity.AgentID, identity.ConnectionToken
 		d.Logger.Printf("reusing persisted identity: agent_id=%s (skipping registration)", agentID)
+		// A reused identity is just as much "this agent has an identity"
+		// as a fresh registration is — readiness must not stay false for
+		// the entire lifetime of a pod that skipped registration.
+		d.Health.MarkRegistered()
 	} else {
-		result, err := registerWithBackoff(ctx, d.Backend, registerParams, d.Logger)
+		result, err := registerWithBackoff(ctx, d.Backend, registerParams, d.Logger, d.Health)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				return nil
@@ -161,6 +176,7 @@ func Run(ctx context.Context, d Deps) error {
 			return fmt.Errorf("initial registration failed: %w", err)
 		}
 		agentID, connectionToken = result.AgentID, result.ConnectionToken
+		d.Health.MarkRegistered()
 		d.Logger.Printf("registered: agent_id=%s cluster=%s", agentID, result.ClusterName)
 		if serr := SaveIdentity(ctx, d.Clientset, ns, d.Config.IdentitySecretName, Identity{AgentID: agentID, ConnectionToken: connectionToken}); serr != nil {
 			// Best-effort — see SaveIdentity's own doc comment. Worst
@@ -191,6 +207,11 @@ func Run(ctx context.Context, d Deps) error {
 		case <-ticker.C:
 			m := Collect(ctx, d.Clientset, d.Logger)
 			hbErr := d.Backend.Heartbeat(ctx, agentID, connectionToken, m, d.AgentVersion)
+			// Record the real outcome — including ErrHeartbeatTokenInvalid
+			// and any other failure — before the switch below decides what
+			// to do about it. Readiness must reflect "the backend accepted
+			// a heartbeat", not "we managed to send one".
+			d.Health.MarkHeartbeat(hbErr)
 
 			switch {
 			case hbErr == nil:
@@ -215,7 +236,7 @@ func Run(ctx context.Context, d Deps) error {
 				lastReRegistrationAt = time.Now()
 				d.Logger.Printf("heartbeat rejected (token invalid or agent record gone) — re-registering (attempt %d/%d): %v",
 					reRegistrationAttempts, maxReRegistrationAttempts, hbErr)
-				newResult, rerr := registerWithBackoff(ctx, d.Backend, registerParams, d.Logger)
+				newResult, rerr := registerWithBackoff(ctx, d.Backend, registerParams, d.Logger, d.Health)
 				if rerr != nil {
 					if errors.Is(rerr, context.Canceled) {
 						return nil
@@ -249,6 +270,7 @@ func Run(ctx context.Context, d Deps) error {
 					continue
 				}
 				agentID, connectionToken = newResult.AgentID, newResult.ConnectionToken
+				d.Health.MarkRegistered()
 				d.Logger.Printf("re-registered: agent_id=%s", agentID)
 				if serr := SaveIdentity(ctx, d.Clientset, ns, d.Config.IdentitySecretName, Identity{AgentID: agentID, ConnectionToken: connectionToken}); serr != nil {
 					d.Logger.Printf("failed to persist identity Secret %s/%s after re-registration (a future restart will register again): %v", ns, d.Config.IdentitySecretName, serr)

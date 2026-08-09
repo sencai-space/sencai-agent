@@ -648,3 +648,167 @@ func TestRun_ConnectionTokenNeverLogged(t *testing.T) {
 		t.Errorf("log output contains the freshly re-registered connection token — it must never be logged:\n%s", logged)
 	}
 }
+
+// TestRun_HealthTracksRegistrationAndHeartbeat asserts the probe state is
+// driven by what actually happened on the wire, not merely by Run having
+// been entered: readiness is false until a registration completes, and the
+// recorded heartbeat outcome matches the response the backend really sent.
+func TestRun_HealthTracksRegistrationAndHeartbeat(t *testing.T) {
+	withFastBackoff(t)
+
+	// The first register attempt fails transiently, so there is a real
+	// window in which Run is running but has no identity — precisely the
+	// state a static 200 probe would misreport as healthy.
+	var registerCalls, heartbeatCalls int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/register"):
+			if atomic.AddInt32(&registerCalls, 1) == 1 {
+				<-release // hold the first attempt open until the test has probed
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"data":{"agentId":"agent-1","connectionToken":"conn-tok-1","clusterName":"c"}}`))
+		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			atomic.AddInt32(&heartbeatCalls, 1)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected request path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	health := NewHealth(30 * time.Second)
+	cfg := &Config{
+		APIURL:             srv.URL,
+		ClusterName:        "my-cluster",
+		RegistrationToken:  "reg-tok",
+		IdentitySecretName: testIdentitySecretName,
+		HeartbeatInterval:  10 * time.Millisecond,
+	}
+	deps := Deps{
+		Config:       cfg,
+		Backend:      NewBackendClient(srv.URL, nil, "0.1.0-test"),
+		Clientset:    fake.NewSimpleClientset(),
+		AgentVersion: "0.1.0-test",
+		Logger:       discardLogger(),
+		Health:       health,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, deps) }()
+
+	// Wait until Run is provably inside its first /register call, then
+	// assert the pod is NotReady while it has no identity.
+	waitFor(t, time.Second, func() bool { return atomic.LoadInt32(&registerCalls) >= 1 })
+	if ready, report := health.Ready(); ready {
+		t.Errorf("Ready() true while still registering: %+v", report)
+	}
+	if alive, report := health.Live(); !alive {
+		t.Errorf("Live() false while a registration attempt is in flight: %+v", report)
+	}
+	close(release)
+
+	// ...and Ready once a heartbeat has actually been accepted.
+	waitFor(t, time.Second, func() bool { return atomic.LoadInt32(&heartbeatCalls) >= 1 })
+	waitFor(t, time.Second, func() bool { ready, _ := health.Ready(); return ready })
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+
+	_, report := health.Ready()
+	if !report.Registered {
+		t.Error("registered = false after a successful registration")
+	}
+	if report.HeartbeatsOk < 1 {
+		t.Errorf("heartbeatsOk = %d, want at least 1", report.HeartbeatsOk)
+	}
+	if report.LastHeartbeatError != "" {
+		t.Errorf("lastHeartbeatError = %q after the backend returned 200", report.LastHeartbeatError)
+	}
+}
+
+// TestRun_HealthRecordsRejectedHeartbeat proves the recorded state follows
+// the backend's real answer: a 404 (this backend's "token invalid or agent
+// record gone" — see client.go) must land in the probe body as an error,
+// never be swallowed because Run "handled" it by re-registering.
+func TestRun_HealthRecordsRejectedHeartbeat(t *testing.T) {
+	withFastBackoff(t)
+	withFastReRegistrationCooldown(t, time.Hour) // one re-registration only
+
+	var heartbeatCalls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/register"):
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"data":{"agentId":"agent-1","connectionToken":"conn-tok-1","clusterName":"c"}}`))
+		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			atomic.AddInt32(&heartbeatCalls, 1)
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	health := NewHealth(30 * time.Second)
+	deps := Deps{
+		Config: &Config{
+			APIURL:             srv.URL,
+			ClusterName:        "my-cluster",
+			RegistrationToken:  "reg-tok",
+			IdentitySecretName: testIdentitySecretName,
+			HeartbeatInterval:  10 * time.Millisecond,
+		},
+		Backend:      NewBackendClient(srv.URL, nil, "0.1.0-test"),
+		Clientset:    fake.NewSimpleClientset(),
+		AgentVersion: "0.1.0-test",
+		Logger:       discardLogger(),
+		Health:       health,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if err := Run(ctx, deps); err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if atomic.LoadInt32(&heartbeatCalls) < 1 {
+		t.Fatal("no heartbeat was ever attempted")
+	}
+
+	_, report := health.Ready()
+	if report.HeartbeatsOk != 0 {
+		t.Errorf("heartbeatsOk = %d, want 0 — every heartbeat was rejected with 404", report.HeartbeatsOk)
+	}
+	if report.HeartbeatsFailed < 1 {
+		t.Errorf("heartbeatsFailed = %d, want at least 1", report.HeartbeatsFailed)
+	}
+	if report.LastHeartbeatError == "" {
+		t.Error("lastHeartbeatError empty even though every heartbeat was rejected")
+	}
+	if report.SecondsSinceLastHeartbeatOk != nil {
+		t.Error("secondsSinceLastHeartbeatOk reported even though no heartbeat was ever accepted")
+	}
+}
+
+// waitFor polls cond until it holds or the deadline passes. Used instead
+// of a fixed sleep so these tests neither flake on a loaded machine nor
+// pad the suite with wall-clock waits.
+func waitFor(t *testing.T, limit time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("condition not met within %s", limit)
+}
