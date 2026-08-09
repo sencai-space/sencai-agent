@@ -23,13 +23,110 @@ const maxResponseBodyBytes = 1 << 20
 // the whole interval budget.
 const defaultHTTPTimeout = 15 * time.Second
 
+// maxErrorBodyBytes bounds how much of a server-supplied error body is
+// carried into an error string. Distinct from maxResponseBodyBytes above,
+// which bounds what is read off the wire at all: this bounds what ends up
+// in a pod log, once per failed request, forever. A backend (or an
+// intermediary) answering a heartbeat with a 1 MiB HTML error page every
+// 30s would otherwise write ~2.8 GiB/day of attacker-or-misconfiguration
+// -controlled text into this cluster's logs.
+const maxErrorBodyBytes = 512
+
+// ErrRedirectRefused is what this package's HTTP client returns (wrapped
+// by net/http in a *url.Error) instead of following a redirect. Both
+// Register and Heartbeat surface it wrapped; use errors.Is to detect it.
+//
+// Refusing redirects here is a security property, not a convenience
+// choice. net/http strips only Authorization, WWW-Authenticate, Cookie
+// and Cookie2 when a redirect crosses to a different host — every OTHER
+// header is replayed verbatim, and this client's whole authentication
+// story is a CUSTOM header (X-K8s-Agent-Token, see Heartbeat). A 307/308
+// additionally replays the request BODY, which on the register call is
+// the registrationToken. So a backend, a proxy, or a
+// hijacked/misconfigured DNS record answering 30x would hand this
+// cluster's live credentials to whatever host the Location names, and the
+// 2xx at the end of the redirect chain would make the whole thing look
+// like a healthy heartbeat.
+//
+// This is not a hypothetical shape: dns.hetzner.com answers requests with
+// a 301 to a different host (observed 2026-08-08).
+// TestGoRedirectHeaderStrippingPremise asserts the stdlib behaviour this
+// paragraph depends on, rather than trusting this comment to stay true
+// across Go releases.
+var ErrRedirectRefused = errors.New("k8s-agent: refusing to follow HTTP redirect (would replay the agent token / registration token to the redirect target)")
+
+// refuseRedirect is installed as CheckRedirect on every client this
+// package uses — see ErrRedirectRefused. The returned error names the
+// hop's target so an operator who redirected on purpose (a moved API URL)
+// can see exactly where it pointed; Redacted() keeps any userinfo
+// password in that URL out of the log.
+func refuseRedirect(req *http.Request, _ []*http.Request) error {
+	return fmt.Errorf("%w: %s", ErrRedirectRefused, req.URL.Redacted())
+}
+
+// redactedEndpoint renders a URL for inclusion in an error string that
+// WILL be logged (agent.go logs every failed register/heartbeat). Callers
+// must keep using the un-redacted URL to build the actual request.
+//
+// SENCAI_API_URL is operator-supplied and may legitimately carry basic-auth
+// userinfo (a backend behind an authenticating proxy). net/http's own
+// *url.Error already strips the password from ITS message for exactly
+// this reason — this keeps the endpoint that this package formats in
+// alongside it from putting the password back.
+func redactedEndpoint(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.User == nil {
+		// Nothing to redact (the overwhelmingly common case) — return the
+		// input byte-for-byte rather than a re-serialized equivalent.
+		return rawURL
+	}
+	return u.Redacted()
+}
+
+// sanitizeErrorBody prepares a server-supplied response body for an error
+// string that will be logged verbatim.
+//
+// secrets are stripped FIRST (before truncation, so a token past the
+// truncation point is still removed rather than merely hidden): nothing
+// this client sends may come back out of a server — or out of a proxy/WAF
+// that echoes the offending request header into its own error page — and
+// land in a pod log. Today's sencai-backend does not echo either token
+// back (checked in internal/k8sagent/handler.go, not assumed: its error
+// bodies are problem+json carrying DB driver messages, which name columns,
+// not values) — but "the server never reflects our credentials" is the
+// server's property to change at any time, not an invariant a credential
+// holder can lean on.
+func sanitizeErrorBody(body string, secrets ...string) string {
+	for _, s := range secrets {
+		if s == "" {
+			// ReplaceAll with an empty old string splices the marker
+			// between every single character — never do that.
+			continue
+		}
+		// No minimum-length guard on purpose: over-redacting a short
+		// coincidental substring is cosmetic, under-redacting a live
+		// credential is not.
+		body = strings.ReplaceAll(body, s, "[redacted]")
+	}
+	body = strings.TrimSpace(body)
+	if len(body) > maxErrorBodyBytes {
+		// ToValidUTF8 drops the partial rune a byte-boundary cut can leave
+		// behind, so the log line stays valid UTF-8.
+		body = strings.ToValidUTF8(body[:maxErrorBodyBytes], "") + "… (truncated)"
+	}
+	return body
+}
+
 // BackendClient talks to sencai-backend's /api/v1/k8s-agents/* HTTP
 // contract — see package doc comment for the exact, verified wire shapes.
 // Unlike the host-fleet agent (cmd/enroll.go/internal/ws/client.go), this
 // path is never mTLS — registration is gated by the registrationToken in
 // the body, heartbeat by the per-record X-K8s-Agent-Token header; both
 // travel over whatever TLS the operator's SENCAI_API_URL already
-// terminates (normal HTTPS, verified against system CAs).
+// terminates (normal HTTPS, verified against system CAs), and never one
+// hop further than that: this client refuses redirects outright, because
+// net/http would replay both of those credentials to the redirect target
+// (see ErrRedirectRefused).
 type BackendClient struct {
 	baseURL    string
 	httpClient *http.Client
@@ -39,13 +136,22 @@ type BackendClient struct {
 // NewBackendClient builds a BackendClient. httpClient may be nil, in
 // which case a default with defaultHTTPTimeout is used; tests pass their
 // own client (or none, using the default) pointed at an httptest.Server.
+//
+// Redirect refusal (refuseRedirect/ErrRedirectRefused) is installed
+// unconditionally, including over a caller-supplied client: it protects
+// this package's credentials, so it is not the caller's to opt out of. The
+// client is shallow-copied first so a caller-owned *http.Client is never
+// mutated behind its back — the Transport pointer is shared deliberately,
+// keeping the caller's connection pool and any test instrumentation.
 func NewBackendClient(baseURL string, httpClient *http.Client, agentVersion string) *BackendClient {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: defaultHTTPTimeout}
 	}
+	guarded := *httpClient
+	guarded.CheckRedirect = refuseRedirect
 	return &BackendClient{
 		baseURL:    strings.TrimRight(baseURL, "/"),
-		httpClient: httpClient,
+		httpClient: &guarded,
 		userAgent:  "sencai-k8s-agent/" + agentVersion,
 	}
 }
@@ -143,7 +249,7 @@ func (c *BackendClient) Register(ctx context.Context, p RegisterParams) (*Regist
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("register request to %s failed: %w", endpoint, err)
+		return nil, fmt.Errorf("register request to %s failed: %w", redactedEndpoint(endpoint), err)
 	}
 	defer resp.Body.Close()
 
@@ -153,7 +259,10 @@ func (c *BackendClient) Register(ctx context.Context, p RegisterParams) (*Regist
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &RegisterError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBody))}
+		// registerWithBackoff logs this error verbatim on every retry —
+		// see sanitizeErrorBody. The registration token is the only secret
+		// this call sends, so it is the only one that can be reflected back.
+		return nil, &RegisterError{StatusCode: resp.StatusCode, Body: sanitizeErrorBody(string(respBody), p.RegistrationToken)}
 	}
 
 	var env registerResponseEnvelope
@@ -230,7 +339,7 @@ func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken 
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("heartbeat request to %s failed: %w", endpoint, err)
+		return fmt.Errorf("heartbeat request to %s failed: %w", redactedEndpoint(endpoint), err)
 	}
 	defer resp.Body.Close()
 
@@ -244,7 +353,12 @@ func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken 
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
-		return fmt.Errorf("heartbeat failed: backend returned %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		// agent.go's default branch logs this error verbatim on every
+		// failed tick — a body echoing back the X-K8s-Agent-Token it just
+		// received (an error page from a proxy/WAF that quotes the
+		// offending header, say) would otherwise write this cluster's live
+		// credential into the pod log. See sanitizeErrorBody.
+		return fmt.Errorf("heartbeat failed: backend returned %d: %s", resp.StatusCode, sanitizeErrorBody(string(respBody), connectionToken))
 	}
 	return nil
 }

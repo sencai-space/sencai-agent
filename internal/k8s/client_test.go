@@ -4,9 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
+	"time"
+	"unicode/utf8"
 )
 
 func TestRegister_RequestShapeAndNoAuthHeaders(t *testing.T) {
@@ -262,6 +269,380 @@ func TestHeartbeat_OtherErrorsAreNotTokenInvalid(t *testing.T) {
 			}
 		})
 	}
+}
+
+// --- Redirect refusal --------------------------------------------------
+
+// capturedRequest records what a "somewhere else" server actually
+// received. Mutex-guarded rather than read directly from the test
+// goroutine: httptest handlers run on their own goroutines, and these
+// tests are expected to survive `go test -race`.
+type capturedRequest struct {
+	mu    sync.Mutex
+	hits  int
+	token string
+	auth  string
+	body  string
+}
+
+func (c *capturedRequest) record(r *http.Request) {
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.hits++
+	c.token = r.Header.Get("X-K8s-Agent-Token")
+	c.auth = r.Header.Get("Authorization")
+	c.body = string(body)
+}
+
+func (c *capturedRequest) snapshot() capturedRequest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return capturedRequest{hits: c.hits, token: c.token, auth: c.auth, body: c.body}
+}
+
+// hostAddr strips the scheme off an httptest.Server URL, leaving host:port.
+func hostAddr(t *testing.T, serverURL string) string {
+	t.Helper()
+	return strings.TrimPrefix(serverURL, "http://")
+}
+
+// fakeDNSTransport resolves the given hostnames to real listener
+// addresses. Needed because Go decides whether a redirect is "cross-host"
+// from url.Hostname() alone — two httptest servers are both 127.0.0.1 and
+// would count as the SAME host no matter how their ports differ, which
+// would quietly make a cross-host redirect test prove nothing.
+func fakeDNSTransport(hosts map[string]string) *http.Transport {
+	return &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			real, ok := hosts[host]
+			if !ok {
+				return nil, fmt.Errorf("fake DNS: no mapping for %q", host)
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, network, real)
+		},
+	}
+}
+
+// TestGoRedirectHeaderStrippingPremise checks the net/http behaviour that
+// ErrRedirectRefused's doc comment — and the existence of the CheckRedirect
+// guard at all — depends on: across a redirect to a DIFFERENT host the
+// stdlib strips Authorization but forwards every custom header verbatim.
+//
+// It tests the standard library, not this package, on purpose. The premise
+// is the whole justification for the guard, so it should fail loudly if a
+// future Go release changes it, rather than living on as a comment nobody
+// re-checks.
+func TestGoRedirectHeaderStrippingPremise(t *testing.T) {
+	var elsewhere capturedRequest
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		elsewhere.record(r)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://elsewhere.example/moved", http.StatusFound)
+	}))
+	defer origin.Close()
+
+	client := &http.Client{Transport: fakeDNSTransport(map[string]string{
+		"origin.example":    hostAddr(t, origin.URL),
+		"elsewhere.example": hostAddr(t, target.URL),
+	})}
+
+	req, err := http.NewRequest(http.MethodGet, "http://origin.example/", nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("X-K8s-Agent-Token", "premise-custom-header-value")
+	req.Header.Set("Authorization", "Bearer premise-bearer-value")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("Do() unexpected error: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	got := elsewhere.snapshot()
+	if got.hits != 1 {
+		t.Fatalf("redirect target hits = %d, want 1 (the stock client should have followed the redirect)", got.hits)
+	}
+	if got.token != "premise-custom-header-value" {
+		t.Errorf("X-K8s-Agent-Token at the redirect target = %q, want it forwarded verbatim — "+
+			"if Go now strips custom headers on cross-host redirects, ErrRedirectRefused's doc comment needs rewriting (the guard itself stays correct)", got.token)
+	}
+	if got.auth != "" {
+		t.Errorf("Authorization at the redirect target = %q, want empty (Go strips it cross-host) — the doc comment's list of stripped headers is wrong", got.auth)
+	}
+}
+
+func TestHeartbeat_RefusesCrossHostRedirectAndNeverForwardsToken(t *testing.T) {
+	const connectionToken = "live-connection-token-0123456789abcdef"
+
+	var elsewhere capturedRequest
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		elsewhere.record(r)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://elsewhere.example/heartbeat", http.StatusFound)
+	}))
+	defer origin.Close()
+
+	// A caller-supplied client: the guard must be installed over it too,
+	// not only over the nil/default one.
+	caller := &http.Client{Transport: fakeDNSTransport(map[string]string{
+		"origin.example":    hostAddr(t, origin.URL),
+		"elsewhere.example": hostAddr(t, target.URL),
+	})}
+	c := NewBackendClient("http://origin.example", caller, "0.1.0-test")
+
+	err := c.Heartbeat(context.Background(), "agent-1", connectionToken, Metrics{}, "")
+	if err == nil {
+		t.Fatal("Heartbeat() error = nil, want a refused-redirect error")
+	}
+	if !errors.Is(err, ErrRedirectRefused) {
+		t.Errorf("Heartbeat() error = %v, want it to wrap ErrRedirectRefused", err)
+	}
+	// A redirect must never be mistaken for "token invalid": that would
+	// send Run down the re-registration path over a routing problem.
+	if errors.Is(err, ErrHeartbeatTokenInvalid) {
+		t.Errorf("Heartbeat() error = %v, want it NOT to be ErrHeartbeatTokenInvalid", err)
+	}
+	if !strings.Contains(err.Error(), "elsewhere.example") {
+		t.Errorf("Heartbeat() error = %v, want it to name the refused redirect target so an operator can see where it pointed", err)
+	}
+	if strings.Contains(err.Error(), connectionToken) {
+		t.Errorf("Heartbeat() error contains the connection token: %v", err)
+	}
+
+	got := elsewhere.snapshot()
+	if got.hits != 0 {
+		t.Fatalf("redirect target received %d request(s), want 0 — the token must never leave for another host", got.hits)
+	}
+	if got.token != "" {
+		t.Fatalf("redirect target saw X-K8s-Agent-Token = %q, want it never sent", got.token)
+	}
+	// caller.CheckRedirect must be untouched — NewBackendClient copies.
+	if caller.CheckRedirect != nil {
+		t.Errorf("NewBackendClient mutated the caller-supplied http.Client's CheckRedirect")
+	}
+}
+
+func TestRegister_RefusesRedirectAndNeverReplaysBody(t *testing.T) {
+	const registrationToken = "one-time-registration-token-abcdef"
+
+	var elsewhere capturedRequest
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		elsewhere.record(r)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"data":{"agentId":"a","connectionToken":"t","clusterName":"c"}}`))
+	}))
+	defer target.Close()
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 307, not 302: 307 is the one that preserves method AND replays
+		// the request body — i.e. the registration token — to the target.
+		http.Redirect(w, r, "http://elsewhere.example/register", http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+
+	c := NewBackendClient("http://origin.example", &http.Client{Transport: fakeDNSTransport(map[string]string{
+		"origin.example":    hostAddr(t, origin.URL),
+		"elsewhere.example": hostAddr(t, target.URL),
+	})}, "0.1.0-test")
+
+	result, err := c.Register(context.Background(), RegisterParams{
+		RegistrationToken: registrationToken,
+		ClusterName:       "my-cluster",
+	})
+	if err == nil {
+		t.Fatalf("Register() error = nil (result %+v), want a refused-redirect error", result)
+	}
+	if !errors.Is(err, ErrRedirectRefused) {
+		t.Errorf("Register() error = %v, want it to wrap ErrRedirectRefused", err)
+	}
+
+	got := elsewhere.snapshot()
+	if got.hits != 0 {
+		t.Fatalf("redirect target received %d request(s), want 0", got.hits)
+	}
+	if strings.Contains(got.body, registrationToken) {
+		t.Fatalf("redirect target received the registration token in a replayed body: %q", got.body)
+	}
+}
+
+func TestNewBackendClient_RefusesRedirectOnDefaultClientToo(t *testing.T) {
+	// Same-host redirect, default (nil) http.Client — proves the guard is
+	// installed on the constructor's own client, not only on a
+	// caller-supplied one, and that even a same-host hop is refused rather
+	// than followed.
+	var followed capturedRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/moved") {
+			followed.record(r)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Redirect(w, r, "/moved", http.StatusMovedPermanently)
+	}))
+	defer srv.Close()
+
+	c := NewBackendClient(srv.URL, nil, "0.1.0-test")
+	err := c.Heartbeat(context.Background(), "agent-1", "tok", Metrics{}, "")
+	if !errors.Is(err, ErrRedirectRefused) {
+		t.Errorf("Heartbeat() error = %v, want ErrRedirectRefused", err)
+	}
+	if got := followed.snapshot(); got.hits != 0 {
+		t.Errorf("redirect was followed (%d hit(s) on /moved), want it refused", got.hits)
+	}
+}
+
+// --- Credentials must not survive into error text ----------------------
+
+func TestHeartbeat_ErrorBodyRedactsReflectedToken(t *testing.T) {
+	const connectionToken = "live-connection-token-fedcba9876543210"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A middlebox quoting the offending request header back into its
+		// own error page. NEOVĚŘENÉ against any specific product — this is
+		// the shape the redaction defends against, not a capture of a real
+		// response. Today's sencai-backend does not reflect the token
+		// (checked in internal/k8sagent/handler.go); the point is that
+		// whether it does is not this client's decision to depend on.
+		w.WriteHeader(http.StatusBadGateway)
+		fmt.Fprintf(w, `{"error":"upstream rejected X-K8s-Agent-Token: %s"}`, r.Header.Get("X-K8s-Agent-Token"))
+	}))
+	defer srv.Close()
+
+	c := NewBackendClient(srv.URL, nil, "0.1.0-test")
+	err := c.Heartbeat(context.Background(), "agent-1", connectionToken, Metrics{}, "")
+	if err == nil {
+		t.Fatal("Heartbeat() error = nil, want an error for 502")
+	}
+	// Assert the redaction actually ran, not merely that the token happens
+	// to be absent — otherwise a change that stopped including the body at
+	// all would leave this test passing for the wrong reason.
+	if !strings.Contains(err.Error(), "[redacted]") {
+		t.Errorf("Heartbeat() error = %v, want the reflected token replaced by [redacted]", err)
+	}
+	if strings.Contains(err.Error(), connectionToken) {
+		t.Errorf("Heartbeat() error leaks the connection token: %v", err)
+	}
+}
+
+func TestRegister_ErrorBodyRedactsReflectedRegistrationToken(t *testing.T) {
+	const registrationToken = "one-time-registration-token-0f0f0f"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprintf(w, `{"error":"registrationToken %v is not valid"}`, body["registrationToken"])
+	}))
+	defer srv.Close()
+
+	c := NewBackendClient(srv.URL, nil, "0.1.0-test")
+	_, err := c.Register(context.Background(), RegisterParams{
+		RegistrationToken: registrationToken,
+		ClusterName:       "my-cluster",
+	})
+	var regErr *RegisterError
+	if !errors.As(err, &regErr) {
+		t.Fatalf("Register() error = %v (%T), want *RegisterError", err, err)
+	}
+	if !strings.Contains(regErr.Body, "[redacted]") {
+		t.Errorf("RegisterError.Body = %q, want the reflected registration token replaced by [redacted]", regErr.Body)
+	}
+	if strings.Contains(regErr.Error(), registrationToken) {
+		t.Errorf("RegisterError leaks the registration token: %v", regErr)
+	}
+}
+
+func TestErrorText_NeverContainsBaseURLPassword(t *testing.T) {
+	const password = "hunter2-must-never-be-logged"
+	// Port 1 is never listening: the request fails at dial, which is the
+	// path that formats the endpoint into the error string.
+	base := "http://svc:" + password + "@127.0.0.1:1"
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	c := NewBackendClient(base, client, "0.1.0-test")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	t.Run("register", func(t *testing.T) {
+		_, err := c.Register(ctx, RegisterParams{RegistrationToken: "t", ClusterName: "c"})
+		if err == nil {
+			t.Fatal("Register() error = nil, want a dial failure")
+		}
+		if strings.Contains(err.Error(), password) {
+			t.Errorf("Register() error leaks the SENCAI_API_URL password: %v", err)
+		}
+		// url.Redacted()'s marker — proves this package redacted the
+		// endpoint it formats in, independently of net/http redacting its
+		// own *url.Error message.
+		if !strings.Contains(err.Error(), "svc:xxxxx@") {
+			t.Errorf("Register() error = %v, want this package's own endpoint rendered redacted", err)
+		}
+	})
+
+	t.Run("heartbeat", func(t *testing.T) {
+		err := c.Heartbeat(ctx, "agent-1", "tok", Metrics{}, "")
+		if err == nil {
+			t.Fatal("Heartbeat() error = nil, want a dial failure")
+		}
+		if strings.Contains(err.Error(), password) {
+			t.Errorf("Heartbeat() error leaks the SENCAI_API_URL password: %v", err)
+		}
+		if !strings.Contains(err.Error(), "svc:xxxxx@") {
+			t.Errorf("Heartbeat() error = %v, want this package's own endpoint rendered redacted", err)
+		}
+	})
+}
+
+func TestSanitizeErrorBody(t *testing.T) {
+	t.Run("empty secret is not spliced between characters", func(t *testing.T) {
+		const body = "nothing to hide"
+		if got := sanitizeErrorBody(body, ""); got != body {
+			t.Errorf("sanitizeErrorBody(%q, \"\") = %q, want it unchanged", body, got)
+		}
+	})
+
+	t.Run("truncates and stays valid UTF-8", func(t *testing.T) {
+		// 3-byte runes chosen on purpose: maxErrorBodyBytes (512) is not a
+		// multiple of 3, so the byte-boundary cut genuinely lands mid-rune
+		// — with a 2-byte rune it would land cleanly and this assertion
+		// would pass without ever exercising the repair.
+		got := sanitizeErrorBody(strings.Repeat("€", 400))
+		if !utf8.ValidString(got) {
+			t.Errorf("sanitizeErrorBody() returned invalid UTF-8: %q", got)
+		}
+		if !strings.Contains(got, "(truncated)") {
+			t.Errorf("sanitizeErrorBody() = %q, want it marked as truncated", got)
+		}
+		if len(got) > maxErrorBodyBytes+len("… (truncated)") {
+			t.Errorf("sanitizeErrorBody() len = %d, want at most %d", len(got), maxErrorBodyBytes+len("… (truncated)"))
+		}
+	})
+
+	t.Run("secret past the truncation point is still removed", func(t *testing.T) {
+		const secret = "secret-value-xyz"
+		got := sanitizeErrorBody(strings.Repeat("a", 400)+secret+strings.Repeat("b", 400), secret)
+		if strings.Contains(got, secret) {
+			t.Errorf("sanitizeErrorBody() = %q, want the secret removed", got)
+		}
+		if !strings.Contains(got, "[redacted]") {
+			t.Errorf("sanitizeErrorBody() = %q, want a [redacted] marker (redaction must run before truncation)", got)
+		}
+	})
 }
 
 func TestHeartbeat_AgentIDIsPathEscaped(t *testing.T) {

@@ -224,10 +224,28 @@ func Run(ctx context.Context, d Deps) error {
 					if errors.As(rerr, &regErr) && regErr.Permanent() {
 						return fmt.Errorf("re-registration permanently rejected, giving up: %w", rerr)
 					}
-					// Transient failure re-registering — don't spin a
-					// second retry loop inside this tick; the outer
-					// heartbeat ticker already paces the next attempt.
-					d.Logger.Printf("re-registration failed, will retry at next heartbeat tick: %v", rerr)
+					// Re-registration failed without being permanently
+					// rejected. registerWithBackoff already absorbs
+					// transient failures internally — it returns only on
+					// success, on a Permanent() 4xx (handled just above),
+					// or on ctx.Err() — so in practice reaching here means
+					// the context ended mid-attempt, and the next select
+					// will see ctx.Done() and shut down cleanly. Either
+					// way, don't spin a second retry loop inside this tick.
+					//
+					// NB: an earlier version of this comment claimed the
+					// outer heartbeat ticker paces the next attempt, "so
+					// this naturally rate-limits to once per
+					// HeartbeatInterval". That stopped being true when
+					// ReRegistrationCooldown/maxReRegistrationAttempts were
+					// added, and it is the wrong thing to believe about a
+					// guardrail: reRegistrationAttempts was already
+					// incremented and lastReRegistrationAt already stamped
+					// ABOVE, before the attempt, so this failure counts
+					// against the bound and the next attempt is gated by
+					// the cooldown — not by HeartbeatInterval, which an
+					// operator can set arbitrarily low.
+					d.Logger.Printf("re-registration failed, will retry after the re-registration cooldown: %v", rerr)
 					continue
 				}
 				agentID, connectionToken = newResult.AgentID, newResult.ConnectionToken

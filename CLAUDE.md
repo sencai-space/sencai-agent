@@ -180,6 +180,28 @@ shutdown:
   SIGTERM/SIGINT → signal.NotifyContext zruší kontext → čisté ukončení
 ```
 
+**Klient NIKDY nenásleduje HTTP přesměrování (2026-08-09).**
+`NewBackendClient` instaluje `CheckRedirect`, které každý `30x` odmítne
+(`ErrRedirectRefused`) — i nad klientem, který si zavolající dodá sám.
+Důvod: `net/http` při přesměrování na jiný host strhává jen
+`Authorization`/`WWW-Authenticate`/`Cookie`/`Cookie2`, **vlastní hlavičky
+přeposílá dál** — a celá autentizace heartbeatu je vlastní hlavička
+(`X-K8s-Agent-Token`). `307`/`308` navíc přehraje i tělo požadavku, tedy
+`registrationToken`. Backend, proxy nebo unesený/špatně nastavený DNS
+záznam odpovídající přesměrováním by tak předal živé credentials cizímu
+hostu a `2xx` na konci řetězu by to zamaskoval jako zdravý heartbeat.
+Není to teoretické: `dns.hetzner.com` odpovídá `301` na jiný host.
+Ověřeno vypnutím zábradlí — bez něj `Register` přes cross-host `307`
+**uspěl** proti cizímu hostu a převzal identitu, kterou mu vrátil.
+
+**Chybové hlášky se před logováním čistí.** `Heartbeat`/`Register` vkládají
+tělo odpovědi serveru do textu chyby a `Run` tu chybu loguje při každém
+neúspěšném ticku — takže error page proxy/WAF, která cituje inkriminovanou
+hlavičku, by zapsala živý `connectionToken` do logu podu. Obě místa proto
+jdou přes `sanitizeErrorBody` (odstranění secretu, který ten hovor poslal,
+a teprve pak ořez na 512 B). `SENCAI_API_URL` se do textu chyby vypisuje
+přes `url.Redacted()` — basic-auth heslo v té URL do logu nepatří.
+
 **Proč perzistence vůbec existuje (nález 2026-08-08).** Bez ní se agent po
 KAŽDÉM restartu (rollout, upgrade uzlu, OOM kill, evikce) registroval od
 nuly. Registrační token má výchozí TTL 24 h (strop 7 dní,
