@@ -166,15 +166,20 @@ func TestCollectDocker_VersionOKButContainersFailsIsAGenuineError(t *testing.T) 
 	}
 }
 
-func TestCollectDocker_EmptySocketPathFallsBackToDefault(t *testing.T) {
-	// Just proves the "" -> DefaultDockerSocketPath fallback doesn't panic
-	// and degrades honestly when (as in the test container) that default
-	// path doesn't exist.
-	info, err := CollectDocker(context.Background(), "")
-	if err != nil {
-		t.Fatalf("CollectDocker(\"\") error = %v, want nil", err)
+func TestResolveDockerSocketPath_EmptyFallsBackToDefault(t *testing.T) {
+	// Pure path-resolution logic only -- CollectDocker(ctx, "") itself can't
+	// be asserted against a fixed outcome here, because whether the real
+	// DefaultDockerSocketPath exists/answers depends on the host running the
+	// test (it does on a GitHub Actions runner, may not on a bare-metal dev
+	// box), which used to make this test flip results by environment.
+	if got := resolveDockerSocketPath(""); got != DefaultDockerSocketPath {
+		t.Fatalf("resolveDockerSocketPath(\"\") = %q, want %q", got, DefaultDockerSocketPath)
 	}
-	if info != nil {
-		t.Fatalf("CollectDocker(\"\") = %+v, want nil in an environment with no %s", info, DefaultDockerSocketPath)
+}
+
+func TestResolveDockerSocketPath_NonEmptyPassesThrough(t *testing.T) {
+	const custom = "/tmp/custom-docker.sock"
+	if got := resolveDockerSocketPath(custom); got != custom {
+		t.Fatalf("resolveDockerSocketPath(%q) = %q, want %q", custom, got, custom)
 	}
 }

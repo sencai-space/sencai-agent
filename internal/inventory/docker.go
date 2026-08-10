@@ -17,6 +17,18 @@ import (
 // host with a non-default Docker installation can still be scanned.
 const DefaultDockerSocketPath = "/var/run/docker.sock"
 
+// resolveDockerSocketPath applies the "" -> DefaultDockerSocketPath fallback.
+// Split out from CollectDocker so it can be unit-tested as pure path logic,
+// without depending on whether this machine actually has a Docker daemon
+// listening at that path (CollectDocker's own tests need a real or absent
+// socket to be meaningful; this one doesn't touch the filesystem at all).
+func resolveDockerSocketPath(socketPath string) string {
+	if socketPath == "" {
+		return DefaultDockerSocketPath
+	}
+	return socketPath
+}
+
 // dockerHTTPTimeout bounds each individual Docker Engine API call — this is
 // a local Unix-socket round trip, never a network call, so a generous
 // value is still "fast" while guarding against a wedged daemon hanging the
@@ -78,9 +90,7 @@ type dockerContainerResponse struct {
 // fails — that is a genuine, unexpected anomaly worth surfacing, not a
 // "no Docker" case.
 func CollectDocker(ctx context.Context, socketPath string) (*DockerInfo, error) {
-	if socketPath == "" {
-		socketPath = DefaultDockerSocketPath
-	}
+	socketPath = resolveDockerSocketPath(socketPath)
 
 	if _, err := os.Stat(socketPath); err != nil {
 		log.Printf("inventory: docker socket %q not found, skipping Docker BOM collection: %v", socketPath, err)
