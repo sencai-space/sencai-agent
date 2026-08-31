@@ -33,6 +33,7 @@ a alert-triggered runbook executor — vše za deny-by-default whitelistem schop
 - [systemd](#systemd)
 - [Jak to funguje](#how-it-works)
 - [Bezpečnost a supply-chain](#security--supply-chain)
+- [Vydání release (RELEASE.md)](RELEASE.md)
 - [Související komponenty](#related-components)
 - [GitHub Overview](#github-overview)
 
@@ -100,8 +101,8 @@ Oba images publikuje jeden `publish-dev` job v `.github/workflows/ci.yml`
 ### Debian / Ubuntu (apt) / RHEL / CentOS / Fedora (rpm)
 
 **No public apt/yum repository is published yet.** The `sencai-agent` GitHub
-repo stays private, so `.deb`/`.rpm` packages built and GPG-signed by
-`.github/workflows/package.yml` (přes `nfpm`) are attached only to GitHub
+repo stays private, so the `.deb`/`.rpm` packages built and cosign/KMS-signed by
+`.github/workflows/release.yml` (přes `nfpm`) are attached only to GitHub
 Releases in that private repo — not downloadable anonymously (the
 `api.github.com`/`github.com/.../releases/download/...` URLs this section
 used to suggest 404 for an unauthenticated `curl`). The binary install below
@@ -111,7 +112,14 @@ If you have authenticated access to the private repo, the packages are
 attached to each tagged release as usual and install with `dpkg -i` /
 `rpm -i`; postinstall (`scripts/postinstall.sh`) runs `systemctl
 daemon-reload` + `enable`, and `scripts/preremove.sh` stops the service
-before removal.
+before removal. They are also mirrored, with their `.sig` files, to
+`gs://sencai-agent-downloads/<verze>/` — that copy IS anonymously
+downloadable. Verify before installing:
+
+```bash
+cosign verify-blob --key cosign.pub \
+  --signature sencai-agent_0.1.0_amd64.deb.sig sencai-agent_0.1.0_amd64.deb
+```
 
 ### Universal (curl)
 
@@ -443,19 +451,24 @@ including the separate `cmd/k8sagent` contract.
   schopnost přiznaná serverem (i runbook akce) musí být explicitně
   whitelistovaná v binárce, jinak je zahozena.
 - **Signed releases** — `.github/workflows/release.yml` cross-kompiluje
-  linux/amd64 + linux/arm64, podepisuje binárky a `checksums.txt` přes
-  `cosign sign-blob --key gcpkms://...` (key-based proti GCP KMS klíči, **ne**
-  keyless — repo je privátní, keyless by publikoval jeho identitu do
-  veřejného Rekor logu), generuje SPDX SBOM (`anchore/sbom-action`),
-  publikuje GitHub Release + Docker image na `ghcr.io/sencai/sencai-agent` a
-  zrcadlí artefakty (binárky, `checksums.txt`, `.sig`, `cosign.pub`,
-  `install.sh`) na veřejný GCS bucket `gs://sencai-agent-downloads` pod
-  `/<verze>/` a `/latest/` — repo samo zůstává privátní, bucket je veřejná
-  distribuční cesta.
-- **Signed packages** — `.github/workflows/package.yml` staví `.deb`/`.rpm`
-  přes `nfpm` a na tagované release je GPG podepisuje (detached `.asc`
-  signatures) — reálný OpenPGP klíč, nezávislý na KMS klíči výše (GCP KMS
-  nemůže držet OpenPGP klíč).
+  linux/amd64 + linux/arm64, staví `.deb`/`.rpm` (`nfpm`), generuje SPDX SBOM
+  a podepisuje **každý** artefakt i `checksums.txt` přes
+  `cosign sign-blob --key gcpkms://...` (key-based proti GCP KMS klíči
+  `agent-signing`, **ne** keyless — repo je privátní, keyless by publikoval
+  jeho identitu do veřejného Rekor logu). Publikuje GitHub Release + podepsaný
+  image `ghcr.io/sencai-space/sencai-agent` a zrcadlí artefakty na veřejný GCS
+  bucket `gs://sencai-agent-downloads` pod `/<verze>/` a `/latest/` (jen
+  stabilní verze — prerelease `/latest/` nepřepisuje).
+
+  Pipeline **nemá nepodepsanou cestu**: bez podpisového credentialu selže dřív,
+  než cokoliv postaví, a před publikací každý podpis ověří stejným příkazem,
+  jaký spouští zákazník. Spouští ji **jen tag**, ne push. Postup a dva `gcloud`
+  příkazy, které musí spustit majitel projektu, jsou v **[RELEASE.md](RELEASE.md)**.
+- **Dev balíčky** — `.github/workflows/package.yml` je jen ruční
+  (`workflow_dispatch`) build `.deb`/`.rpm` pro testování balení. Jeho výstup je
+  **nepodepsaný** a jde pouze do workflow artefaktů, nikdy do Release ani do
+  distribučního bucketu. Dřívější GPG podepisování zaniklo — vše podepisuje
+  jediný KMS klíč výše.
 - **Self-update s ring rollout** (`internal/update`) — `sencai-agent update`
   ověří SHA-256 checksum, provede atomickou výměnu binárky se zálohou
   (`.bak`) a umí rollback; nasazení je řízeno ring-assignmentem
@@ -493,6 +506,6 @@ Plné detaily (JSON formáty zpráv, gotchas, kód-struktura) viz
 
 | | |
 |---|---|
-| **CI/CD** | `ci.yml` builduje, vetuje a testuje (`go build`/`go vet`/`go test`) na push do `main`/`dev` a na PR, plus `govulncheck` (pinnutý na `v1.1.4` — poslední verze kompatibilní s Go 1.22, `continue-on-error: true`, takže **nález pipeline neshodí**). Na push do `dev` navíc job `publish-dev` staví a pushuje oba `dev-latest` images. Release (`release.yml`) a balíčkování (`package.yml`) běží samostatně na tag `v*` nebo `workflow_dispatch`. Tento repo nemá samostatné Dependency Audit ani Gitleaks workflow (na rozdíl od některých jiných služeb v monorepu). |
-| **Security** | mTLS, cosign key-based signing binárek (GCP KMS) + SBOM (SPDX), GPG-podepsané `.deb`/`.rpm` balíčky, deny-by-default capability whitelist, atomické self-update s rollbackem a ring rollout. |
-| **Image** | Dva images, viz [Dvě binárky v jednom repu](#two-binaries-in-one-repo). `dev-latest` pro **oba** publikuje `ci.yml`'s `publish-dev` job pod org `sencai-space`. Tagovaný release publikuje `release.yml` — ale jen **host-fleet** image, a pod jinou org (`ghcr.io/sencai/sencai-agent:<tag>`). Obojí je stav kódu, ne překlep: `sencai-k8s-agent` dnes **nemá tagovanou release cestu vůbec**, existuje jen jako `dev-latest`, a org názvy (`sencai` vs. `sencai-space`) jsou nesjednocené. Vedle toho na stejném tagu signed `.deb`/`.rpm` balíčky (přes `package.yml`). |
+| **CI/CD** | `ci.yml` builduje, vetuje a testuje (`go build`/`go vet`/`go test`) na push do `main`/`dev` a na PR, plus `govulncheck` (pinnutý na `v1.1.4` — poslední verze kompatibilní s Go 1.22, `continue-on-error: true`, takže **nález pipeline neshodí**). Na push do `dev` navíc job `publish-dev` staví a pushuje oba `dev-latest` images. Release (`release.yml`) běží **jen na tag `v*`** (nebo ruční `workflow_dispatch`) — žádný push trigger, viz [RELEASE.md](RELEASE.md); staví, podepisuje i balíčkuje vše v jednom běhu. `package.yml` je jen ruční nepodepsaný dev build balíčků. Tento repo nemá samostatné Dependency Audit ani Gitleaks workflow (na rozdíl od některých jiných služeb v monorepu). |
+| **Security** | mTLS, cosign key-based signing (GCP KMS) **všech** release artefaktů — binárky, `.deb`/`.rpm`, SBOM (SPDX) i `checksums.txt` — s ověřením podpisů v pipeline před publikací, deny-by-default capability whitelist, atomické self-update s rollbackem a ring rollout. |
+| **Image** | Dva images, viz [Dvě binárky v jednom repu](#two-binaries-in-one-repo). `dev-latest` pro **oba** publikuje `ci.yml`'s `publish-dev` job pod org `sencai-space`. Tagovaný release publikuje `release.yml` — jen **host-fleet** image, nově pod stejnou org `ghcr.io/sencai-space/sencai-agent:<tag>` a podepsaný cosignem podle digestu (dřívější `ghcr.io/sencai/…` byl reálný rozpor, opraveno). `sencai-k8s-agent` dnes pořád **nemá tagovanou release cestu vůbec**, existuje jen jako `dev-latest` — nasazuje ho Helm chart v repu `k8s-agent`. Podepsané `.deb`/`.rpm` staví tentýž `release.yml`. |

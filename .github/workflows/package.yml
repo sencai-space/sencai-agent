@@ -1,92 +1,78 @@
-name: Package
+name: Package (dev, unsigned)
 
+# MANUAL DISPATCH ONLY -- deliberately no tag trigger.
+#
+# This used to trigger on 'v*' exactly like release.yml, so a single tag started
+# two workflows that both built packages and both uploaded them to the same
+# GitHub Release. It also signed with a separate GPG key kept in repo secrets,
+# giving the project two independent signing chains to manage.
+#
+# Releases are now built and signed entirely by release.yml against the GCP KMS
+# key. This workflow survives only as a way to test packaging without cutting a
+# release. Its output is UNSIGNED and is uploaded as a workflow artifact -- never
+# to a GitHub Release and never to the public download bucket.
+#
+# Note: GitHub Actions minutes are exhausted until 2026-09-02. Dispatching this
+# consumes them; prefer building locally with nfpm if you just want to eyeball a
+# package.
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version (e.g. 0.1.0)'
+        description: 'Version for the package metadata (no leading v, e.g. 0.1.0)'
         required: false
         default: '0.0.0-dev'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-and-package:
-    name: Package ${{ matrix.os }}-${{ matrix.arch }}
+    name: Package ${{ matrix.arch }} (unsigned)
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        include:
-          - arch: amd64
-            goarch: amd64
-            nfpm_arch: amd64
-          - arch: arm64
-            goarch: arm64
-            nfpm_arch: arm64
+        arch: [amd64, arm64]
 
     steps:
       - uses: actions/checkout@v4
 
       - name: Set version
-        id: version
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
-          else
-            VERSION="${{ github.event.inputs.version || '0.0.0-dev' }}"
-          fi
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
+        run: echo "VERSION=${{ github.event.inputs.version || '0.0.0-dev' }}" >> $GITHUB_ENV
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      # The version symbol is cmd.AgentVersion, not main.Version. This workflow
+      # previously passed -X main.Version=... -- the Go linker silently ignores
+      # an -X for a symbol that does not exist, so every .deb and .rpm ever built
+      # here shipped a binary that reported itself as "0.1.0-dev" no matter what
+      # version the package claimed on the outside.
       - name: Build binary
         run: |
-          docker run --rm -v "$PWD":/app -w /app \
-            -e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=${{ matrix.goarch }} \
-            golang:1.22-alpine \
-            sh -c "go build -ldflags='-X main.Version=${VERSION}' -o sencai-agent ."
+          CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.arch }} go build \
+            -ldflags="-s -w -X github.com/sencai/sencai-agent/cmd.AgentVersion=v${VERSION}" \
+            -o sencai-agent .
+          ./sencai-agent --version || true
 
       - name: Install nfpm
         run: |
-          curl -sfL https://install.goreleaser.com/github.com/goreleaser/nfpm.sh | sh -s -- -b /usr/local/bin v2.37.1
+          curl -sfL https://install.goreleaser.com/github.com/goreleaser/nfpm.sh \
+            | sh -s -- -b /usr/local/bin v2.37.1
 
       - name: Build packages
         env:
-          NFPM_ARCH: ${{ matrix.nfpm_arch }}
-          VERSION: ${{ env.VERSION }}
+          NFPM_ARCH: ${{ matrix.arch }}
         run: |
           chmod +x scripts/postinstall.sh scripts/preremove.sh
           nfpm package --packager deb --target "sencai-agent_${VERSION}_${{ matrix.arch }}.deb"
           nfpm package --packager rpm --target "sencai-agent_${VERSION}_${{ matrix.arch }}.rpm"
 
-      - name: Import GPG key
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-        run: |
-          echo "$GPG_PRIVATE_KEY" | gpg --batch --import
-          echo "$GPG_PASSPHRASE" | gpg --batch --passphrase-fd 0 \
-            --detach-sign --armor "sencai-agent_${VERSION}_${{ matrix.arch }}.deb"
-          echo "$GPG_PASSPHRASE" | gpg --batch --passphrase-fd 0 \
-            --detach-sign --armor "sencai-agent_${VERSION}_${{ matrix.arch }}.rpm"
-
-      - name: Upload packages to Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            sencai-agent_${{ env.VERSION }}_${{ matrix.arch }}.deb
-            sencai-agent_${{ env.VERSION }}_${{ matrix.arch }}.deb.asc
-            sencai-agent_${{ env.VERSION }}_${{ matrix.arch }}.rpm
-            sencai-agent_${{ env.VERSION }}_${{ matrix.arch }}.rpm.asc
-
-      - name: Upload artifacts (non-release builds)
-        if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
+      - name: Upload unsigned packages as workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: sencai-agent-packages-${{ matrix.arch }}
+          name: sencai-agent-packages-unsigned-${{ matrix.arch }}
           path: |
             sencai-agent_*.deb
             sencai-agent_*.rpm

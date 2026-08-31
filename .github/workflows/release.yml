@@ -1,5 +1,11 @@
 name: Release
 
+# TRIGGER: tags only, deliberately.
+#
+# GitHub Actions minutes for this org are exhausted until 2026-09-02, and every
+# commit in this repo carries [skip ci] (see the commit-msg hook). This workflow
+# therefore has NO push/pull_request trigger: it runs only when a human pushes a
+# release tag, or explicitly dispatches it. Cutting a release is a deliberate act.
 on:
   push:
     tags:
@@ -7,62 +13,186 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to build (e.g. v0.1.0)'
+        description: 'Version to build, including the leading v (e.g. v0.1.0)'
         required: true
 
-# GCP auth (cosign KMS signing + GCS upload) — operator must create these
-# GitHub repo secrets before this workflow can run end-to-end:
+# ---------------------------------------------------------------------------
+# OPERATOR SETUP — see RELEASE.md for the two exact `gcloud` commands.
 #
-#   GCP_WORKLOAD_IDENTITY_PROVIDER  — full WIF provider resource name
-#                                     (projects/.../locations/global/workloadIdentityPools/.../providers/...)
-#   GCP_SERVICE_ACCOUNT_EMAIL       — service account this repo impersonates via WIF;
-#                                     needs roles/cloudkms.signerVerifier on the
-#                                     agent-signing key and write access
-#                                     (roles/storage.objectAdmin or narrower) on
-#                                     gs://sencai-agent-downloads
+# This workflow cannot complete without two GitHub repo secrets that only the
+# project owner can create:
 #
-# Alternative if WIF is not set up for this repo: drop the two secrets above and
-# instead pass a service-account JSON key via `credentials_json: ${{ secrets.GCP_SA_KEY }}`
-# to the `google-github-actions/auth` step below — WIF is preferred here because it
-# avoids a long-lived key secret, but both are supported by that action.
+#   GCP_WORKLOAD_IDENTITY_PROVIDER  full WIF provider resource name
+#                                   (projects/<num>/locations/global/
+#                                    workloadIdentityPools/<pool>/providers/<prov>)
+#   GCP_SERVICE_ACCOUNT_EMAIL       service account this repo impersonates; needs
+#                                   roles/cloudkms.signerVerifier on the
+#                                   agent-signing key and object write on
+#                                   gs://sencai-agent-downloads
+#
+# The signing key itself already exists and is NOT created by these commands:
+#   projects/sencaispace/locations/europe-west3/keyRings/sencai-release/
+#     cryptoKeys/agent-signing   (EC_SIGN_P256_SHA256)
+#
+# There is deliberately NO unsigned fallback path. If signing cannot happen,
+# the release FAILS and publishes nothing. This binary runs as root on customer
+# hosts; an unsigned download is a supply-chain compromise waiting to happen.
+# ---------------------------------------------------------------------------
 permissions:
-  contents: write
-  id-token: write  # required for GCP Workload Identity Federation (see comment above)
-  packages: write  # for GHCR push
+  contents: write   # create the GitHub Release
+  id-token: write   # mint the OIDC token WIF exchanges for GCP credentials
+  packages: write   # push + sign the GHCR image
 
 env:
-  # Signing key already provisioned in GCP KMS (see CLAUDE.md / platform decision) —
-  # repo stays private, so keyless cosign (which publishes repo/workflow identity to
-  # the public Rekor transparency log) is not appropriate here; key-based signing
-  # against this KMS key is used instead.
+  # Key-based signing against GCP KMS, NOT keyless/OIDC cosign: this repo is
+  # private, and keyless signing would publish the repo + workflow identity to
+  # the public Rekor transparency log. A key-based blob signature publishes only
+  # the artifact digest, the signature and the public key -- no identity.
   KMS_KEY_URI: "gcpkms://projects/sencaispace/locations/europe-west3/keyRings/sencai-release/cryptoKeys/agent-signing/cryptoKeyVersions/1"
   GCS_BUCKET: "sencai-agent-downloads"
+  # Must match ci.yml. The tagged-release path used to push to ghcr.io/sencai/…
+  # while dev-latest went to ghcr.io/sencai-space/… -- a real, long-standing
+  # split that meant no tagged image ever landed next to the dev images.
+  IMAGE: "ghcr.io/sencai-space/sencai-agent"
 
 jobs:
-  build-and-sign:
+  release:
+    name: Build, sign and publish
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # --- Gate 1: refuse to start without the signing credentials -----------
+      #
+      # The secrets are read through `env:`, never through an `if:` expression.
+      # Referencing secrets.<NAME> inside an `if:` when that secret has never
+      # been created breaks evaluation of the whole job graph -- the run dies
+      # with 0 jobs, no logs and no failed step. That failure mode cost this
+      # org a long debugging session once already; do not reintroduce it.
+      - name: Verify signing credentials are configured
+        env:
+          WIF_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          SA_EMAIL: ${{ secrets.GCP_SERVICE_ACCOUNT_EMAIL }}
+        run: |
+          missing=0
+          [ -n "${WIF_PROVIDER}" ] || { echo "::error::GCP_WORKLOAD_IDENTITY_PROVIDER is not set"; missing=1; }
+          [ -n "${SA_EMAIL}" ]     || { echo "::error::GCP_SERVICE_ACCOUNT_EMAIL is not set"; missing=1; }
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::Release aborted BEFORE building anything. The agent binary runs as root on customer hosts and is never published unsigned. See RELEASE.md for the two gcloud commands that create these."
+            exit 1
+          fi
+          echo "Signing credentials present."
+
+      # --- Resolve the version exactly once ----------------------------------
+      #
+      # The previous form was `${{ github.ref_name || github.event.inputs.version }}`,
+      # which is wrong for workflow_dispatch: github.ref_name is ALWAYS non-empty
+      # (on a dispatch it is the branch, e.g. "dev"), so the `||` never fell
+      # through and a manual run built artifacts named "dev" and published them
+      # to the /latest/ path customers install from.
+      - name: Resolve version
+        id: v
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            VERSION="${INPUT_VERSION}"
+          else
+            VERSION="${REF_NAME}"
+          fi
+          if ! printf '%s' "${VERSION}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "::error::Version '${VERSION}' is not a valid release version (expected vMAJOR.MINOR.PATCH[-prerelease])."
+            exit 1
+          fi
+          # Debian/RPM versions must not carry the leading "v".
+          echo "version=${VERSION}"        >> "$GITHUB_OUTPUT"
+          echo "numeric=${VERSION#v}"      >> "$GITHUB_OUTPUT"
+          # A prerelease must never overwrite the /latest/ path that install.sh
+          # defaults to -- tagging v0.2.0-rc1 would otherwise ship a release
+          # candidate to every new customer install.
+          if printf '%s' "${VERSION}" | grep -q -- '-'; then
+            echo "stable=false" >> "$GITHUB_OUTPUT"
+            echo "Prerelease ${VERSION}: /latest/ will NOT be updated."
+          else
+            echo "stable=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version: '1.22'
 
+      # --- Build ------------------------------------------------------------
+      #
+      # Linux amd64 + arm64 only, and that is the honest full list. This is a
+      # systemd host daemon (systemd/sencai-agent.service, scripts/postinstall.sh
+      # runs systemctl) and install.sh only maps x86_64/aarch64. There is no
+      # macOS or Windows build and none is claimed anywhere customer-facing.
       - name: Build binaries
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
         run: |
-          VERSION="${{ github.ref_name || github.event.inputs.version }}"
           mkdir -p dist
-          # cmd.AgentVersion is a `var` precisely so release builds can inject the
-          # real tag here (see cmd/root.go) — the fallback baked into the source
-          # ("0.1.0-dev") is only ever seen on builds that skip this ldflags override.
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-X github.com/sencai/sencai-agent/cmd.AgentVersion=${VERSION}" -o dist/sencai-agent-linux-amd64 .
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-X github.com/sencai/sencai-agent/cmd.AgentVersion=${VERSION}" -o dist/sencai-agent-linux-arm64 .
-          cd dist && sha256sum sencai-agent-linux-* > checksums.txt
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build \
+              -ldflags="-s -w -X github.com/sencai/sencai-agent/cmd.AgentVersion=${VERSION}" \
+              -o "dist/sencai-agent-linux-${arch}" .
+          done
+          ls -l dist/
 
-      - name: Install cosign
-        uses: sigstore/cosign-installer@v3
+      # --- Distro packages ---------------------------------------------------
+      #
+      # Folded in from the old package.yml, which triggered on the same 'v*' tag
+      # and raced this workflow uploading to the same GitHub Release. It also
+      # signed with a separate GPG key held in a repo secret; everything is now
+      # signed by the one KMS key, so there is no second key to manage.
+      - name: Install nfpm
+        run: |
+          curl -sfL https://install.goreleaser.com/github.com/goreleaser/nfpm.sh \
+            | sh -s -- -b /usr/local/bin v2.37.1
 
+      - name: Build deb and rpm packages
+        env:
+          VERSION: ${{ steps.v.outputs.numeric }}
+        run: |
+          chmod +x scripts/postinstall.sh scripts/preremove.sh
+          for arch in amd64 arm64; do
+            # nfpm.yaml packages ./sencai-agent; stage the matching binary.
+            cp "dist/sencai-agent-linux-${arch}" ./sencai-agent
+            NFPM_ARCH="${arch}" VERSION="${VERSION}" \
+              nfpm package --packager deb --target "dist/sencai-agent_${VERSION}_${arch}.deb"
+            NFPM_ARCH="${arch}" VERSION="${VERSION}" \
+              nfpm package --packager rpm --target "dist/sencai-agent_${VERSION}_${arch}.rpm"
+          done
+          rm -f ./sencai-agent
+          ls -l dist/
+
+      # SBOM is generated BEFORE checksums so it is covered by checksums.txt and
+      # signed like everything else. Previously it was produced after signing and
+      # shipped unsigned and unchecksummed.
+      - name: Generate SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          file: dist/sencai-agent-linux-amd64
+          format: spdx-json
+          output-file: dist/sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Stage installer and generate checksums
+        run: |
+          # install.sh is mirrored to the bucket; customers curl it from there.
+          cp install.sh dist/install.sh
+          cd dist
+          # Bare filenames, no ./ prefix: install.sh greps this manifest for the
+          # binary name and takes field 1.
+          sha256sum sencai-agent-linux-* sencai-agent_*.deb sencai-agent_*.rpm \
+                    sbom.spdx.json install.sh > checksums.txt
+          cat checksums.txt
+
+      # --- Authenticate to GCP ----------------------------------------------
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v2
         with:
@@ -72,74 +202,171 @@ jobs:
       - name: Set up gcloud CLI
         uses: google-github-actions/setup-gcloud@v2
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
       - name: Export cosign public key
-        run: cosign public-key --key "${KMS_KEY_URI}" > dist/cosign.pub
-
-      - name: Sign binaries (key-based, GCP KMS)
         run: |
-          for f in dist/sencai-agent-linux-*; do
-            cosign sign-blob --yes --key "${KMS_KEY_URI}" --output-signature "${f}.sig" "$f"
-          done
-          # Sign the checksums manifest
-          cosign sign-blob --yes --key "${KMS_KEY_URI}" --output-signature dist/checksums.txt.sig dist/checksums.txt
+          cosign public-key --key "${KMS_KEY_URI}" > dist/cosign.pub
+          echo "--- cosign.pub ---"; cat dist/cosign.pub
+          # An empty/short key file would make every downstream verify silently
+          # trivial, so assert it looks like a PEM public key.
+          grep -q "BEGIN PUBLIC KEY" dist/cosign.pub \
+            || { echo "::error::cosign.pub is not a PEM public key -- KMS export failed"; exit 1; }
 
-      - name: Generate SBOM (syft)
-        uses: anchore/sbom-action@v0
+      # --- Sign --------------------------------------------------------------
+      #
+      # Default --tlog-upload (true) is DELIBERATE, do not add --tlog-upload=false.
+      # Both verifiers -- install.sh and internal/update/updater.go -- run a bare
+      # `cosign verify-blob --key ... --signature ...` with no --insecure-ignore-tlog,
+      # and cosign v2 requires a transparency-log entry in that mode. Signing
+      # without tlog upload would produce artifacts that fail verification on
+      # every customer host while looking perfectly fine here.
+      - name: Sign artifacts (GCP KMS)
+        run: |
+          cd dist
+          for f in sencai-agent-linux-* sencai-agent_*.deb sencai-agent_*.rpm \
+                   sbom.spdx.json install.sh checksums.txt; do
+            echo "signing ${f}"
+            cosign sign-blob --yes --key "${KMS_KEY_URI}" \
+              --output-signature "${f}.sig" "${f}"
+            # A zero-byte signature would sail through a later verify against a
+            # broken cosign build; refuse it here.
+            [ -s "${f}.sig" ] || { echo "::error::empty signature for ${f}"; exit 1; }
+          done
+
+      # --- Gate 2: verify exactly the way a customer will --------------------
+      #
+      # This is the step that makes signing real rather than decorative. It
+      # verifies with the exported PUBLIC KEY FILE and the same command line
+      # install.sh and the self-updater use -- not with the KMS URI, which would
+      # re-authenticate to GCP and prove nothing about what a customer can check.
+      - name: Verify every signature (customer-identical command)
+        run: |
+          cd dist
+          failed=0
+          for f in sencai-agent-linux-* sencai-agent_*.deb sencai-agent_*.rpm \
+                   sbom.spdx.json install.sh checksums.txt; do
+            if cosign verify-blob --key cosign.pub --signature "${f}.sig" "${f}"; then
+              echo "OK  ${f}"
+            else
+              echo "::error::signature verification FAILED for ${f}"
+              failed=1
+            fi
+          done
+          [ "$failed" -eq 0 ] || { echo "::error::Refusing to publish: at least one artifact does not verify against the published public key."; exit 1; }
+
+      - name: Assert the full artifact set is present
+        env:
+          NUMERIC: ${{ steps.v.outputs.numeric }}
+        run: |
+          cd dist
+          expected="sencai-agent-linux-amd64 sencai-agent-linux-arm64
+                    sencai-agent_${NUMERIC}_amd64.deb sencai-agent_${NUMERIC}_arm64.deb
+                    sencai-agent_${NUMERIC}_amd64.rpm sencai-agent_${NUMERIC}_arm64.rpm
+                    checksums.txt cosign.pub sbom.spdx.json install.sh"
+          missing=0
+          for f in $expected; do
+            [ -s "$f" ] || { echo "::error::missing or empty artifact: $f"; missing=1; }
+            case "$f" in
+              cosign.pub) ;;   # the key itself is not signed with itself
+              *) [ -s "${f}.sig" ] || { echo "::error::missing signature: ${f}.sig"; missing=1; } ;;
+            esac
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          echo "All expected artifacts present and signed."
+
+      # --- Publish: container image first ------------------------------------
+      # Pushed and signed before any customer-facing download lands, so a
+      # registry/signing failure cannot leave half a release visible.
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
         with:
-          file: dist/sencai-agent-linux-amd64
-          artifact-name: sbom.spdx.json
-          output-file: dist/sbom.spdx.json
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build, push and sign the host-agent image
+        id: image
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          docker build --build-arg AGENT_VERSION="${VERSION}" \
+            -t "${IMAGE}:${VERSION}" -f Dockerfile .
+          docker push "${IMAGE}:${VERSION}"
+          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}:${VERSION}")
+          echo "Signing ${DIGEST}"
+          cosign sign --yes --key "${KMS_KEY_URI}" "${DIGEST}"
+          cosign verify --key dist/cosign.pub "${DIGEST}"
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.v.outputs.version }}
           files: dist/*
           generate_release_notes: true
+          prerelease: ${{ steps.v.outputs.stable == 'false' }}
+
+      # --- Publish: public GCS mirror ----------------------------------------
+      # The GitHub repo is private, so releases there are not anonymously
+      # downloadable. This bucket is what install.sh and the website point at.
+      - name: Upload versioned artifacts to GCS
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Push to GHCR
+          VERSION: ${{ steps.v.outputs.version }}
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-          docker build --build-arg AGENT_VERSION="${{ github.ref_name || github.event.inputs.version }}" -t ghcr.io/sencai/sencai-agent:${{ github.ref_name || github.event.inputs.version }} .
-          docker push ghcr.io/sencai/sencai-agent:${{ github.ref_name || github.event.inputs.version }}
-
-      - name: Upload public release mirror to GCS
-        # The GitHub repo stays private (build/versioning source of truth); this
-        # public GCS bucket is the mirror that install.sh and the website point at.
-        # Layout: gs://sencai-agent-downloads/<version>/<artifact> plus a /latest/
-        # copy, so install.sh's default URLs never need to know the current version.
-        run: |
-          VERSION="${{ github.ref_name || github.event.inputs.version }}"
-          cp install.sh dist/install.sh
           gcloud storage cp dist/* "gs://${GCS_BUCKET}/${VERSION}/"
+
+      - name: Promote to /latest/ (stable releases only)
+        if: steps.v.outputs.stable == 'true'
+        run: |
           gcloud storage cp dist/* "gs://${GCS_BUCKET}/latest/"
 
-      - name: Register agent-update-policy in Strapi
+      # --- Hand-off ----------------------------------------------------------
+      #
+      # The old workflow ended by POSTing an agent-update-policy to Strapi with a
+      # Strapi API token. That step was dead twice over: Strapi was deleted on
+      # 2026-07-30, and even before that it could never have worked -- a Strapi
+      # API token authenticated as a synthetic service user with no realm roles,
+      # so the controller's isSencaiAdmin() gate rejected it every time.
+      #
+      # The Go replacement, POST /api/v1/agent-update-policies, is
+      # accessAuthenticated + platform-admin: it requires a real Keycloak JWT,
+      # which CI does not have and should not have. Rolling an update to every
+      # customer host is a privileged act that belongs to a signed-in human, so
+      # it is a deliberate manual step rather than something a tag triggers.
+      - name: Release summary
         env:
-          STRAPI_URL: ${{ secrets.STRAPI_URL }}
-          STRAPI_API_TOKEN: ${{ secrets.STRAPI_API_TOKEN }}
+          VERSION: ${{ steps.v.outputs.version }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+          STABLE: ${{ steps.v.outputs.stable }}
         run: |
-          VERSION="${{ github.ref_name || github.event.inputs.version }}"
-          SHA256=$(grep "sencai-agent-linux-amd64$" dist/checksums.txt | cut -d' ' -f1)
-
-          if [ -z "${STRAPI_URL}" ] || [ -z "${STRAPI_API_TOKEN}" ]; then
-            echo "STRAPI_URL or STRAPI_API_TOKEN not set — skipping Strapi policy creation"
-            exit 0
-          fi
-
-          curl -sf -X POST "${STRAPI_URL}/api/agent-update-policies" \
-            -H "Authorization: Bearer ${STRAPI_API_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d "{
-              \"data\": {
-                \"version\": \"${VERSION}\",
-                \"binary_url\": \"https://github.com/${{ github.repository }}/releases/download/${VERSION}/sencai-agent-linux-amd64\",
-                \"binary_sha256\": \"${SHA256}\",
-                \"status\": \"staged\",
-                \"current_ring\": \"ring1\",
-                \"staged_rollout\": { \"ring1_pct\": 10, \"ring2_pct\": 50, \"ring3_pct\": 100 },
-                \"is_security_patch\": false
-              }
-            }" && echo "Policy created in Strapi for version ${VERSION}" \
-            || echo "WARNING: Failed to create policy in Strapi — check STRAPI_URL and STRAPI_API_TOKEN secrets"
+          AMD64_SHA=$(grep ' sencai-agent-linux-amd64$' dist/checksums.txt | cut -d' ' -f1)
+          ARM64_SHA=$(grep ' sencai-agent-linux-arm64$' dist/checksums.txt | cut -d' ' -f1)
+          {
+            echo "## sencai-agent ${VERSION} published"
+            echo
+            echo "All artifacts signed with GCP KMS \`agent-signing\` and verified against the published public key."
+            echo
+            echo "| Artifact | SHA-256 |"
+            echo "|---|---|"
+            echo "| sencai-agent-linux-amd64 | \`${AMD64_SHA}\` |"
+            echo "| sencai-agent-linux-arm64 | \`${ARM64_SHA}\` |"
+            echo
+            echo "Image: \`${DIGEST}\`"
+            echo "Stable (promoted to /latest/): \`${STABLE}\`"
+            echo
+            echo "### Remaining manual step"
+            echo
+            echo "Fleet rollout is NOT automatic. To offer this version to agents, sign in as a platform admin and create an agent-update-policy (\`POST /api/v1/agent-update-policies\`) with:"
+            echo
+            echo '```json'
+            echo "{"
+            echo "  \"version\": \"${VERSION}\","
+            echo "  \"binary_url\": \"https://storage.googleapis.com/sencai-agent-downloads/${VERSION}/sencai-agent-linux-amd64\","
+            echo "  \"binary_sha256\": \"${AMD64_SHA}\","
+            echo "  \"status\": \"staged\","
+            echo "  \"current_ring\": \"ring1\""
+            echo "}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
