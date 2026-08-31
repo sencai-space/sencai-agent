@@ -38,14 +38,17 @@ jobs:
   # "push to dev → ghcr.io dev-latest" convention, and k8s-agent's own
   # CHANGELOG.md confirming `ghcr.io/sencai-space/sencai-agent:dev-latest`
   # genuinely resolves today, this repo's CI never actually built or pushed
-  # it — no workflow here did. `.github/workflows/release.yml` only ever
-  # publishes a TAGGED release build (org "sencai", not "sencai-space" —
-  # a separate, pre-existing discrepancy left untouched here, since it's a
-  # different image-publishing path with its own security posture, not
-  # this task's concern). Wherever the currently-live dev-latest tag came
-  # from, it was not this repo's own CI — this job closes that gap for
+  # it — no workflow here did. Wherever the currently-live dev-latest tag
+  # came from, it was not this repo's own CI — this job closes that gap for
   # both images at once, matching agent-gateway/.github/workflows/ci.yml's
   # own docker/build-push-action shape.
+  #
+  # `.github/workflows/release.yml` publishes only a TAGGED release build
+  # (host-fleet image only, no dev/prod tags) — a separate, narrower path
+  # with its own security posture (cosign KMS signing). It used to push
+  # that tagged image to org "sencai" instead of "sencai-space", a real
+  # long-standing discrepancy with every other image in this repo; that was
+  # fixed directly in release.yml, not here.
   publish-dev:
     name: Publish dev-latest & prod-latest images
     if: github.event_name == 'push' && github.ref == 'refs/heads/dev'

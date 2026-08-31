@@ -380,7 +380,8 @@ Postup:
    Fulcio cert). **Proč ne keyless:** repo je privátní, a keyless signing by
    publikoval identitu repa/workflow do veřejného Rekor transparency logu.
 5. `anchore/sbom-action` generuje `sbom.spdx.json` (SPDX formát).
-6. Docker image pushnut na `ghcr.io/sencai/sencai-agent:<tag>`.
+6. Docker image pushnut na `ghcr.io/sencai-space/sencai-agent:<tag>` (dřívější
+   `ghcr.io/sencai/…` byl reálný rozpor s `dev-latest`, opraveno 2026-08-31).
 7. Artefakty (binárky, `checksums.txt`, `.sig`, `cosign.pub`, `install.sh`)
    nahrány do `gs://sencai-agent-downloads/<verze>/` i `/latest/`.
 
