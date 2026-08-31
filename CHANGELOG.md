@@ -8,6 +8,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Security
+
+- **[2026-09-01] `install.sh`'s insecure-enrollment warning was easy to miss — one line, on stdout, mid-scroll during `curl | bash`.** It is now a bordered banner on stderr, and is printed a second time as the very last thing the script prints (after "installation complete"), since by then the first warning has usually already scrolled out of view. No behavior change to enrollment itself: `--insecure-tofu` remains the fallback when `SENCAI_GATEWAY_FINGERPRINT` is unset, exactly as `cmd/enroll.go` has required since 2026-07-06 (`3086c01`); this only makes the fallback loud instead of easy to scroll past.
+
+  **The reason every generated install command falls back to `--insecure-tofu` today lives outside this repo.** `sencai-backend`'s `buildInstallCommand()` (`internal/sencaiagent/handler.go:218-228`, called from `GenerateTokenHandler`, `POST /sencai-agents/generate-token`) builds the copy-paste command an operator is shown and never sets `SENCAI_GATEWAY_FINGERPRINT` — there is no fingerprint-shaped env var or config value anywhere in that repo for it to read, and `agent-gateway` never surfaces its own server certificate's fingerprint anywhere either (only per-agent *client*-cert fingerprints exist, a different thing). `install.sh` and `cmd/enroll.go` have supported the fingerprint end-to-end since 2026-07-06 — the generating side has simply never populated it. Not fixed here: this is a `sencai-backend` change, not an `install.sh` one.
+
 ### Changed
 
 - **[2026-08-31] The release pipeline could never have produced a signed release, and nothing made it say so.** `sencai-agent` has no git tag and no release has ever run, so there is no binary a customer can download — which makes the entire on-host fleet story (monitoring, patching, inventory, runbooks) unreachable in practice. `release.yml` existed and looked complete, but several things in it were wrong in ways that only surface at the moment someone actually tags.

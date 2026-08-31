@@ -21,6 +21,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" >/dev/null 2>&1 && pwd || 
 
 log()  { printf '[sencai-agent] %s\n' "$*"; }
 err()  { printf '[sencai-agent] ERROR: %s\n' "$*" >&2; }
+# warn(): stderr, not stdout — a warning that only shows up in a log file
+# nobody tails during `curl | bash` is the same as no warning at all.
+warn() { printf '[sencai-agent] WARNING: %s\n' "$*" >&2; }
 
 usage() {
   cat >&2 <<'EOF'
@@ -201,12 +204,27 @@ fi
 
 log "enrolling with gateway ${SENCAI_GATEWAY_URL}"
 ENROLL_ARGS=(enroll --gateway "${SENCAI_GATEWAY_URL}" --token "${SENCAI_TOKEN}")
+INSECURE_ENROLLMENT=false
 if [ -n "${SENCAI_GATEWAY_FINGERPRINT}" ]; then
   ENROLL_ARGS+=(--gateway-fingerprint "${SENCAI_GATEWAY_FINGERPRINT}")
 else
-  log "WARNING: SENCAI_GATEWAY_FINGERPRINT not set — enrolling with --insecure-tofu " \
-      "(no certificate verification; vulnerable to MITM during this enrollment). " \
-      "Set SENCAI_GATEWAY_FINGERPRINT to pin the gateway certificate instead."
+  # Loud and on stderr, deliberately: a silent fall-through to an
+  # unverified TLS connection is worse than one that makes noise about it.
+  # The generated install command from the platform may not carry a
+  # fingerprint today (that is a separate, backend-side gap) — this
+  # installer's job is to make sure nobody mistakes that gap for "secure by
+  # default" while it exists.
+  INSECURE_ENROLLMENT=true
+  warn "=============================================================="
+  warn "  INSECURE ENROLLMENT — SENCAI_GATEWAY_FINGERPRINT is not set."
+  warn "  This host will trust the gateway's TLS certificate on first"
+  warn "  contact WITHOUT verifying it (--insecure-tofu). Anyone able"
+  warn "  to intercept this connection can steal the enrollment token"
+  warn "  or substitute their own certificate, which this agent would"
+  warn "  then trust for its entire lifetime."
+  warn "  Ask whoever issued this token for the gateway's certificate"
+  warn "  fingerprint and re-run with SENCAI_GATEWAY_FINGERPRINT=<sha256>."
+  warn "=============================================================="
   ENROLL_ARGS+=(--insecure-tofu)
 fi
 "${BINARY_PATH}" "${ENROLL_ARGS[@]}"
@@ -219,3 +237,15 @@ systemctl enable --now sencai-agent
 
 log "installation complete"
 log "check status with: systemctl status sencai-agent"
+
+# Repeated deliberately: this is the last thing printed, and during
+# `curl | bash` the enrollment warning above has usually already scrolled
+# out of view by the time the operator looks back at the terminal.
+if [ "${INSECURE_ENROLLMENT}" = "true" ]; then
+  warn "=============================================================="
+  warn "  This host enrolled WITHOUT gateway certificate verification"
+  warn "  (--insecure-tofu, see above). Re-run with"
+  warn "  SENCAI_GATEWAY_FINGERPRINT=<sha256> to pin the gateway"
+  warn "  certificate instead."
+  warn "=============================================================="
+fi
