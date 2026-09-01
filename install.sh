@@ -210,10 +210,14 @@ if [ -n "${SENCAI_GATEWAY_FINGERPRINT}" ]; then
 else
   # Loud and on stderr, deliberately: a silent fall-through to an
   # unverified TLS connection is worse than one that makes noise about it.
-  # The generated install command from the platform may not carry a
-  # fingerprint today (that is a separate, backend-side gap) — this
-  # installer's job is to make sure nobody mistakes that gap for "secure by
-  # default" while it exists.
+  # `sencai-backend`'s GenerateTokenHandler now always fetches and embeds a
+  # real fingerprint when it generates an install command (closed
+  # 2026-09-01, see CHANGELOG.md), so this branch should no longer be
+  # reachable from a command copy-pasted out of the platform UI — but it
+  # stays here for anyone who builds/edits the command by hand (offline
+  # use, an older cached command, a manual `enroll` call), so nobody
+  # mistakes a missing fingerprint for "secure by default" in that case
+  # either.
   INSECURE_ENROLLMENT=true
   warn "=============================================================="
   warn "  INSECURE ENROLLMENT — SENCAI_GATEWAY_FINGERPRINT is not set."
