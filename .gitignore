@@ -1,0 +1,4 @@
+# Výstup lokálního buildu vydání. `release.yml` i ruční build (viz tag v0.2.0)
+# staví binárky sem; bez tohohle pravidla je git nabízí ke commitu — ~22 MB
+# artefaktů, které patří do gs://sencai-agent-downloads/, ne do repozitáře.
+dist/
