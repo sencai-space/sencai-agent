@@ -33,6 +33,7 @@ a alert-triggered runbook executor — vše za deny-by-default whitelistem schop
 - [systemd](#systemd)
 - [Jak to funguje](#how-it-works)
 - [Bezpečnost a supply-chain](#security--supply-chain)
+- [Licence](#license)
 - [Vydání release (RELEASE.md)](RELEASE.md)
 - [Související komponenty](#related-components)
 - [GitHub Overview](#github-overview)
@@ -489,6 +490,59 @@ nainstalovaný — doplněk k povinné sha256 checksum kontrole, ne náhrada.
 
 Plné detaily (JSON formáty zpráv, gotchas, kód-struktura) viz
 [`CLAUDE.md`](./CLAUDE.md).
+
+---
+
+## License
+
+`sencai-agent` is licensed under the **[Apache License 2.0](LICENSE)**.
+
+**Why open source, and why this repo specifically.** This binary installs
+and runs **as root** on a customer's own server — it holds an mTLS client
+certificate, executes remote commands (`exec`, `runbook:execute`), can
+isolate the host's network (`quarantine:isolate`), and can replace its own
+binary via self-update. A customer accepting that level of access has a
+legitimate interest in being able to read exactly what the code does,
+rather than trusting a closed binary alone. Making the source available —
+and independently verifiable via signed releases and a published SBOM (see
+[Security / Supply-chain](#security--supply-chain) above) — is how that
+trust gets earned instead of asked for.
+
+**Why Apache License 2.0, specifically** (not MIT, not a copyleft license):
+
+- **Permissive, with an explicit patent grant.** MIT is permissive too, but
+  says nothing about patents. Apache 2.0 adds an explicit patent license
+  from every contributor, plus a termination clause if a user sues over
+  patents the contributed code reads on — real protection for both Sencai
+  and anyone who builds on this code, which matters more here than for a
+  typical library because this is security/fleet-management tooling
+  running with root privileges on other people's infrastructure.
+- **Matches this repo's own biggest dependency's license.** `cmd/k8sagent`
+  is built directly on `k8s.io/client-go`/`k8s.io/api`/`k8s.io/apimachinery`
+  — all Apache 2.0. Licensing this repo the same way avoids a license
+  mismatch with the ecosystem it's most tightly integrated with.
+- **The convention for this class of software.** Comparable host/fleet
+  agents that customers install with elevated privilege — osquery, Elastic
+  Beats, Prometheus `node_exporter`, Grafana Agent — all ship under
+  Apache 2.0. A security reviewer evaluating `sencai-agent` alongside those
+  tools sees a familiar, already-vetted license, not a one-off to
+  re-review from scratch.
+- **Deliberately not copyleft.** The goal here is transparency and
+  auditability for anyone running this binary, not obligating downstream
+  users to release their own derivative work. A copyleft license (GPL,
+  AGPL) would work against that goal by adding friction neither this
+  project nor its customers need.
+
+⚠️ **Making the source visible requires one more step this change does not
+take: the GitHub repository itself is still private** (see
+[Supply-chain security](#security--supply-chain) / `CLAUDE.md`'s own
+"Distribuce: privátní repo + veřejný GCS mirror" section — release
+artifacts are already public via the GCS mirror, but the source tree is
+not). Flipping repository visibility is an action for the project owner,
+not something this change does on its own — see the note in this
+change's own report/commit for exactly what to do and what to check
+first (secrets in git history, any repo-specific GitHub Actions
+credentials, CI badge links) before making the switch.
 
 ---
 
