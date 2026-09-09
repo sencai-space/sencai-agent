@@ -102,8 +102,8 @@ Both images are published by a single `publish-dev` job in `.github/workflows/ci
 
 **No public apt/yum repository is published yet.** The `.deb`/`.rpm` packages
 built and cosign/KMS-signed by `.github/workflows/release.yml` (via `nfpm`)
-are attached to GitHub Releases and are downloadable anonymously — the repo
-is public — but there is still no `signed-by`/`gpg --dearmor` package
+are attached to GitHub Releases, which are **not** anonymously downloadable
+(the repository is private), and there is still no `signed-by`/`gpg --dearmor` package
 repository to point `apt`/`dnf`/`yum`/`zypper` at. The binary install below
 (via `install.sh` or the public GCS mirror) is the supported path for now.
 
@@ -456,9 +456,9 @@ including the separate `cmd/k8sagent` contract.
   linux/amd64 + linux/arm64, builds `.deb`/`.rpm` (`nfpm`), generates an SPDX SBOM,
   and signs **every** artifact as well as `checksums.txt` via
   `cosign sign-blob --key gcpkms://...` (key-based, against the GCP KMS key
-  `agent-signing`, **not** keyless). The repo is public, so the original reason for
-  key-based signing (the repo was private, keyless would have published its identity to
-  the public Rekor log) no longer applies — key-based signing stays anyway, because
+  `agent-signing`, **not** keyless). Two independent reasons, both current: the
+  repository is private, and keyless signing would publish its identity and workflow
+  to the public Rekor transparency log; and, regardless of visibility,
   `cosign.pub` is a stable trust anchor that a customer downloads once and
   pins, whereas keyless requires an online Rekor and verification via a
   certificate chain on every single verification. It publishes a GitHub
@@ -472,7 +472,7 @@ including the separate `cmd/k8sagent` contract.
   a customer would run. It is triggered **only by a tag**, never by a push. How a release
   is built and how to verify a downloaded release is in **[RELEASE.md](RELEASE.md)**;
   the one-time GCP setup (two `gcloud` commands that the project owner
-  must run) is an internal operational document outside this public repository.
+  must run) is an internal operational document kept outside this repository.
 - **Dev packages** — `.github/workflows/package.yml` is only a manual
   (`workflow_dispatch`) `.deb`/`.rpm` build for testing the packaging. Its output is
   **unsigned** and goes only into workflow artifacts, never into a Release or the
@@ -511,10 +511,12 @@ certificate, executes remote commands (`exec`, `runbook:execute`), can
 isolate the host's network (`quarantine:isolate`), and can replace its own
 binary via self-update. A customer accepting that level of access has a
 legitimate interest in being able to read exactly what the code does,
-rather than trusting a closed binary alone. Making the source available —
-and independently verifiable via signed releases and a published SBOM (see
-[Security / Supply-chain](#security--supply-chain) above) — is how that
-trust gets earned instead of asked for.
+rather than trusting a closed binary alone. Apache 2.0 is chosen so that
+publishing the source stays possible without a licensing decision standing
+in the way. ⚠️ **Today the source is not published** — see the note at the
+end of this section. What *is* independently verifiable right now is the
+build: signed releases and a published SBOM (see
+[Security / Supply-chain](#security--supply-chain) above).
 
 **Why Apache License 2.0, specifically** (not MIT, not a copyleft license):
 
@@ -541,34 +543,23 @@ trust gets earned instead of asked for.
   AGPL) would work against that goal by adding friction neither this
   project nor its customers need.
 
-✅ **The source is public.** The `sencai-agent` GitHub repository was made
-public — a customer running this binary as root should be able to read what
-it does, not just trust a signed artifact. That closes the gap this section
-used to describe: release artifacts were already public via the GCS mirror
-(see [Supply-chain security](#security--supply-chain)), and now the source
-tree is too. See `CLAUDE.md`'s own "Distribution: private repo + public GCS
-mirror" section for what did and did not change with the switch — in
-particular, repository history from before the switch was **not** rewritten;
-the identifiers it still carries (a GCS bucket name, a KMS key resource
-path, a service account email scoped to this one repo via Workload Identity
-Federation) are meant to be public and are not secrets.
+⚠️ **The source is not published today.** The repository was briefly made
+public on 2026-09-09 and reverted the same day. What is published is the
+**build**: signed binaries, `checksums.txt`, `.sig` files, `cosign.pub` and
+`install.sh` on the public mirror `gs://sencai-agent-downloads`. That mirror is
+the only way a user obtains this agent, and it needs no account.
 
----
+So the gap this section describes is **open**: a customer can verify that the
+binary they downloaded is the one Sencai built and signed, but cannot read what
+it does. The Apache 2.0 license above is not conditional on that — it is the
+license this code carries, and it removes one obstacle to publishing later.
 
-## Related components
-
-- **agent-gateway** (port `4400`) — the C2 gateway that the **host-fleet** agent pairs with (WS + REST, enrollment, server-push). The Kubernetes agent does not go through it at all.
-- **sencai-backend (Go)** — the `sencai-agent` content-type (`/api/v1/sencai-agents`) records host-fleet agents; the `k8s-agent` content-type (`/api/v1/k8s-agents/*`) records clusters and receives their register/heartbeat calls (repointed from Strapi 2026-07-29).
-- **k8s-agent** — deployment artifacts (Helm chart + flat manifest) for the Kubernetes agent. **Contains no source code at all** — the binary it deploys is built here, from `cmd/k8sagent/`. The name of that repo invites the opposite reading.
-
----
-
-## GitHub Overview
-
-![CI](https://github.com/sencai-space/sencai-agent/actions/workflows/ci.yml/badge.svg)
-
-| | |
-|---|---|
-| **CI/CD** | `ci.yml` builds, vets, and tests (`go build`/`go vet`/`go test`) on push to `main`/`dev` and on PRs, plus `govulncheck` (pinned to `v1.1.4` — the last version compatible with Go 1.22, `continue-on-error: true`, so **a finding does not fail the pipeline**). On push to `dev`, the `publish-dev` job additionally builds and pushes both `dev-latest` images. Release (`release.yml`) runs **only on tag `v*`** (or a manual `workflow_dispatch`) — no push trigger, see [RELEASE.md](RELEASE.md); it builds, signs, and packages everything in a single run. `package.yml` is only a manual, unsigned dev package build. This repo has no separate Dependency Audit or Gitleaks workflow (unlike some other services in the monorepo). |
-| **Security** | mTLS, cosign key-based signing (GCP KMS) of **all** release artifacts — binaries, `.deb`/`.rpm`, SBOM (SPDX), and `checksums.txt` — with signature verification in the pipeline before publishing, a deny-by-default capability whitelist, atomic self-update with rollback, and ring rollout. |
-| **Image** | Two images, see [Two binaries in one repo](#two-binaries-in-one-repo). `dev-latest` for **both** is published by `ci.yml`'s `publish-dev` job under the `sencai-space` org. A tagged release is published by `release.yml` — only the **host-fleet** image, now under the same org, `ghcr.io/sencai-space/sencai-agent:<tag>`, signed by cosign against its digest (an earlier `ghcr.io/sencai/…` was a real inconsistency, now fixed). `sencai-k8s-agent` still today **has no tagged release path at all**, it exists only as `dev-latest` — deployed by the Helm chart in the `k8s-agent` repo. The signed `.deb`/`.rpm` are built by that same `release.yml`. |
+⚠️ One measured consequence, stated because the opposite is the natural
+assumption: **keeping the repository private does not conceal the dependency
+versions.** A release binary is built with `-ldflags="-s -w"`, which strips
+symbols but leaves Go's embedded build info intact — `go version -m` on a
+downloaded binary prints every module and its exact version (measured
+2026-09-09: 16 modules for the host agent, 39 for the Kubernetes agent). Anyone
+who downloads a build can run `govulncheck` against it and reach the same
+conclusions a dependency alert would. Dependency hygiene answers that;
+visibility does not.
