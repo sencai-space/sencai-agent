@@ -51,7 +51,7 @@ func TestRegister_RequestShapeAndNoAuthHeaders(t *testing.T) {
 		t.Errorf("path = %q, want /api/v1/k8s-agents/register", capturedPath)
 	}
 	// The registration secret travels ONLY in the body — never a header
-	// (see package doc comment / CLAUDE.md: "žádné auth hlavičky").
+	// (see package doc comment / CLAUDE.md: "no auth headers").
 	if capturedAuthHeader != "" {
 		t.Errorf("Authorization header = %q, want empty (registration secret must never be sent as a header)", capturedAuthHeader)
 	}
@@ -513,7 +513,7 @@ func TestHeartbeat_ErrorBodyRedactsReflectedToken(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// A middlebox quoting the offending request header back into its
-		// own error page. NEOVĚŘENÉ against any specific product — this is
+		// own error page. UNVERIFIED against any specific product — this is
 		// the shape the redaction defends against, not a capture of a real
 		// response. Today's sencai-backend does not reflect the token
 		// (checked in internal/k8sagent/handler.go); the point is that

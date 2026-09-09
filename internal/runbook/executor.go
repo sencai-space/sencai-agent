@@ -1,11 +1,11 @@
-// Package runbook implementuje executor pro runbook akce agenta (F2.AGT.07).
+// Package runbook implements the executor for the agent's runbook actions (F2.AGT.07).
 //
-// Každá akce musí být v AllowedActions whitelist — odmítnuté akce nejsou
-// spuštěny a výsledek nese chybovou zprávu. Pro dryRun=true se pouze
-// vrátí popis co BY bylo spuštěno, bez reálného provedení.
+// Every action must be in the AllowedActions whitelist — rejected actions are not
+// executed and the result carries an error message. For dryRun=true, only a
+// description of what WOULD have been executed is returned, without actual execution.
 //
-// Rate limiter: max 5 spuštění za hodinu na typ akce (in-memory, reset při
-// restartu procesu).
+// Rate limiter: max 5 executions per hour per action type (in-memory, reset on
+// process restart).
 package runbook
 
 import (
@@ -18,8 +18,8 @@ import (
 	"time"
 )
 
-// AllowedActions je neměnný whitelist povolených typů runbook akcí.
-// Rozšíření whitelist vyžaduje security review.
+// AllowedActions is the immutable whitelist of allowed runbook action types.
+// Extending the whitelist requires a security review.
 var AllowedActions = map[string]bool{
 	"restart_service":     true,
 	"clear_disk_space":    true,
@@ -27,27 +27,27 @@ var AllowedActions = map[string]bool{
 	"run_approved_script": true,
 }
 
-// approvedScriptDir je adresář, kde musí být skripty pro run_approved_script.
-// Skripty mimo tento adresář nejsou povoleny.
+// approvedScriptDir is the directory where scripts for run_approved_script must live.
+// Scripts outside this directory are not allowed.
 const approvedScriptDir = "/etc/sencai-agent/scripts/"
 
-// rateLimitMax je maximální počet spuštění dané akce za hodinu.
+// rateLimitMax is the maximum number of executions of a given action per hour.
 const rateLimitMax = 5
 
-// actionTimeout je maximální doba běhu jedné runbook akce (subprocess).
-// Zabraňuje hung subprocesu (např. systemctl na jednotce s blokujícím
-// ExecStop, find na zaseknutém síťovém mountu, nebo run_approved_script
-// skriptu, který sám visí) navěky blokovat goroutinu spuštěnou pro
-// execute_runbook zprávu.
+// actionTimeout is the maximum run time of a single runbook action (subprocess).
+// Prevents a hung subprocess (e.g. systemctl on a unit with a blocking
+// ExecStop, find on a stuck network mount, or a run_approved_script
+// script that itself hangs) from blocking the goroutine spawned for the
+// execute_runbook message forever.
 const actionTimeout = 5 * time.Minute
 
-// Action je jedna akce v runbooku.
+// Action is a single action in a runbook.
 type Action struct {
 	Type   string            `json:"type"`
 	Params map[string]string `json:"params"`
 }
 
-// Result je výsledek provedení jedné akce.
+// Result is the result of executing a single action.
 type Result struct {
 	ActionType string `json:"action_type"`
 	Success    bool   `json:"success"`
@@ -56,7 +56,7 @@ type Result struct {
 	DryRun     bool   `json:"dry_run"`
 }
 
-// rateLimitEntry sleduje počet spuštění v aktuálním okně.
+// rateLimitEntry tracks the number of executions in the current window.
 type rateLimitEntry struct {
 	count    int
 	windowAt time.Time
@@ -67,7 +67,7 @@ var (
 	rateLimits = make(map[string]*rateLimitEntry)
 )
 
-// checkRateLimit vrátí chybu pokud byl limit překročen.
+// checkRateLimit returns an error if the limit has been exceeded.
 func checkRateLimit(actionType string) error {
 	rateMu.Lock()
 	defer rateMu.Unlock()
@@ -87,11 +87,11 @@ func checkRateLimit(actionType string) error {
 	return nil
 }
 
-// Execute spustí jednu runbook akci. ctx ohraničuje celkovou dobu běhu
-// (např. zrušení při odpojení ws relace) a je navíc svázán s actionTimeout
-// pro každý spuštěný subprocess, aby hung subprocess nezablokoval volající
-// goroutinu navěky.
-// Nikdy nepaniká — všechny chyby jsou zachyceny v Result.
+// Execute runs a single runbook action. ctx bounds the overall run time
+// (e.g. cancellation when the ws session disconnects) and is additionally bound to
+// actionTimeout for every spawned subprocess, so a hung subprocess never blocks the
+// calling goroutine forever.
+// Never panics — all errors are captured in Result.
 func Execute(ctx context.Context, action Action, dryRun bool) (res Result) {
 	res.ActionType = action.Type
 	res.DryRun = dryRun
@@ -110,7 +110,7 @@ func Execute(ctx context.Context, action Action, dryRun bool) (res Result) {
 		return
 	}
 
-	// Rate limit check (dry-run se nepočítá do limitu)
+	// Rate limit check (dry-run doesn't count against the limit)
 	if !dryRun {
 		if err := checkRateLimit(action.Type); err != nil {
 			res.Success = false
@@ -138,13 +138,13 @@ func Execute(ctx context.Context, action Action, dryRun bool) (res Result) {
 	return
 }
 
-// execRestartService provede `systemctl restart <service_name>`.
+// execRestartService runs `systemctl restart <service_name>`.
 func execRestartService(ctx context.Context, params map[string]string, dryRun bool) Result {
 	svc := strings.TrimSpace(params["service_name"])
 	if svc == "" {
 		return Result{Success: false, Error: "params.service_name is required"}
 	}
-	// Pouze alfanumerické znaky, pomlčky a tečky jsou bezpečné v názvu služby.
+	// Only alphanumeric characters, hyphens, and dots are safe in a service name.
 	if !isSafeServiceName(svc) {
 		return Result{Success: false, Error: fmt.Sprintf("unsafe service name: %q", svc)}
 	}
@@ -165,7 +165,7 @@ func execRestartService(ctx context.Context, params map[string]string, dryRun bo
 	return Result{Success: true, Output: string(out)}
 }
 
-// execClearDiskSpace provede `find <path> -type f -mtime +<days> -delete`.
+// execClearDiskSpace runs `find <path> -type f -mtime +<days> -delete`.
 func execClearDiskSpace(ctx context.Context, params map[string]string, dryRun bool) Result {
 	path := strings.TrimSpace(params["path"])
 	if path == "" {
@@ -175,7 +175,7 @@ func execClearDiskSpace(ctx context.Context, params map[string]string, dryRun bo
 	if days == "" {
 		days = "30"
 	}
-	// Ochrana: path musí začínat / a nesmí obsahovat tečky v kombinaci s lomítky (path traversal)
+	// Protection: path must start with / and must not contain dots combined with slashes (path traversal)
 	if !strings.HasPrefix(path, "/") || strings.Contains(path, "..") {
 		return Result{Success: false, Error: fmt.Sprintf("unsafe path: %q", path)}
 	}
@@ -187,7 +187,7 @@ func execClearDiskSpace(ctx context.Context, params map[string]string, dryRun bo
 	defer cancel()
 
 	if dryRun {
-		// V dry-run použij find bez -delete a vrať co by bylo smazáno.
+		// In dry-run, use find without -delete and return what would have been deleted.
 		dryArgs := []string{path, "-type", "f", "-mtime", "+" + days}
 		out, err := exec.CommandContext(actionCtx, "find", dryArgs...).CombinedOutput()
 		if err != nil {
@@ -204,7 +204,7 @@ func execClearDiskSpace(ctx context.Context, params map[string]string, dryRun bo
 	return Result{Success: true, Output: string(out)}
 }
 
-// execKillProcess provede `pkill -f <pattern>`.
+// execKillProcess runs `pkill -f <pattern>`.
 func execKillProcess(ctx context.Context, params map[string]string, dryRun bool) Result {
 	pattern := strings.TrimSpace(params["pattern"])
 	if pattern == "" {
@@ -215,10 +215,10 @@ func execKillProcess(ctx context.Context, params map[string]string, dryRun bool)
 	defer cancel()
 
 	if dryRun {
-		// pgrep v dry-run ukáže co by bylo zabito
+		// pgrep in dry-run shows what would have been killed
 		out, err := exec.CommandContext(actionCtx, "pgrep", "-f", "-l", pattern).CombinedOutput()
 		if err != nil {
-			// exit 1 z pgrep = žádné procesy — to není chyba v dry-run
+			// exit 1 from pgrep = no processes — that's not an error in dry-run
 			return Result{Success: true, Output: fmt.Sprintf("[dry-run] no matching processes for %q: %s", pattern, strings.TrimSpace(string(out)))}
 		}
 		return Result{Success: true, Output: fmt.Sprintf("[dry-run] would kill processes matching %q:\n%s", pattern, strings.TrimSpace(string(out)))}
@@ -227,7 +227,7 @@ func execKillProcess(ctx context.Context, params map[string]string, dryRun bool)
 	log.Printf("runbook: kill_process: pattern=%q", pattern)
 	out, err := exec.CommandContext(actionCtx, "pkill", "-f", pattern).CombinedOutput()
 	if err != nil {
-		// pkill exit 1 = žádné procesy nenalezeny (ne chyba spuštění)
+		// pkill exit 1 = no processes found (not a startup error)
 		exitErr, ok := err.(*exec.ExitError)
 		if ok && exitErr.ExitCode() == 1 {
 			return Result{Success: true, Output: fmt.Sprintf("no processes matching %q found", pattern)}
@@ -237,21 +237,21 @@ func execKillProcess(ctx context.Context, params map[string]string, dryRun bool)
 	return Result{Success: true, Output: string(out)}
 }
 
-// execApprovedScript spustí skript z /etc/sencai-agent/scripts/.
-// Skript musí existovat jako absolutní cesta v approvedScriptDir.
+// execApprovedScript runs a script from /etc/sencai-agent/scripts/.
+// The script must exist as an absolute path within approvedScriptDir.
 func execApprovedScript(ctx context.Context, params map[string]string, dryRun bool) Result {
 	script := strings.TrimSpace(params["script"])
 	if script == "" {
 		return Result{Success: false, Error: "params.script is required"}
 	}
-	// Skript musí být absolutní cesta v approvedScriptDir.
+	// The script must be an absolute path within approvedScriptDir.
 	if !strings.HasPrefix(script, approvedScriptDir) {
 		return Result{
 			Success: false,
 			Error:   fmt.Sprintf("script %q is not in approved directory %s", script, approvedScriptDir),
 		}
 	}
-	// Ochrana proti path traversal.
+	// Protection against path traversal.
 	if strings.Contains(script, "..") {
 		return Result{Success: false, Error: fmt.Sprintf("unsafe script path: %q", script)}
 	}
@@ -271,8 +271,8 @@ func execApprovedScript(ctx context.Context, params map[string]string, dryRun bo
 	return Result{Success: true, Output: string(out)}
 }
 
-// isSafeServiceName vrátí true pokud název služby obsahuje pouze bezpečné znaky.
-// Povoleno: [a-zA-Z0-9._@-] (dle systemd naming convention).
+// isSafeServiceName returns true if the service name contains only safe characters.
+// Allowed: [a-zA-Z0-9._@-] (per systemd naming convention).
 func isSafeServiceName(name string) bool {
 	if name == "" {
 		return false

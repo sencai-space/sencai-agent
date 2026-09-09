@@ -16,7 +16,7 @@ import (
 
 var statusCmd = &cobra.Command{
 	Use:   "status",
-	Short: "Zobrazí stav agenta — konfiguraci, platnost certifikátu a dostupnost gateway",
+	Short: "Displays the agent's status — configuration, certificate validity, and gateway reachability",
 	RunE:  runStatus,
 }
 
@@ -35,16 +35,16 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Printf("cert_path:     %s\n", cfg.CertPath)
 
-	// Existence a platnost certifikátu.
+	// Certificate existence and validity.
 	printCertStatus(cfg.CertPath)
 
-	// Rychlý TCP/TLS dial pro zjištění dostupnosti gateway (bez WS handshake).
+	// Quick TCP/TLS dial to determine gateway reachability (without a WS handshake).
 	printReachability(cfg.GatewayURL)
 
 	return nil
 }
 
-// printCertStatus vypíše, zda certifikát existuje a jeho NotAfter (expiraci).
+// printCertStatus prints whether the certificate exists and its NotAfter (expiry).
 func printCertStatus(path string) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -78,7 +78,7 @@ func printCertStatus(path string) {
 	fmt.Printf("cert_expiry:   %s%s\n", crt.NotAfter.UTC().Format(time.RFC3339), status)
 }
 
-// printReachability provede TCP dial na host:port odvozený z gateway URL.
+// printReachability performs a TCP dial to the host:port derived from the gateway URL.
 func printReachability(gateway string) {
 	addr, err := hostPort(gateway)
 	if err != nil {
@@ -95,7 +95,7 @@ func printReachability(gateway string) {
 	fmt.Printf("reachable:     yes (%s)\n", addr)
 }
 
-// hostPort odvodí "host:port" z gateway URL; doplní výchozí port podle schématu.
+// hostPort derives "host:port" from the gateway URL; fills in the default port based on the scheme.
 func hostPort(gateway string) (string, error) {
 	u, err := url.Parse(gateway)
 	if err != nil {

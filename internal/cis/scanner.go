@@ -1,5 +1,5 @@
-// Package cis implementuje Lynis CIS hardening scan.
-// Lynis musí být nainstalován na hostiteli (obvykle: apt install lynis).
+// Package cis implements the Lynis CIS hardening scan.
+// Lynis must be installed on the host (usually: apt install lynis).
 package cis
 
 import (
@@ -12,9 +12,9 @@ import (
 	"strings"
 )
 
-// ScanResult obsahuje výsledky Lynis scanu.
+// ScanResult contains the results of a Lynis scan.
 type ScanResult struct {
-	HardeningScore  int       `json:"hardening_score"` // 0-100 (z Lynis: "Hardening index : X")
+	HardeningScore  int       `json:"hardening_score"` // 0-100 (from Lynis: "Hardening index : X")
 	TotalTests      int       `json:"total_tests"`
 	WarningCount    int       `json:"warning_count"`
 	SuggestionCount int       `json:"suggestion_count"`
@@ -23,32 +23,32 @@ type ScanResult struct {
 	Error           string    `json:"error,omitempty"`
 }
 
-// Finding je jedno Lynis varování nebo doporučení.
+// Finding is a single Lynis warning or suggestion.
 type Finding struct {
-	ID      string `json:"id"` // Lynis test ID (např. SSH-7408)
+	ID      string `json:"id"` // Lynis test ID (e.g. SSH-7408)
 	Message string `json:"message"`
 }
 
-// Run spustí Lynis audit a vrátí výsledky.
-// Pokud Lynis není nainstalován, vrátí prázdný výsledek bez chyby.
+// Run runs a Lynis audit and returns the results.
+// If Lynis is not installed, it returns an empty result without an error.
 func Run(ctx context.Context) ScanResult {
-	// Ověř, jestli je Lynis dostupný.
+	// Check whether Lynis is available.
 	if _, err := exec.LookPath("lynis"); err != nil {
 		return ScanResult{Error: "lynis not installed"}
 	}
 
 	cmd := exec.CommandContext(ctx,
 		"lynis", "audit", "system",
-		"--quiet",     // žádný interaktivní výstup
-		"--no-log",    // záznamy jen na stdout
-		"--no-colors", // bez ANSI kódů
-		"--cronjob",   // neinteraktivní mód
+		"--quiet",     // no interactive output
+		"--no-log",    // records to stdout only
+		"--no-colors", // no ANSI codes
+		"--cronjob",   // non-interactive mode
 	)
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		// Lynis vrací nenulový exit kód při nalezení varování — to není chyba.
-		// Skutečnou chybu poznáme podle prázdného výstupu.
+		// Lynis returns a non-zero exit code when it finds warnings — that is not an error.
+		// We recognize a real error by an empty output.
 		if len(out) == 0 {
 			return ScanResult{Error: fmt.Sprintf("lynis failed: %v", err)}
 		}
@@ -59,8 +59,8 @@ func Run(ctx context.Context) ScanResult {
 
 func parseLynisOutput(data []byte) ScanResult {
 	result := ScanResult{}
-	// Sledujeme, jestli jsme vůbec narazili na souhrnné údaje — viz kontrola
-	// na konci funkce (tichá nula je nebezpečnější než hlášená chyba).
+	// We track whether we ever encountered the summary data at all — see the check
+	// at the end of the function (a silent zero is more dangerous than a reported error).
 	var sawScore, sawTests bool
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 
@@ -81,21 +81,21 @@ func parseLynisOutput(data []byte) ScanResult {
 			}
 		}
 
-		// Varování: "! Warning: [SSH-7408] Consider hardening SSH configuration"
+		// Warning: "! Warning: [SSH-7408] Consider hardening SSH configuration"
 		if strings.HasPrefix(line, "!") && strings.Contains(line, "Warning") {
 			f := parseFindings(line)
 			result.Warnings = append(result.Warnings, f)
 			result.WarningCount++
 		}
 
-		// Doporučení: "* Suggestion: [SSH-7408] Consider allowing only specific users..."
+		// Suggestion: "* Suggestion: [SSH-7408] Consider allowing only specific users..."
 		if strings.HasPrefix(line, "*") && strings.Contains(line, "Suggestion") {
 			f := parseFindings(line)
 			result.Suggestions = append(result.Suggestions, f)
 			result.SuggestionCount++
 		}
 
-		// Počet testů: "Tests performed:  208"
+		// Test count: "Tests performed:  208"
 		if strings.HasPrefix(line, "Tests performed") {
 			parts := strings.Split(line, ":")
 			if len(parts) >= 2 {
@@ -107,22 +107,23 @@ func parseLynisOutput(data []byte) ScanResult {
 		}
 	}
 
-	// Když Lynis vůbec nedoběhl, NESMÍME hlásit skóre 0 jako úspěšný scan.
+	// When Lynis did not actually complete, we MUST NOT report a score of 0 as a
+	// successful scan.
 	//
-	// Konkrétní, živě reprodukovaný případ (2026-08-03): Lynis v `--cronjob`
-	// režimu odmítne startovat, pokud po dřívějším přerušeném běhu zůstal PID
-	// soubor ("Quitting, to prevent multiple cron jobs running at the same
-	// time"). Vypíše varování, skončí s nulovým výstupem k parsování — a
-	// parser bez téhle kontroly vrátil `hardening_score=0, tests=0` BEZ chyby.
-	// Skóre 0 je přitom na dashboardu k nerozeznání od "tenhle stroj propadl
-	// ve všech kontrolách", takže tichá nula je horší než hlášená chyba:
-	// operátora navede k závěru, který je přesně opačný než realita.
+	// A concrete, live-reproduced case (2026-08-03): Lynis in `--cronjob`
+	// mode refuses to start if a PID file was left behind by an earlier
+	// interrupted run ("Quitting, to prevent multiple cron jobs running at the same
+	// time"). It prints a warning and exits with an empty output to parse — and
+	// the parser, without this check, returned `hardening_score=0, tests=0` WITHOUT
+	// an error. A score of 0 on the dashboard is indistinguishable from "this host
+	// failed every single check", so a silent zero is worse than a reported error:
+	// it leads the operator to a conclusion that is the exact opposite of reality.
 	//
-	// Stejná situace nastane po každém timeoutu/killu scanu (agent má vlastní
-	// kontextový timeout), takže to není jednorázová anomálie z testování.
+	// The same situation occurs after every scan timeout/kill (the agent has its own
+	// context timeout), so this is not a one-off testing anomaly.
 	if !sawScore && !sawTests {
-		result.Error = "lynis nevrátil souhrn (hardening index ani počet testů) — scan neproběhl; " +
-			"nejčastější příčina je zbylý PID soubor po přerušeném běhu (/var/run/lynis.pid)"
+		result.Error = "lynis did not return a summary (neither hardening index nor test count) — the scan did not complete; " +
+			"the most common cause is a leftover PID file from an interrupted run (/var/run/lynis.pid)"
 		result.HardeningScore = 0
 		result.TotalTests = 0
 	}
@@ -131,7 +132,7 @@ func parseLynisOutput(data []byte) ScanResult {
 }
 
 func parseFindings(line string) Finding {
-	// Lynis test ID je v hranatých závorkách: [SSH-7408]
+	// The Lynis test ID is in square brackets: [SSH-7408]
 	f := Finding{Message: line}
 	start := strings.Index(line, "[")
 	end := strings.Index(line, "]")

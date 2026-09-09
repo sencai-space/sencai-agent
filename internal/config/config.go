@@ -1,7 +1,7 @@
-// Package config spravuje perzistenci konfigurace agenta na disku.
+// Package config manages persistence of the agent's configuration on disk.
 //
-// Konfigurace žije v /etc/sencai-agent/config.yaml a obsahuje odkazy na
-// mTLS certifikáty vydané agent-gateway během enrollmentu.
+// The configuration lives in /etc/sencai-agent/config.yaml and contains references to
+// mTLS certificates issued by agent-gateway during enrollment.
 package config
 
 import (
@@ -17,17 +17,17 @@ import (
 )
 
 const (
-	// ConfigDir je kořenový adresář pro konfiguraci a certifikáty agenta.
+	// ConfigDir is the root directory for the agent's configuration and certificates.
 	ConfigDir = "/etc/sencai-agent"
-	// DefaultConfigPath je výchozí umístění konfiguračního souboru.
+	// DefaultConfigPath is the default location of the configuration file.
 	DefaultConfigPath = "/etc/sencai-agent/config.yaml"
-	// defaultDockerSocketPath je výchozí cesta k Docker Engine API unix
-	// socketu, použitá pokud DockerSocketPath v configu není nastavená
-	// (Modul B, FLEET.B.02).
+	// defaultDockerSocketPath is the default path to the Docker Engine API unix
+	// socket, used if DockerSocketPath is not set in the config
+	// (Module B, FLEET.B.02).
 	defaultDockerSocketPath = "/var/run/docker.sock"
 )
 
-// Config je perzistovaný stav agenta po enrollmentu.
+// Config is the agent's persisted state after enrollment.
 type Config struct {
 	GatewayURL   string   `yaml:"gateway_url"`
 	AgentID      string   `yaml:"agent_id"`
@@ -36,30 +36,30 @@ type Config struct {
 	CACertPath   string   `yaml:"ca_cert_path"`
 	Capabilities []string `yaml:"capabilities"`
 
-	// Log shipping konfigurace (F2.AGT.03)
+	// Log shipping configuration (F2.AGT.03)
 	LogShippingEnabled bool     `yaml:"log_shipping_enabled"`
 	LokiURL            string   `yaml:"loki_url"`
 	LogFilePatterns    []string `yaml:"log_file_patterns"`
 	OrgID              string   `yaml:"org_id"`
 
-	// DockerSocketPath je cesta k Docker Engine API unix socketu použitá
-	// při BOM sběru (internal/inventory.CollectDocker). Prázdná hodnota
-	// znamená default "/var/run/docker.sock" — viz Load() níže.
+	// DockerSocketPath is the path to the Docker Engine API unix socket used
+	// during BOM collection (internal/inventory.CollectDocker). An empty value
+	// means the default "/var/run/docker.sock" — see Load() below.
 	DockerSocketPath string `yaml:"docker_socket_path"`
 
-	// Probes je aktuální sada operátorem definovaných custom probe, doručená
-	// server-push zprávou "probes_update" a persistovaná stejně jako
-	// Capabilities (Modul B, FLEET.B.05/B.06). Každý prvek je znovu ověřen
-	// proti internal/probe.AllowedBinaries před uložením — viz
+	// Probes is the current set of operator-defined custom probes, delivered
+	// via the server-push "probes_update" message and persisted the same way as
+	// Capabilities (Module B, FLEET.B.05/B.06). Each element is re-validated
+	// against internal/probe.AllowedBinaries before being stored — see
 	// internal/ws/client.go handleProbesUpdate.
 	Probes []probe.ProbeDefinition `yaml:"probes"`
 }
 
-// Load načte konfiguraci ze zadané cesty.
+// Load reads the configuration from the given path.
 //
-// Pokud soubor neexistuje, vrací (nil, nil) — volající se rozhodne, zda je to
-// fatální (např. `start` to vyžaduje, `enroll` ne). Chybu vrací jen při
-// problému se čtením nebo při poškozeném YAML.
+// If the file does not exist, it returns (nil, nil) — the caller decides whether
+// that is fatal (e.g. `start` requires it, `enroll` does not). It returns an error
+// only for a read problem or malformed YAML.
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -73,7 +73,7 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, &c); err != nil {
 		return nil, fmt.Errorf("parse config %q: %w", path, err)
 	}
-	// Výchozí vzory souborů pro log shipping pokud nejsou nakonfigurované.
+	// Default file patterns for log shipping if none are configured.
 	if len(c.LogFilePatterns) == 0 {
 		c.LogFilePatterns = []string{
 			"/var/log/syslog",
@@ -87,8 +87,8 @@ func Load(path string) (*Config, error) {
 	return &c, nil
 }
 
-// Save zapíše konfiguraci na disk. Adresář vytvoří s právy 0700,
-// soubor zapíše s právy 0600 (obsahuje cesty k citlivým klíčům).
+// Save writes the configuration to disk. It creates the directory with permissions 0700,
+// and writes the file with permissions 0600 (it contains paths to sensitive keys).
 func Save(path string, c *Config) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -106,7 +106,7 @@ func Save(path string, c *Config) error {
 	return nil
 }
 
-// DataDir vrací adresář, který revoke maže (konfigurace + certifikáty).
+// DataDir returns the directory that revoke deletes (configuration + certificates).
 func DataDir() string {
 	return ConfigDir
 }

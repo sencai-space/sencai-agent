@@ -1,5 +1,5 @@
-// Package patch implementuje skenování dostupných OS aktualizací a jejich instalaci.
-// Capability 'patch_management:apply' musí být v cfg.Capabilities, jinak se instalace odmítne.
+// Package patch implements scanning for available OS updates and installing them.
+// The 'patch_management:apply' capability must be in cfg.Capabilities, otherwise the installation is refused.
 package patch
 
 import (
@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// PackageInfo popisuje dostupnou aktualizaci.
+// PackageInfo describes an available update.
 type PackageInfo struct {
 	Name           string `json:"name"`
 	CurrentVersion string `json:"current_version"`
@@ -22,7 +22,7 @@ type PackageInfo struct {
 	Severity       string `json:"severity"` // security/bugfix/unknown
 }
 
-// ScanResult je výsledek skenování dostupných aktualizací.
+// ScanResult is the result of scanning for available updates.
 type ScanResult struct {
 	ScannedAt  time.Time     `json:"scanned_at"`
 	Packages   []PackageInfo `json:"packages"`
@@ -30,7 +30,7 @@ type ScanResult struct {
 	Error      string        `json:"error,omitempty"`
 }
 
-// Scan zjistí dostupné aktualizace. Neinstaluje nic.
+// Scan discovers available updates. It does not install anything.
 func Scan(ctx context.Context) ScanResult {
 	res := ScanResult{ScannedAt: time.Now()}
 	if runtime.GOOS != "linux" {
@@ -38,7 +38,7 @@ func Scan(ctx context.Context) ScanResult {
 		return res
 	}
 
-	// Detekuj package manager
+	// Detect the package manager
 	if _, err := exec.LookPath("apt-get"); err == nil {
 		res.PackageMgr = "apt"
 		res.Packages, res.Error = scanApt(ctx)

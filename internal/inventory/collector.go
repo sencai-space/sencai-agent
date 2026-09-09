@@ -1,4 +1,4 @@
-// Package inventory sbírá seznam nainstalovaného softwaru a detekuje EOL.
+// Package inventory collects the list of installed software and detects EOL.
 package inventory
 
 import (

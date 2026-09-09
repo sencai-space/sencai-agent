@@ -1,7 +1,7 @@
 // Sencai Agent — lightweight host agent.
 //
-// Zapouzdřuje životní cyklus: enroll → heartbeat → capability/revoke
-// přes WebSocket-over-TLS (mTLS klientský certifikát) proti agent-gateway.
+// Wraps the lifecycle: enroll → heartbeat → capability/revoke
+// over WebSocket-over-TLS (mTLS client certificate) against agent-gateway.
 package main
 
 import (

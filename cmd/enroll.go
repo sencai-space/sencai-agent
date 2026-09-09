@@ -30,27 +30,27 @@ var (
 
 var enrollCmd = &cobra.Command{
 	Use:   "enroll",
-	Short: "Zaregistruje agenta u agent-gateway a uloží vydané mTLS certifikáty",
-	Long:  "Vymění enrollment token za mTLS klientský certifikát a uloží konfiguraci do /etc/sencai-agent/.",
+	Short: "Enrolls the agent with agent-gateway and stores the issued mTLS certificates",
+	Long:  "Exchanges the enrollment token for an mTLS client certificate and stores the configuration in /etc/sencai-agent/.",
 	RunE:  runEnroll,
 }
 
 func init() {
-	enrollCmd.Flags().StringVar(&enrollGateway, "gateway", "", "URL agent-gateway (např. https://agent-gateway:4400)")
-	enrollCmd.Flags().StringVar(&enrollToken, "token", "", "jednorázový enrollment token")
+	enrollCmd.Flags().StringVar(&enrollGateway, "gateway", "", "agent-gateway URL (e.g. https://agent-gateway:4400)")
+	enrollCmd.Flags().StringVar(&enrollToken, "token", "", "one-time enrollment token")
 	enrollCmd.Flags().StringVar(&enrollGatewayFingerprint, "gateway-fingerprint", "",
-		"očekávaný SHA-256 fingerprint TLS certifikátu gateway (hex, s ':' nebo bez), předaný mimo tento kanál "+
-			"(operátorem spolu s enrollment tokenem) — pinuje TOFU spojení proti MITM")
+		"expected SHA-256 fingerprint of the gateway's TLS certificate (hex, with or without ':'), passed out of band "+
+			"(by the operator together with the enrollment token) — pins the TOFU connection against MITM")
 	enrollCmd.Flags().BoolVar(&enrollInsecureTOFU, "insecure-tofu", false,
-		"povolí trust-on-first-use BEZ ověření fingerprintu gateway certifikátu (NEBEZPEČNÉ — zranitelné vůči "+
-			"MITM během enrollmentu); vyžadováno, pokud není zadán --gateway-fingerprint")
+		"allows trust-on-first-use WITHOUT verifying the gateway certificate's fingerprint (DANGEROUS — vulnerable to "+
+			"MITM during enrollment); required if --gateway-fingerprint is not provided")
 	_ = enrollCmd.MarkFlagRequired("gateway")
 	_ = enrollCmd.MarkFlagRequired("token")
 }
 
-// normalizeFingerprint sjednotí zápis SHA-256 fingerprintu na prostý
-// lowercase hex bez oddělovačů — přijímá "sha256:AA:BB:...", "aa:bb:...",
-// i souvislý hex.
+// normalizeFingerprint normalizes the SHA-256 fingerprint's notation to plain
+// lowercase hex without separators — it accepts "sha256:AA:BB:...", "aa:bb:...",
+// and contiguous hex as well.
 func normalizeFingerprint(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	s = strings.TrimPrefix(s, "sha256:")
@@ -58,7 +58,7 @@ func normalizeFingerprint(raw string) string {
 	return s
 }
 
-// enrollRequest je tělo POST /enroll.
+// enrollRequest is the body of POST /enroll.
 type enrollRequest struct {
 	EnrollmentToken string `json:"enrollment_token"`
 	Hostname        string `json:"hostname"`
@@ -67,7 +67,7 @@ type enrollRequest struct {
 	Version         string `json:"version"`
 }
 
-// enrollResponse je odpověď gateway s vydanými certifikáty.
+// enrollResponse is the gateway's response with the issued certificates.
 type enrollResponse struct {
 	AgentID      string   `json:"agent_id"`
 	Cert         string   `json:"cert"`
@@ -96,19 +96,19 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 
 	endpoint := strings.TrimRight(enrollGateway, "/") + "/enroll"
 
-	// Trust-on-first-use (TOFU): gateway při prvním kontaktu používá
-	// self-signed server certifikát, takže standardní ověření proti systémovým
-	// CA nemá s čím porovnat. To ale neznamená bezpodmínečné InsecureSkipVerify
-	// bez náhrady — MITM v tomto okně by ukradl enrollment token a/nebo
-	// podstrčil vlastní CA, které by agent důvěřoval po zbytek životnosti
-	// (viz ca_cert v odpovědi + internal/ws/client.go RootCAs).
+	// Trust-on-first-use (TOFU): on first contact the gateway uses a
+	// self-signed server certificate, so standard verification against the system
+	// CAs has nothing to compare against. That does not mean unconditional InsecureSkipVerify
+	// without a replacement, though — an MITM in this window could steal the enrollment token and/or
+	// substitute its own CA, which the agent would then trust for the rest of its
+	// lifetime (see ca_cert in the response + internal/ws/client.go RootCAs).
 	//
-	// Proto vyžadujeme jedno z:
-	//   --gateway-fingerprint  pinuje spojení na očekávaný SHA-256 fingerprint
-	//                          certifikátu gateway (preferováno — fingerprint
-	//                          předá operátor mimo tento kanál spolu s tokenem)
-	//   --insecure-tofu        explicitní opt-in do neověřeného TOFU, pokud
-	//                          fingerprint není k dispozici
+	// We therefore require one of:
+	//   --gateway-fingerprint  pins the connection to the expected SHA-256 fingerprint
+	//                          of the gateway certificate (preferred — the fingerprint
+	//                          is passed by the operator out of band together with the token)
+	//   --insecure-tofu        an explicit opt-in to unverified TOFU, if the
+	//                          fingerprint is not available
 	expectedFingerprint := normalizeFingerprint(enrollGatewayFingerprint)
 	if expectedFingerprint != "" {
 		if len(expectedFingerprint) != sha256.Size*2 {
@@ -179,7 +179,7 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("enroll response missing required fields (agent_id/cert/key)")
 	}
 
-	// Zápis certifikátů do /etc/sencai-agent/certs (0700).
+	// Write certificates to /etc/sencai-agent/certs (0700).
 	certsDir := filepath.Join(config.ConfigDir, "certs")
 	if err := os.MkdirAll(certsDir, 0o700); err != nil {
 		return fmt.Errorf("create certs dir %q: %w", certsDir, err)
@@ -189,7 +189,7 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 	keyPath := filepath.Join(certsDir, "key.pem")
 	caPath := filepath.Join(certsDir, "ca.pem")
 
-	// Klíč 0600, certifikáty 0644 (veřejné, ale držíme je v 0700 adresáři).
+	// Key 0600, certificates 0644 (public, but we keep them in a 0700 directory).
 	if err := os.WriteFile(certPath, []byte(er.Cert), 0o644); err != nil {
 		return fmt.Errorf("write cert: %w", err)
 	}

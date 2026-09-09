@@ -20,8 +20,8 @@ import (
 
 var startCmd = &cobra.Command{
 	Use:   "start",
-	Short: "Spustí agenta — připojí se ke gateway, odesílá heartbeaty a obsluhuje příkazy",
-	Long:  "Naváže perzistentní WSS+mTLS spojení s agent-gateway. Heartbeat každých 30s; při výpadku reconnect s exponenciálním backoffem.",
+	Short: "Starts the agent — connects to the gateway, sends heartbeats, and handles commands",
+	Long:  "Establishes a persistent WSS+mTLS connection to agent-gateway. Heartbeat every 30s; reconnects with exponential backoff on outage.",
 	RunE:  runStart,
 }
 
@@ -30,8 +30,8 @@ func runStart(cmd *cobra.Command, args []string) error {
 		return errors.New("not enrolled; run 'sencai-agent enroll' first")
 	}
 
-	// Signál SIGINT/SIGTERM zruší kontext → čisté ukončení smyčky
-	// (Ctrl-C nebo systemctl stop).
+	// SIGINT/SIGTERM cancels the context → clean shutdown of the loop
+	// (Ctrl-C or systemctl stop).
 	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -39,7 +39,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 
 	client := ws.New(cfg, AgentVersion)
 
-	// Patch-scan goroutina: skenuje dostupné aktualizace jednou za 24 h.
+	// Patch-scan goroutine: scans for available updates once every 24h.
 	go func() {
 		ticker := time.NewTicker(24 * time.Hour)
 		defer ticker.Stop()
@@ -65,7 +65,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 		}
 	}()
 
-	// Inventory goroutina: sbírá seznam SW jednou za 24 h.
+	// Inventory goroutine: collects the software list once every 24h.
 	go func() {
 		ticker := time.NewTicker(24 * time.Hour)
 		defer ticker.Stop()
@@ -95,15 +95,15 @@ func runStart(cmd *cobra.Command, args []string) error {
 		}
 	}()
 
-	// Log shipping goroutina: odesílá logy do Loki každých 5 minut.
-	// Spustí se pouze pokud je nakonfigurováno LokiURL; cfg.LogShippingEnabled
-	// a log_shipping:system/log_shipping:app capabilities gatují každý
-	// jednotlivý cyklus (viz internal/logshipper.shipOnce) — cfg se předává
-	// jako sdílený ukazatel, takže capabilities_update doručený za běhu
-	// (internal/ws) se projeví na dalším cyklu bez restartu agenta.
+	// Log shipping goroutine: ships logs to Loki every 5 minutes.
+	// Runs only if LokiURL is configured; cfg.LogShippingEnabled
+	// and the log_shipping:system/log_shipping:app capabilities gate every
+	// single cycle (see internal/logshipper.shipOnce) — cfg is passed as a
+	// shared pointer, so a capabilities_update delivered at runtime
+	// (internal/ws) takes effect on the next cycle without restarting the agent.
 	go logshipper.RunShipper(ctx, cfg)
 
-	// CIS scan goroutina: Lynis hardening audit jednou za 24 h.
+	// CIS scan goroutine: Lynis hardening audit once every 24h.
 	go func() {
 		if _, err := exec.LookPath("lynis"); err != nil {
 			log.Println("cis: lynis not installed, skipping CIS scans")
@@ -111,7 +111,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 		}
 		ticker := time.NewTicker(24 * time.Hour)
 		defer ticker.Stop()
-		// Initial scan after 15 min (dáme prostor patch+inventory scanům)
+		// Initial scan after 15 min (give the patch+inventory scans a head start)
 		select {
 		case <-ctx.Done():
 			return
@@ -134,14 +134,14 @@ func runStart(cmd *cobra.Command, args []string) error {
 		}
 	}()
 
-	// Custom-probe goroutina: spouští operátorem definované probe (Modul B,
-	// FLEET.B.06) na jejich vlastních, per-probe intervalech. Na rozdíl od
-	// patch/inventory/CIS scanů výše, které mají vlastní 24h tikery a
-	// odesílání gatují až na konci, tady RunDueProbes samo rozhoduje CO
-	// spustit (podle capability "probe" a per-probe interval_minutes) —
-	// tenhle tiker jen říká "zkontroluj, jestli je něco splatné" v hrubším
-	// společném kroku (1 min), viz RunDueProbes/selectDueProbes doc comment
-	// v internal/ws/client.go pro přesné odůvodnění.
+	// Custom-probe goroutine: runs operator-defined probes (Module B,
+	// FLEET.B.06) on their own, per-probe intervals. Unlike the
+	// patch/inventory/CIS scans above, which have their own 24h tickers and
+	// gate only the sending at the end, here RunDueProbes itself decides WHAT
+	// to run (based on the "probe" capability and the per-probe interval_minutes) —
+	// this ticker just says "check whether anything is due" on a coarser
+	// shared step (1 min); see the RunDueProbes/selectDueProbes doc comment
+	// in internal/ws/client.go for the exact rationale.
 	go func() {
 		ticker := time.NewTicker(1 * time.Minute)
 		defer ticker.Stop()
@@ -156,8 +156,8 @@ func runStart(cmd *cobra.Command, args []string) error {
 	}()
 
 	if err := client.Run(ctx); err != nil {
-		// context.Canceled je čisté ukončení; Run ho převádí na nil, takže
-		// sem se dostane jen skutečná chyba.
+		// context.Canceled is a clean shutdown; Run converts it to nil, so
+		// only a real error reaches here.
 		if errors.Is(err, context.Canceled) {
 			return nil
 		}

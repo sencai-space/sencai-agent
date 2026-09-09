@@ -305,7 +305,7 @@ func TestRun_PersistedIdentitySkipsRegistration(t *testing.T) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/register"):
 			// Must never be hit — a valid persisted identity means Run
-			// skips registration entirely (see CLAUDE.md "Hotovo znamená").
+			// skips registration entirely (see CLAUDE.md's note on what "done" means).
 			atomic.AddInt32(&registerCalls, 1)
 			t.Errorf("unexpected call to /register — a valid persisted identity was available and should have been reused")
 			w.WriteHeader(http.StatusInternalServerError)

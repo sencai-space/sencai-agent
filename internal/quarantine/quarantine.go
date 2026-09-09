@@ -29,7 +29,7 @@
 //   - Both SetQuarantine and ReleaseQuarantine run `iptables` directly (no
 //     `sudo` wrapper — unlike agent-gateway's copy, sencai-agent's systemd
 //     unit already runs the whole process as root with CAP_NET_ADMIN, see
-//     systemd/sencai-agent.service and this repo's CLAUDE.md "Běh jako
+//     systemd/sencai-agent.service and this repo's CLAUDE.md "Runs as
 //     root"). If iptables is missing or the invocation fails (including
 //     permission errors, e.g. if the process is ever run as non-root), the
 //     error is returned to the caller — never silently swallowed into a

@@ -59,7 +59,7 @@ var ReRegistrationCooldown = 5 * time.Minute
 // registerWithBackoff retries Register with capped exponential backoff
 // (1s → 60s doubling by default, mirroring sencai-agent's own WS
 // reconnect backoff convention documented in this repo's CLAUDE.md) — the
-// backend "nemusí být hned nahoře" at DaemonSet startup, so a transient
+// backend "doesn't have to be up right away" at DaemonSet startup, so a transient
 // network error or 5xx is worth retrying indefinitely. A *RegisterError
 // whose Permanent() is true (4xx — the registration token/cluster name is
 // rejected as-is) is never retried: no amount of waiting fixes a bad

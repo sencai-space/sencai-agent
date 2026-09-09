@@ -1,7 +1,7 @@
-// Package pushgateway odesílá snímky hostitelských metrik do Prometheus Pushgateway.
+// Package pushgateway sends host metric snapshots to the Prometheus Pushgateway.
 //
-// Integrace je volitelná — aktivuje se pouze tehdy, když je SENCAI_PUSHGATEWAY_URL
-// nastavena. Chyby odesílání jsou logovány, ale nikdy nezastaví heartbeat smyčku.
+// The integration is optional — it activates only when SENCAI_PUSHGATEWAY_URL
+// is set. Send errors are logged but never stop the heartbeat loop.
 package pushgateway
 
 import (
@@ -16,13 +16,13 @@ import (
 	"github.com/sencai/sencai-agent/internal/metrics"
 )
 
-// URL vrací URL Pushgateway z proměnné prostředí SENCAI_PUSHGATEWAY_URL.
-// Prázdný řetězec znamená, že integrace je vypnuta.
+// URL returns the Pushgateway URL from the SENCAI_PUSHGATEWAY_URL environment
+// variable. An empty string means the integration is disabled.
 func URL() string {
 	return os.Getenv("SENCAI_PUSHGATEWAY_URL")
 }
 
-// Client odesílá snímky hostitelských metrik do Prometheus Pushgateway.
+// Client sends host metric snapshots to the Prometheus Pushgateway.
 type Client struct {
 	pusher *push.Pusher
 	cpu    prometheus.Gauge
@@ -30,9 +30,9 @@ type Client struct {
 	disk   prometheus.Gauge
 }
 
-// New vytvoří klienta Pushgateway.
-// gatewayURL je základní URL Pushgateway (např. "http://pushgateway:9091").
-// agentID je UUID agenta — použito jako Prometheus label `instance`.
+// New creates a Pushgateway client.
+// gatewayURL is the Pushgateway's base URL (e.g. "http://pushgateway:9091").
+// agentID is the agent's UUID — used as the Prometheus label `instance`.
 func New(gatewayURL, agentID string) *Client {
 	reg := prometheus.NewRegistry()
 
@@ -64,9 +64,9 @@ func New(gatewayURL, agentID string) *Client {
 	}
 }
 
-// Push odešle snímek metrik do Pushgateway.
-// Chyby jsou logovány jako varování; metoda nikdy nevrací chybu,
-// aby nemohla zablokovat heartbeat smyčku.
+// Push sends a metrics snapshot to the Pushgateway.
+// Errors are logged as warnings; the method never returns an error,
+// so it can never block the heartbeat loop.
 func (c *Client) Push(s metrics.Sample) {
 	c.cpu.Set(s.CPUPercent)
 	c.mem.Set(float64(s.MemoryUsedBytes))

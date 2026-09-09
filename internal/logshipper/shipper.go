@@ -1,5 +1,5 @@
-// Package logshipper sbírá logy z journald a souborů a odesílá je do Loki.
-// Logy jsou před odesláním prochozeny PII redakcí.
+// Package logshipper collects logs from journald and files and ships them to Loki.
+// Logs are passed through PII redaction before being sent.
 package logshipper
 
 import (
@@ -20,7 +20,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/config"
 )
 
-// piiPatterns obsahuje regulární výrazy pro redakci citlivých dat.
+// piiPatterns contains the regular expressions used to redact sensitive data.
 var piiPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`), // email
 	regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`),                          // IPv4
@@ -29,7 +29,7 @@ var piiPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\b\d{16}\b`),                                           // credit card (16-digit)
 }
 
-// RedactPII nahradí všechny výskyty citlivých dat v textu zástupným řetězcem.
+// RedactPII replaces every occurrence of sensitive data in the text with a placeholder string.
 func RedactPII(text string) string {
 	for _, p := range piiPatterns {
 		text = p.ReplaceAllString(text, "[REDACTED]")
@@ -37,19 +37,19 @@ func RedactPII(text string) string {
 	return text
 }
 
-// LogEntry je jeden řádek logu připravený pro Loki.
+// LogEntry is a single log line prepared for Loki.
 type LogEntry struct {
 	Timestamp int64 // Unix nanoseconds
 	Line      string
 }
 
-// CollectJournal sbírá logy z systemd journalu za poslední N minut.
+// CollectJournal collects logs from the systemd journal for the last N minutes.
 func CollectJournal(ctx context.Context, since time.Duration) ([]LogEntry, error) {
 	sinceStr := fmt.Sprintf("-%ds", int(since.Seconds()))
 	cmd := exec.CommandContext(ctx, "journalctl", "--no-pager", "--output=short-iso", "--since="+sinceStr)
 	out, err := cmd.Output()
 	if err != nil {
-		// journalctl nenalezeno nebo žádné záznamy — nejedná se o chybu
+		// journalctl not found or no entries — this is not an error
 		if strings.Contains(err.Error(), "executable file not found") {
 			return nil, nil
 		}
@@ -58,7 +58,7 @@ func CollectJournal(ctx context.Context, since time.Duration) ([]LogEntry, error
 	return parseLines(out), nil
 }
 
-// CollectFiles sbírá logy ze souborů odpovídajících vzorům (glob).
+// CollectFiles collects logs from files matching the patterns (glob).
 func CollectFiles(ctx context.Context, patterns []string, lastRun time.Time) ([]LogEntry, error) {
 	var entries []LogEntry
 	for _, pattern := range patterns {
@@ -109,21 +109,21 @@ func parseLines(data []byte) []LogEntry {
 	return entries
 }
 
-// PushToLoki odešle záznamy do Loki HTTP API.
-// Používá Loki push API: POST /loki/api/v1/push
+// PushToLoki sends the entries to the Loki HTTP API.
+// Uses the Loki push API: POST /loki/api/v1/push
 func PushToLoki(ctx context.Context, lokiURL, agentID, orgID string, entries []LogEntry) error {
 	if len(entries) == 0 {
 		return nil
 	}
 
-	// Redakce PII před odesláním.
+	// PII redaction before sending.
 	values := make([][]string, 0, len(entries))
 	for _, e := range entries {
 		line := RedactPII(e.Line)
 		values = append(values, []string{fmt.Sprintf("%d", e.Timestamp), line})
 	}
 
-	// Loki push formát.
+	// Loki push format.
 	payload := map[string]any{
 		"streams": []map[string]any{
 			{
@@ -165,7 +165,7 @@ func PushToLoki(ctx context.Context, lokiURL, agentID, orgID string, entries []L
 	return nil
 }
 
-// DefaultFilePatterns vrací výchozí vzory souborů pro sběr logů.
+// DefaultFilePatterns returns the default file patterns for log collection.
 func DefaultFilePatterns() []string {
 	return []string{
 		"/var/log/syslog",
@@ -174,11 +174,11 @@ func DefaultFilePatterns() []string {
 	}
 }
 
-// hasCapability vrátí true, pokud caps obsahuje item (přesná shoda).
-// Malý lokální duplikát internal/ws's stejnojmenné funkce — log shipping
-// nepotřebuje sdílet balíček s WS klientem jen kvůli jedné porovnávací
-// funkci, viz shipOnce's doc comment níže pro důvod, proč tenhle balíček
-// vůbec capabilities kontroluje.
+// hasCapability returns true if caps contains item (exact match).
+// A small local duplicate of internal/ws's function of the same name — log shipping
+// doesn't need to share a package with the WS client just for one comparison
+// function; see shipOnce's doc comment below for why this package
+// checks capabilities at all.
 func hasCapability(caps []string, item string) bool {
 	for _, c := range caps {
 		if c == item {
@@ -188,22 +188,22 @@ func hasCapability(caps []string, item string) bool {
 	return false
 }
 
-// shipOnce provede jeden cyklus sběru+odeslání logů. Vytčeno z RunShipper's
-// smyčky (stejné zdůvodnění jako selectDueProbes v internal/ws/client.go) —
-// aby šlo capability/enabled gating ověřit testy přímo, bez čekání na
-// 5-minutový tiker RunShipper. Vrací nový lastRun timestamp, který volající
-// smyčka předá do dalšího volání.
+// shipOnce performs a single collect+send cycle for logs. Extracted from RunShipper's
+// loop (same rationale as selectDueProbes in internal/ws/client.go) —
+// so the capability/enabled gating can be verified directly by tests, without waiting for
+// RunShipper's 5-minute ticker. Returns the new lastRun timestamp, which the calling
+// loop passes into the next call.
 //
-// Gating (F6.FLEET.01 — dřív capability.LogShippingEnabled i
-// log_shipping:system/log_shipping:app ve whitelistu existovaly, ale nic je
-// nekontrolovalo):
-//   - cfg.LogShippingEnabled musí být true (AND s neprázdným LokiURL, které
-//     RunShipper už kontroluje před vstupem do smyčky) — explicitní opt-in,
-//     stejná deny-by-default disciplína jako zbytek agenta.
-//   - "log_shipping:system" gatuje sběr z journald (CollectJournal).
-//   - "log_shipping:app" gatuje sběr ze souborů (CollectFiles) —
-//     nezávisle na system capabilitě, symetricky k tomu, jak
-//     "quarantine:isolate"/"quarantine:release" negrantují jedna druhou.
+// Gating (F6.FLEET.01 — capability.LogShippingEnabled and
+// log_shipping:system/log_shipping:app previously existed in the whitelist, but nothing
+// checked them):
+//   - cfg.LogShippingEnabled must be true (ANDed with a non-empty LokiURL, which
+//     RunShipper already checks before entering the loop) — an explicit opt-in,
+//     the same deny-by-default discipline as the rest of the agent.
+//   - "log_shipping:system" gates collection from journald (CollectJournal).
+//   - "log_shipping:app" gates collection from files (CollectFiles) —
+//     independently of the system capability, symmetric to how
+//     "quarantine:isolate"/"quarantine:release" don't grant one another.
 func shipOnce(ctx context.Context, cfg *config.Config, lastRun time.Time) time.Time {
 	if !cfg.LogShippingEnabled {
 		log.Printf("log shipping: log_shipping_enabled is false — skipping this cycle")
@@ -234,14 +234,14 @@ func shipOnce(ctx context.Context, cfg *config.Config, lastRun time.Time) time.T
 	return newLastRun
 }
 
-// RunShipper spouští smyčku odesílání logů — volat jako goroutinu.
-// Vrátí se okamžitě pokud cfg.LokiURL je prázdné — beze změny oproti
-// dřívějšímu chování, LokiURL zůstává tou "je log shipping vůbec
-// nakonfigurovaný" branou. cfg.LogShippingEnabled a
-// log_shipping:system/log_shipping:app capabilities gatují KAŽDÝ cyklus
-// zvlášť (viz shipOnce) — čteny znovu na každé iteraci, takže se
-// capabilities_update doručený za běhu (internal/ws) projeví bez restartu
-// agenta, protože cfg je sdílený ukazatel s ws.Client.
+// RunShipper starts the log shipping loop — call it as a goroutine.
+// Returns immediately if cfg.LokiURL is empty — unchanged from the
+// previous behavior, LokiURL remains the "is log shipping configured at all"
+// gate. cfg.LogShippingEnabled and the log_shipping:system/log_shipping:app
+// capabilities gate EVERY cycle individually (see shipOnce) — read again on
+// every iteration, so a capabilities_update delivered at runtime
+// (internal/ws) takes effect without restarting the agent, because cfg is a
+// shared pointer with ws.Client.
 func RunShipper(ctx context.Context, cfg *config.Config) {
 	if cfg == nil || cfg.LokiURL == "" {
 		return

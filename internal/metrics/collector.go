@@ -1,8 +1,8 @@
-// Package metrics sbírá základní telemetrii hostitele pro heartbeat.
+// Package metrics collects basic host telemetry for the heartbeat.
 //
-// Pro přístup k systémovým metrikám obvykle vyžaduje běh jako root
-// (viz CLAUDE.md). Sběr je odolný vůči částečným chybám — selže-li jeden
-// dílčí dotaz, příslušné pole zůstane nulové a sběr pokračuje.
+// Accessing system metrics usually requires running as root
+// (see CLAUDE.md). Collection is resilient to partial failures — if one
+// sub-query fails, the corresponding field stays zero and collection continues.
 package metrics
 
 import (
@@ -16,7 +16,7 @@ import (
 	"github.com/shirou/gopsutil/v3/mem"
 )
 
-// Sample je jeden snímek telemetrie hostitele.
+// Sample is a single snapshot of host telemetry.
 type Sample struct {
 	CPUPercent      float64
 	MemoryUsedBytes uint64
@@ -24,19 +24,19 @@ type Sample struct {
 	UptimeSeconds   uint64
 }
 
-// Collect sebere snímek metrik.
+// Collect gathers a snapshot of metrics.
 //
-// Vrací chybu jen tehdy, selžou-li všechny dílčí dotazy; jinak vrací
-// částečná data (chybějící pole = 0) a chyby jednotlivých dotazů loguje.
+// It returns an error only if all sub-queries fail; otherwise it returns
+// partial data (missing fields = 0) and logs the errors of individual queries.
 //
-// Pozn.: první volání cpu.Percent po startu procesu může vrátit 0, protože
-// nemá s čím porovnat předchozí vzorek — to je očekávané.
+// Note: the first call to cpu.Percent after the process starts may return 0, because
+// it has no previous sample to compare against — this is expected.
 func Collect() (Sample, error) {
 	var s Sample
 	ok := false
 
-	// CPU: agregát napříč jádry (perCPU=false), interval 0 = neblokující,
-	// počítá vytížení od posledního volání.
+	// CPU: aggregate across cores (perCPU=false), interval 0 = non-blocking,
+	// computes utilisation since the last call.
 	if pcts, err := cpu.Percent(0, false); err != nil {
 		log.Printf("metrics: cpu.Percent failed: %v", err)
 	} else if len(pcts) > 0 {

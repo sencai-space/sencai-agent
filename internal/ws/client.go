@@ -1,8 +1,8 @@
-// Package ws implementuje WebSocket klienta nad TLS s mTLS klientským
-// certifikátem proti agent-gateway.
+// Package ws implements a WebSocket-over-TLS client with an mTLS client
+// certificate against agent-gateway.
 //
-// Životní cyklus: connect → souběžný heartbeat (30s) + read-loop pro
-// server-push zprávy → při výpadku reconnect s exponenciálním backoffem.
+// Lifecycle: connect → concurrent heartbeat (30s) + read-loop for
+// server-push messages → on outage, reconnect with exponential backoff.
 package ws
 
 import (
@@ -42,66 +42,66 @@ const (
 	handshakeTimeout  = 15 * time.Second
 	backoffInitial    = 1 * time.Second
 	backoffMax        = 60 * time.Second
-	// stableThreshold je doba, po kterou musí spojení vydržet, aby se
-	// backoff resetoval na výchozí hodnotu.
+	// stableThreshold is how long a connection must hold up before the
+	// backoff resets to its default value.
 	stableThreshold = 30 * time.Second
 )
 
-// errRevoked je sentinel signalizující, že agent byl odvolán a má čistě skončit.
+// errRevoked is a sentinel signalling that the agent has been revoked and should shut down cleanly.
 var errRevoked = errors.New("agent revoked")
 
-// errUpdateApplied je sentinel signalizující, že self-update úspěšně
-// vyměnil binárku na disku a proces se má čistě ukončit, aby ho systemd's
-// Restart=always (systemd/sencai-agent.service) restartoval do nové
-// binárky. Stejný vzor jako errRevoked výše — internal/ws nikdy nevolá
-// os.Exit přímo (viz Client.Run's doc comment / README Gotchas); jen vrátí
-// sentinel chybu, kterou cmd/start.go zpracuje jako čisté ukončení (exit 0).
+// errUpdateApplied is a sentinel signalling that the self-update successfully
+// replaced the binary on disk and the process should shut down cleanly, so
+// systemd's Restart=always (systemd/sencai-agent.service) restarts it into the new
+// binary. The same pattern as errRevoked above — internal/ws never calls
+// os.Exit directly (see Client.Run's doc comment / README Gotchas); it just returns a
+// sentinel error, which cmd/start.go handles as a clean shutdown (exit 0).
 var errUpdateApplied = errors.New("agent applied self-update, restarting")
 
-// Client je WebSocket klient agenta.
+// Client is the agent's WebSocket client.
 type Client struct {
 	cfg      *config.Config
-	pgClient *pushgateway.Client // nil pokud SENCAI_PUSHGATEWAY_URL není nastavena
+	pgClient *pushgateway.Client // nil if SENCAI_PUSHGATEWAY_URL is not set
 
-	// agentVersion je verze BĚŽÍCÍ binárky (cmd.AgentVersion, injektovaná
-	// přes New() — internal/ws samo o sobě verzi nezná). Používá se jako
-	// "from" hodnota pro update.New()/update_result zprávy v
-	// handleUpdateAvailable; nikdy se needituje za běhu (self-update
-	// restartuje celý proces místo hot-swapu verze v paměti).
+	// agentVersion is the version of the RUNNING binary (cmd.AgentVersion, injected
+	// via New() — internal/ws does not know the version on its own). Used as the
+	// "from" value for update.New()/update_result messages in
+	// handleUpdateAvailable; never edited at runtime (a self-update
+	// restarts the whole process instead of hot-swapping the version in memory).
 	agentVersion string
 
-	mu   sync.Mutex // chrání zápisy do conn (heartbeat vs. control)
+	mu   sync.Mutex // protects writes to conn (heartbeat vs. control)
 	conn *websocket.Conn
 
-	// configPath je cesta, na kterou se cfg persistuje po
-	// capabilities_update/probes_update (config.DefaultConfigPath v
-	// produkci; přepsatelné v testech, aby nezapisovaly do reálného
-	// /etc/sencai-agent). Prázdná hodnota padá zpět na
-	// config.DefaultConfigPath — viz persistConfig.
+	// configPath is the path cfg is persisted to after a
+	// capabilities_update/probes_update (config.DefaultConfigPath in
+	// production; overridable in tests so they don't write to the real
+	// /etc/sencai-agent). An empty value falls back to
+	// config.DefaultConfigPath — see persistConfig.
 	configPath string
 
-	// probesMu chrání cfg.Probes a probeLastRun proti souběžnému přístupu
-	// mezi WS read-loop goroutinou (handleProbesUpdate zapisuje cfg.Probes)
-	// a cmd/start.go's nezávislou probe-scheduler goroutinou, která
-	// RunDueProbes volá na vlastním tikeru — na rozdíl od Capabilities (kde
-	// všechny čtecí místa žijí v téže "rodině" goroutin spouštěných z
-	// readLoop) jde tady o genuinely nový cross-goroutine přístupový vzor,
-	// který si zaslouží explicitní zámek.
+	// probesMu protects cfg.Probes and probeLastRun against concurrent access
+	// between the WS read-loop goroutine (handleProbesUpdate writes cfg.Probes)
+	// and cmd/start.go's independent probe-scheduler goroutine, which
+	// calls RunDueProbes on its own ticker — unlike Capabilities (where
+	// all read sites live in the same "family" of goroutines spawned from
+	// readLoop), this is a genuinely new cross-goroutine access pattern
+	// that deserves an explicit lock.
 	probesMu     sync.Mutex
 	probeLastRun map[string]time.Time
 
-	// restartRequested signalizuje runOnce's hlavní select, že
-	// handleUpdateAvailable's goroutina úspěšně aplikovala self-update a
-	// proces se má ukončit (viz errUpdateApplied výše). Bufferováno na 1 —
-	// non-blocking send, jen jednou za běh procesu.
+	// restartRequested signals runOnce's main select that
+	// handleUpdateAvailable's goroutine successfully applied a self-update and
+	// the process should terminate (see errUpdateApplied above). Buffered to 1 —
+	// a non-blocking send, only once per process run.
 	restartRequested chan struct{}
 }
 
-// New vytvoří klienta nad danou konfigurací a verzí BĚŽÍCÍ binárky
-// (cmd.AgentVersion — jediný zdroj pravdy pro "od jaké verze" self-update
-// vychází, viz agentVersion pole výše).
-// Pokud je nastavena ENV SENCAI_PUSHGATEWAY_URL, inicializuje také
-// Pushgateway klienta pro push hostitelských metrik.
+// New creates a client over the given configuration and the version of the
+// RUNNING binary (cmd.AgentVersion — the sole source of truth for "which version"
+// a self-update starts from, see the agentVersion field above).
+// If the SENCAI_PUSHGATEWAY_URL env var is set, it also initializes a
+// Pushgateway client to push host metrics.
 func New(cfg *config.Config, agentVersion string) *Client {
 	c := &Client{
 		cfg:              cfg,
@@ -128,7 +128,7 @@ func (c *Client) persistConfig() error {
 	return config.Save(path, c.cfg)
 }
 
-// heartbeatMsg je přesný tvar heartbeat zprávy odesílané na gateway.
+// heartbeatMsg is the exact shape of the heartbeat message sent to the gateway.
 type heartbeatMsg struct {
 	Type            string  `json:"type"`
 	AgentID         string  `json:"agent_id"`
@@ -138,43 +138,43 @@ type heartbeatMsg struct {
 	DiskUsedBytes   uint64  `json:"disk_used_bytes"`
 }
 
-// serverMsg je obálka pro server-push zprávy; pole se dekódují podle Type.
+// serverMsg is the envelope for server-push messages; fields are decoded based on Type.
 type serverMsg struct {
 	Type         string   `json:"type"`
 	Capabilities []string `json:"capabilities,omitempty"`
 	Reason       string   `json:"reason,omitempty"`
-	// Pole pro execute_runbook (F2.AGT.07)
+	// Fields for execute_runbook (F2.AGT.07)
 	ExecutionID string           `json:"execution_id,omitempty"`
 	Actions     []runbook.Action `json:"actions,omitempty"`
 	DryRun      bool             `json:"dry_run,omitempty"`
-	// Pole pro exec (F2.FLEET.07) — přesný tvar, jaký odesílá
+	// Fields for exec (F2.FLEET.07) — the exact shape sent by
 	// agent-gateway's POST /dispatch-exec handler (handleDispatchExec,
 	// internal/server/server.go): {"type":"exec","command":...,
 	// "result_id":...,"timeout_seconds":...}.
 	Command        string `json:"command,omitempty"`
 	ResultID       string `json:"result_id,omitempty"`
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
-	// Pole pro probes_update (Modul B, FLEET.B.05) — wire shape matches
+	// Fields for probes_update (Module B, FLEET.B.05) — wire shape matches
 	// probe.ProbeDefinition's own json tags exactly (id/name/binary/args/
 	// timeout_seconds/interval_minutes), so no separate decode type is
 	// needed.
 	Probes []probe.ProbeDefinition `json:"probes,omitempty"`
-	// Pole pro update_available (F6.FLEET.01, self-update) — přesný tvar,
-	// jaký odesílá agent-gateway's POST /bulk-action's force_update akce
+	// Fields for update_available (F6.FLEET.01, self-update) — the exact shape
+	// sent by agent-gateway's POST /bulk-action's force_update action
 	// ({"type":"update_available","version":...,"ring":...},
-	// internal/server/server.go's handleBulkAction). Ring je jen
-	// informativní/auditní, viz handleUpdateAvailable's doc comment.
+	// internal/server/server.go's handleBulkAction). Ring is purely
+	// informational/for audit, see handleUpdateAvailable's doc comment.
 	Version string `json:"version,omitempty"`
 	Ring    int    `json:"ring,omitempty"`
-	// Pole pro apply_patches (F2.AGT.04 patch apply) — přesný tvar, jaký
-	// odesílá agent-gateway's POST /dispatch-patch-apply handler
+	// Fields for apply_patches (F2.AGT.04 patch apply) — the exact shape
+	// sent by agent-gateway's POST /dispatch-patch-apply handler
 	// (handleDispatchPatchApply, internal/server/server.go):
 	// {"type":"apply_patches","result_id":...,"maintenance_windows":[...]}.
-	// ResultID pole výše se sdílí s "exec".
+	// The ResultID field above is shared with "exec".
 	MaintenanceWindows []string `json:"maintenance_windows,omitempty"`
 }
 
-// runbookResultMsg je zpráva odesílaná zpět na gateway po dokončení runbooku.
+// runbookResultMsg is the message sent back to the gateway after a runbook completes.
 type runbookResultMsg struct {
 	Type        string           `json:"type"`
 	ExecutionID string           `json:"execution_id"`
@@ -182,10 +182,10 @@ type runbookResultMsg struct {
 	Success     bool             `json:"success"`
 }
 
-// execResultMsg je zpráva odesílaná zpět na gateway po dokončení vzdálené
-// exekuce (F2.FLEET.07). Tvar musí přesně odpovídat agent-gateway's
-// execResultMessage (internal/server/server.go), které gateway dál
-// přeposílá do sencai-backend beze změny pole (PostExecResultCallback).
+// execResultMsg is the message sent back to the gateway after a remote
+// execution completes (F2.FLEET.07). The shape must exactly match agent-gateway's
+// execResultMessage (internal/server/server.go), which the gateway forwards on
+// to sencai-backend without changing the fields (PostExecResultCallback).
 type execResultMsg struct {
 	Type       string `json:"type"`
 	ResultID   string `json:"result_id"`
@@ -196,13 +196,13 @@ type execResultMsg struct {
 	Status     string `json:"status"` // completed | failed | blocked
 }
 
-// quarantineAckMsg je potvrzení odeslané zpět na gateway po zpracování
-// quarantine/quarantine_release server-push zprávy (F2.FLEET.08). Type je
-// vždy stejný jako přijatá zpráva ("quarantine" nebo "quarantine_release") —
-// odpovídá "echo" vzoru, který agent-gateway's bridge() read-loop už dnes
-// očekává (viz jeho komentář „Quarantine echo"), rozšířenému o Success/Error
-// tak, aby operátor nikdy nemohl zaměnit skutečnou izolaci hostitele za
-// pouhé doručení zprávy — viz tohoto souboru handleQuarantine/
+// quarantineAckMsg is the acknowledgment sent back to the gateway after processing a
+// quarantine/quarantine_release server-push message (F2.FLEET.08). Type is
+// always the same as the received message ("quarantine" or "quarantine_release") —
+// matches the "echo" pattern that agent-gateway's bridge() read-loop already
+// expects today (see its "Quarantine echo" comment), extended with Success/Error
+// so an operator can never mistake actual host isolation for
+// mere message delivery — see this file's handleQuarantine/
 // handleQuarantineRelease.
 type quarantineAckMsg struct {
 	Type    string `json:"type"`
@@ -257,10 +257,10 @@ type cisScanResultMsg struct {
 	cis.ScanResult
 }
 
-// Run spustí hlavní smyčku klienta a běží, dokud není zrušen kontext nebo
-// dokud nedojde k odvolání agenta.
+// Run starts the client's main loop and runs until the context is cancelled or
+// the agent is revoked.
 //
-// Vrací nil při čistém ukončení (ctx cancel nebo revoke), jinak chybu.
+// Returns nil on a clean shutdown (ctx cancel or revoke), otherwise an error.
 func (c *Client) Run(ctx context.Context) error {
 	wsURL, err := deriveWSURL(c.cfg.GatewayURL)
 	if err != nil {
@@ -278,7 +278,7 @@ func (c *Client) Run(ctx context.Context) error {
 
 	backoff := backoffInitial
 	for {
-		// Respektuj zrušení ještě před pokusem o spojení.
+		// Respect cancellation even before attempting a connection.
 		if err := ctx.Err(); err != nil {
 			return cleanCtxErr(err)
 		}
@@ -288,7 +288,7 @@ func (c *Client) Run(ctx context.Context) error {
 
 		switch {
 		case err == nil:
-			// runOnce vrací nil pouze při zrušení kontextu.
+			// runOnce returns nil only when the context is cancelled.
 			return nil
 		case errors.Is(err, errRevoked):
 			log.Println("ws: agent revoked, shutting down")
@@ -300,12 +300,12 @@ func (c *Client) Run(ctx context.Context) error {
 			return cleanCtxErr(err)
 		}
 
-		// Pokud bylo mezitím zrušeno, neretryuj.
+		// If it was cancelled in the meantime, don't retry.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return cleanCtxErr(ctxErr)
 		}
 
-		// Drželo-li spojení dost dlouho, resetuj backoff.
+		// If the connection held long enough, reset the backoff.
 		if time.Since(connectedAt) >= stableThreshold {
 			backoff = backoffInitial
 		}
@@ -324,7 +324,7 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 }
 
-// runOnce naváže jedno spojení a obsluhuje ho do první chyby / zrušení / revoke.
+// runOnce establishes a single connection and serves it until the first error / cancellation / revoke.
 func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer, wsURL string) error {
 	log.Printf("ws: connecting to %s", wsURL)
 	conn, resp, err := dialer.DialContext(ctx, wsURL, nil)
@@ -340,7 +340,7 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer, wsURL st
 	c.conn = conn
 	c.mu.Unlock()
 
-	// Lokální kontext pro tuto relaci — ukončí goroutiny při výpadku.
+	// Local context for this session — terminates the goroutines on outage.
 	sessCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -353,12 +353,12 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer, wsURL st
 
 	errCh := make(chan error, 2)
 
-	// Heartbeat goroutina.
+	// Heartbeat goroutine.
 	go func() {
 		errCh <- c.heartbeatLoop(sessCtx, conn)
 	}()
 
-	// Read goroutina.
+	// Read goroutine.
 	go func() {
 		errCh <- c.readLoop(sessCtx, conn)
 	}()
@@ -367,22 +367,22 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer, wsURL st
 	case <-ctx.Done():
 		return cleanCtxErr(ctx.Err())
 	case err := <-errCh:
-		// První chyba ukončí relaci; cancel zastaví druhou goroutinu.
+		// The first error ends the session; cancel stops the other goroutine.
 		return err
 	case <-c.restartRequested:
-		// handleUpdateAvailable's goroutina úspěšně vyměnila binárku na
-		// disku (F6.FLEET.01, self-update) — ukonči relaci čistě stejným
-		// sentinel-návratovým vzorem jako revoke, viz errUpdateApplied.
+		// handleUpdateAvailable's goroutine successfully replaced the binary on
+		// disk (F6.FLEET.01, self-update) — end the session cleanly with the same
+		// sentinel-return pattern as revoke, see errUpdateApplied.
 		return errUpdateApplied
 	}
 }
 
-// heartbeatLoop periodicky odesílá heartbeat zprávy.
+// heartbeatLoop periodically sends heartbeat messages.
 func (c *Client) heartbeatLoop(ctx context.Context, conn *websocket.Conn) error {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
 
-	// Odešli první heartbeat ihned po připojení.
+	// Send the first heartbeat immediately after connecting.
 	if err := c.sendHeartbeat(conn); err != nil {
 		return err
 	}
@@ -399,11 +399,11 @@ func (c *Client) heartbeatLoop(ctx context.Context, conn *websocket.Conn) error 
 	}
 }
 
-// sendHeartbeat sebere metriky a odešle heartbeat zprávu.
+// sendHeartbeat gathers metrics and sends a heartbeat message.
 func (c *Client) sendHeartbeat(conn *websocket.Conn) error {
 	sample, err := metrics.Collect()
 	if err != nil {
-		// Metriky se nepovedly úplně — pošli heartbeat s tím, co máme.
+		// Metrics collection wasn't fully successful — send the heartbeat with what we have.
 		log.Printf("ws: metrics collection degraded: %v", err)
 	}
 
@@ -416,7 +416,7 @@ func (c *Client) sendHeartbeat(conn *websocket.Conn) error {
 		DiskUsedBytes:   sample.DiskUsedBytes,
 	}
 
-	// Odeslání do Pushgateway probíhá asynchronně, aby nezpozdilo heartbeat.
+	// Sending to Pushgateway happens asynchronously so it doesn't delay the heartbeat.
 	if c.pgClient != nil {
 		go c.pgClient.Push(sample)
 	}
@@ -432,10 +432,10 @@ func (c *Client) sendHeartbeat(conn *websocket.Conn) error {
 	return nil
 }
 
-// readLoop čte server-push zprávy a obsluhuje je.
+// readLoop reads server-push messages and handles them.
 func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 	for {
-		// Pokud byl kontext zrušen, ukonči (čtení by jinak viselo).
+		// If the context was cancelled, terminate (otherwise the read would hang).
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -477,9 +477,9 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 	}
 }
 
-// handleCapabilitiesUpdate aktualizuje a perzistuje sadu schopností.
-// Každá schopnost je ověřena proti whitelist před uložením — nepovolené
-// schopnosti jsou zahozeny a zalogují se jako varování.
+// handleCapabilitiesUpdate updates and persists the capability set.
+// Every capability is validated against the whitelist before being stored — disallowed
+// capabilities are dropped and logged as a warning.
 func (c *Client) handleCapabilitiesUpdate(caps []string) {
 	var allowed []string
 	for _, cap := range caps {
@@ -497,13 +497,13 @@ func (c *Client) handleCapabilitiesUpdate(caps []string) {
 	log.Printf("ws: capabilities updated: %v", allowed)
 }
 
-// handleProbesUpdate zpracuje server-push zprávu probes_update (Modul B,
-// FLEET.B.05) — mirror handleCapabilitiesUpdate výše, jen pro custom probe
-// definice. Každá Binary je znovu ověřena proti internal/probe.
-// AllowedBinaries PŘED zapsáním do cfg.Probes (fail-closed: neznámá binárka
-// se v tichosti zahodí ze seznamu a zaloguje jako varování — zbytek
-// seznamu se zpracuje normálně, přesně jako handleCapabilitiesUpdate dělá
-// pro nepovolené capabilities).
+// handleProbesUpdate handles the server-push probes_update message (Module B,
+// FLEET.B.05) — mirrors handleCapabilitiesUpdate above, just for custom probe
+// definitions. Every Binary is re-validated against internal/probe.
+// AllowedBinaries BEFORE being written to cfg.Probes (fail-closed: an unknown
+// binary is silently dropped from the list and logged as a warning — the rest
+// of the list is processed normally, exactly as handleCapabilitiesUpdate does
+// for disallowed capabilities).
 func (c *Client) handleProbesUpdate(items []probe.ProbeDefinition) {
 	var allowed []probe.ProbeDefinition
 	for _, def := range items {
@@ -525,9 +525,9 @@ func (c *Client) handleProbesUpdate(items []probe.ProbeDefinition) {
 	log.Printf("ws: probes updated: %d probe(s)", len(allowed))
 }
 
-// handleRevoke provede odvolání: smaže lokální data a (best-effort) zastaví
-// systemd službu. Skutečné ukončení procesu řeší volající (cmd/start) přes
-// návrat errRevoked.
+// handleRevoke performs the revocation: deletes local data and (best-effort) stops
+// the systemd service. The actual process termination is handled by the caller
+// (cmd/start) via the errRevoked return.
 func (c *Client) handleRevoke(reason string) {
 	log.Printf("ws: revoke received (reason=%q) — removing local state", reason)
 
@@ -535,8 +535,8 @@ func (c *Client) handleRevoke(reason string) {
 		log.Printf("ws: failed to remove data dir %q: %v", config.DataDir(), err)
 	}
 
-	// Best-effort zastavení systemd služby. Pokud systemctl chybí
-	// (např. běh v kontejneru), chybu ignorujeme — proces stejně skončí.
+	// Best-effort stop of the systemd service. If systemctl is missing
+	// (e.g. running in a container), we ignore the error — the process will terminate anyway.
 	if path, err := exec.LookPath("systemctl"); err == nil {
 		if out, err := exec.Command(path, "stop", "sencai-agent").CombinedOutput(); err != nil {
 			log.Printf("ws: systemctl stop sencai-agent failed (ignored): %v: %s", err, strings.TrimSpace(string(out)))
@@ -544,30 +544,30 @@ func (c *Client) handleRevoke(reason string) {
 	}
 }
 
-// handleExecuteRunbook zpracuje server-push zprávu execute_runbook (F2.AGT.07).
+// handleExecuteRunbook handles the server-push execute_runbook message (F2.AGT.07).
 //
-// Pro každou akci:
-//  1. Zkontroluje AllowedActions whitelist — odmítne nepovolené akce.
-//  2. Zavolá runbook.Execute(action, dryRun).
+// For every action:
+//  1. Checks the AllowedActions whitelist — rejects disallowed actions.
+//  2. Calls runbook.Execute(action, dryRun).
 //
-// Po provedení všech akcí odešle runbook_result zprávu zpět na gateway.
-// Zpracování probíhá v goroutině, aby neblokoval read-loop; ctx je relační
-// kontext (sessCtx z runOnce) — zrušení při odpojení/výpadku spojení tedy
-// zastaví i rozpracované akce namísto toho, aby goroutina zůstala viset
-// navěky (runbook.Execute navíc ohraničí každý subprocess vlastním
-// actionTimeout, viz internal/runbook/executor.go).
+// After all actions have run, it sends a runbook_result message back to the gateway.
+// Processing happens in a goroutine so it doesn't block the read-loop; ctx is the session
+// context (sessCtx from runOnce) — so cancellation on disconnect/connection outage
+// also stops actions still in progress, instead of leaving the goroutine hanging
+// forever (runbook.Execute additionally bounds every subprocess with its own
+// actionTimeout, see internal/runbook/executor.go).
 func (c *Client) handleExecuteRunbook(ctx context.Context, msg serverMsg) {
 	if msg.ExecutionID == "" {
 		log.Printf("ws: execute_runbook: missing execution_id, ignoring")
 		return
 	}
 
-	// SEC-192: deny-by-default — agent nesmí provést žádnou runbook akci,
-	// pokud nemá lokálně persistovanou grantovanou capability
-	// "runbook:execute" (nastavuje ji handleCapabilitiesUpdate po ověření
-	// proti whitelistu). Chrání i případ, kdy by gateway kanál byl
-	// kompromitován a poslal execute_runbook agentovi bez odpovídajícího
-	// grantu.
+	// SEC-192: deny-by-default — the agent must not execute any runbook action
+	// unless it has a locally persisted, granted "runbook:execute" capability
+	// (set by handleCapabilitiesUpdate after validation against the
+	// whitelist). This also protects against the case where the gateway channel is
+	// compromised and sends the agent an execute_runbook without the
+	// corresponding grant.
 	if !hasCapability(c.cfg.Capabilities, "runbook:execute") {
 		log.Printf("ws: execute_runbook: execution_id=%s denied — agent lacks runbook:execute capability",
 			msg.ExecutionID)
@@ -637,23 +637,24 @@ const (
 	maxExecTimeout     = 15 * time.Minute
 )
 
-// handleExec zpracuje server-push zprávu exec (F2.FLEET.07) — vzdálené
-// spuštění jednoho příkazu, dispatchované z agent-gateway's POST
+// handleExec handles the server-push exec message (F2.FLEET.07) — remote
+// execution of a single command, dispatched from agent-gateway's POST
 // /dispatch-exec.
 //
-// Defense in depth (SEC-193 na gateway straně, zrcadleno tady): agent
-// nikdy neprovede exec, pokud nemá lokálně persistovanou grantovanou
-// capability "exec" (nastavuje ji handleCapabilitiesUpdate po ověření proti
-// whitelist) — chrání i případ, kdy by gateway kanál byl kompromitován.
+// Defense in depth (SEC-193 on the gateway side, mirrored here): the agent
+// never performs an exec unless it has a locally persisted, granted
+// "exec" capability (set by handleCapabilitiesUpdate after validation against the
+// whitelist) — this also protects against the case where the gateway channel is
+// compromised.
 //
-// Command se NIKDY nespouští přes shell — rozdělí se čistě na whitespace
-// (bez podpory shell citací/escapování) a spustí přímo jako argv přes
-// exec.CommandContext. Vědomé omezení: argument obsahující mezeru (např.
-// citovaný řetězec) projde rozdělený na víc argv prvků včetně uvozovek
-// samotných — bezpečné (žádná shell metaznaková interpretace nikdy
-// neproběhne), ale funkčně to neumí to, co by shell udělal s uvozeným
-// řetězcem. Rozšíření na plnohodnotný non-shell tokenizer je mimo rozsah
-// téhle změny.
+// The command is NEVER run through a shell — it is split purely on whitespace
+// (no support for shell quoting/escaping) and run directly as argv via
+// exec.CommandContext. A deliberate limitation: an argument containing a space
+// (e.g. a quoted string) comes out split into multiple argv elements, quote
+// characters and all — safe (no shell metacharacter interpretation ever
+// happens), but functionally it cannot do what a shell would do with a quoted
+// string. Extending this to a full non-shell tokenizer is out of scope for
+// this change.
 func (c *Client) handleExec(ctx context.Context, msg serverMsg) {
 	if msg.ResultID == "" {
 		log.Printf("ws: exec: missing result_id, ignoring")
@@ -724,8 +725,8 @@ func (c *Client) handleExec(ctx context.Context, msg serverMsg) {
 	}()
 }
 
-// sendExecResult odešle exec_result zprávu zpět na gateway (mutex-guarded
-// stejně jako runbook_result / capabilities zápisy).
+// sendExecResult sends the exec_result message back to the gateway (mutex-guarded
+// the same way as runbook_result / capabilities writes).
 func (c *Client) sendExecResult(resultID string, exitCode int, stdout, stderr string, durationMs int, status string) {
 	reply := execResultMsg{
 		Type:       "exec_result",
@@ -752,11 +753,11 @@ func (c *Client) sendExecResult(resultID string, exitCode int, stdout, stderr st
 	}
 }
 
-// handleQuarantine zpracuje server-push zprávu quarantine (F2.FLEET.08) —
-// síťová izolace TOHOTO hostitele (ne gateway hostitele, viz
-// internal/quarantine package doc). Vyžaduje lokálně grantovanou capability
-// "quarantine:isolate" (defense in depth, stejný vzor jako runbook:execute
-// a exec výše).
+// handleQuarantine handles the server-push quarantine message (F2.FLEET.08) —
+// network isolation of THIS host (not the gateway host, see
+// internal/quarantine's package doc). Requires the locally granted capability
+// "quarantine:isolate" (defense in depth, the same pattern as runbook:execute
+// and exec above).
 func (c *Client) handleQuarantine(reason string) {
 	log.Printf("ws: quarantine requested (reason=%q)", reason)
 
@@ -777,11 +778,11 @@ func (c *Client) handleQuarantine(reason string) {
 	}()
 }
 
-// handleQuarantineRelease zpracuje server-push zprávu quarantine_release
-// (F2.FLEET.08) — zrušení síťové izolace tohoto hostitele. Vyžaduje
-// lokálně grantovanou capability "quarantine:release", nezávislou na
-// "quarantine:isolate" — zrušení izolace je vlastní citlivá akce, ne
-// automatický opak izolace.
+// handleQuarantineRelease handles the server-push quarantine_release message
+// (F2.FLEET.08) — lifts network isolation of this host. Requires the
+// locally granted capability "quarantine:release", independent of
+// "quarantine:isolate" — lifting isolation is its own sensitive action, not the
+// automatic opposite of isolation.
 func (c *Client) handleQuarantineRelease(reason string) {
 	log.Printf("ws: quarantine_release requested (reason=%q)", reason)
 
@@ -802,11 +803,11 @@ func (c *Client) handleQuarantineRelease(reason string) {
 	}()
 }
 
-// sendQuarantineAck odešle potvrzení zpět na gateway. msgType je buď
-// "quarantine" nebo "quarantine_release" — matchuje gateway's existující
-// echo-listener (bridge()'s read-loop), který dnes na Success/Error
-// nehledí (jen loguje audit event podle Type), ale pole se posílají navíc
-// jako forward-kompatibilní informace pro budoucí zpřísnění gateway strany.
+// sendQuarantineAck sends the acknowledgment back to the gateway. msgType is either
+// "quarantine" or "quarantine_release" — matches the gateway's existing
+// echo-listener (bridge()'s read-loop), which today doesn't look at Success/Error
+// (it just logs an audit event based on Type), but the fields are sent anyway
+// as forward-compatible information for a future tightening of the gateway side.
 func (c *Client) sendQuarantineAck(msgType string, success bool, errMsg string) {
 	reply := quarantineAckMsg{
 		Type:    msgType,
@@ -843,9 +844,9 @@ type updateResultMsg struct {
 	Error       string `json:"error,omitempty"`
 }
 
-// sendUpdateResult odešle update_result zprávu zpět na gateway
-// (fire-and-forget, stejný vzor jako patch/inventory/cis scan reporty —
-// sendResult už řeší mutex-guarded zápis a "connection closed" případ).
+// sendUpdateResult sends the update_result message back to the gateway
+// (fire-and-forget, the same pattern as the patch/inventory/cis scan reports —
+// sendResult already handles the mutex-guarded write and the "connection closed" case).
 func (c *Client) sendUpdateResult(status, fromVersion, toVersion, errMsg string) {
 	c.sendResult("update_result", updateResultMsg{
 		Type:        "update_result",
@@ -857,32 +858,32 @@ func (c *Client) sendUpdateResult(status, fromVersion, toVersion, errMsg string)
 	})
 }
 
-// handleUpdateAvailable zpracuje server-push zprávu update_available
-// (F6.FLEET.01, self-update) — poslanou z agent-gateway's POST
-// /bulk-action's force_update akce
-// ({"type":"update_available","version":...,"ring":...}, viz
+// handleUpdateAvailable handles the server-push update_available message
+// (F6.FLEET.01, self-update) — sent from agent-gateway's POST
+// /bulk-action's force_update action
+// ({"type":"update_available","version":...,"ring":...}, see
 // agent-gateway/internal/server/server.go's handleBulkAction).
 //
-// Vyžaduje lokálně grantovanou capability "agent:update" (SEC-192 defense
-// in depth — stejná disciplína jako runbook:execute/exec/quarantine:* výše;
-// chrání i případ, kdy by gateway kanál byl kompromitován a poslal
-// update_available bez odpovídajícího grantu).
+// Requires the locally granted capability "agent:update" (SEC-192 defense
+// in depth — the same discipline as runbook:execute/exec/quarantine:* above;
+// this also protects against the case where the gateway channel is
+// compromised and sends update_available without the corresponding grant).
 //
-// msg.Ring je jen informativní/auditní, ne druhá brána — gateway zprávu
-// poslala PŘÍMO tomuto konkrétnímu spojení (bulk-action's dispatch už
-// vybral, které agent_id message dostanou, ring tam slouží jen k sestavení
-// "cohorts" odpovědi operátorovi), takže tady by re-enforcement ringu jen
-// duplikoval rozhodnutí, které fleet control plane (operátor přes admin UI)
-// už udělal, a mohl by aktivně bránit legitimnímu override (např. hotfix
-// mimo běžné pořadí ringů). Viz update.CheckAndApply's doc comment pro
-// stejné zdůvodnění na druhé straně volání.
+// msg.Ring is purely informational/for audit, not a second gate — the gateway sent
+// this message DIRECTLY to this specific connection (bulk-action's dispatch already
+// chose which agent_ids get the message; ring there only serves to build the
+// operator-facing "cohorts" response), so re-enforcing the ring here would just
+// duplicate a decision the fleet control plane (the operator via the admin UI)
+// already made, and could actively block a legitimate override (e.g. a hotfix
+// outside the normal ring order). See update.CheckAndApply's doc comment for
+// the same reasoning on the other side of the call.
 //
-// Stahování/ověření/výměna binárky běží v goroutině (může trvat desítky
-// sekund) — nesmí blokovat readLoop od zpracování dalších zpráv (heartbeat
-// jde samostatnou goroutinou, ale exec/runbook by čekaly). Po úspěšné
-// aplikaci signalizuje restart přes c.restartRequested (viz errUpdateApplied
-// / runOnce) — proces se ukončí čistě, systemd's Restart=always ho vrátí
-// zpátky už s novou binárkou na disku.
+// Downloading/verifying/replacing the binary runs in a goroutine (can take tens of
+// seconds) — must not block readLoop from processing further messages (the heartbeat
+// runs on its own goroutine, but exec/runbook would have to wait). After a successful
+// apply, it signals a restart via c.restartRequested (see errUpdateApplied
+// / runOnce) — the process shuts down cleanly, and systemd's Restart=always brings it
+// back up already running the new binary on disk.
 func (c *Client) handleUpdateAvailable(msg serverMsg) {
 	if msg.Version == "" {
 		log.Printf("ws: update_available: missing version, ignoring")
@@ -899,12 +900,12 @@ func (c *Client) handleUpdateAvailable(msg serverMsg) {
 		log.Printf("ws: update_available: version=%s ring=%d%%", msg.Version, msg.Ring)
 
 		updater := update.New(c.agentVersion, c.cfg.AgentID)
-		// context.Background(), ne readLoop's relační ctx: stahování/ověření
-		// má vlastní vnitřní timeouty (internal/update's downloadTimeout/
-		// healthcheckTimeout) a nesmí být zrušeno pouhým WS
-		// odpojením/reconnectem uprostřed — AtomicReplace se navíc spustí
-		// teprve PO ověřeném checksum+healthcheck, takže není žádný nebezpečný
-		// částečný stav, který by bylo potřeba zrušením ctx chránit.
+		// context.Background(), not readLoop's session ctx: downloading/verifying
+		// has its own internal timeouts (internal/update's downloadTimeout/
+		// healthcheckTimeout) and must not be cancelled by a mere WS
+		// disconnect/reconnect in the middle — AtomicReplace also only runs
+		// AFTER a verified checksum+healthcheck, so there is no dangerous
+		// partial state that would need protecting by cancelling ctx.
 		updated, newVersion, err := updater.CheckAndApply(context.Background(), msg.Version, msg.Ring)
 		if err != nil {
 			log.Printf("ws: update_available: version=%s failed: %v", msg.Version, err)
@@ -923,8 +924,8 @@ func (c *Client) handleUpdateAvailable(msg serverMsg) {
 		select {
 		case c.restartRequested <- struct{}{}:
 		default:
-			// Už je nastavené (nemělo by nastat, jedno spuštění na proces) —
-			// nic dalšího udělat netřeba, runOnce se stejně ukončí.
+			// Already set (shouldn't happen, one occurrence per process run) —
+			// nothing else to do, runOnce will terminate anyway.
 		}
 	}()
 }
@@ -947,8 +948,8 @@ type patchApplyResultMsg struct {
 	Status       string `json:"status"`
 }
 
-// sendPatchApplyResult odešle patch_apply_result zprávu zpět na gateway
-// (fire-and-forget, sendResult už řeší mutex-guarded zápis).
+// sendPatchApplyResult sends the patch_apply_result message back to the gateway
+// (fire-and-forget, sendResult already handles the mutex-guarded write).
 func (c *Client) sendPatchApplyResult(resultID, status string, appliedCount int, pkgMgr, errMsg string) {
 	c.sendResult("patch_apply_result", patchApplyResultMsg{
 		Type:         "patch_apply_result",
@@ -960,25 +961,25 @@ func (c *Client) sendPatchApplyResult(resultID, status string, appliedCount int,
 	})
 }
 
-// handleApplyPatches zpracuje server-push zprávu apply_patches (F2.AGT.04,
-// patch management — poslanou z agent-gateway's POST
-// /dispatch-patch-apply). Na rozdíl od patch.Scan (cmd/start.go's 24h
-// goroutina, běží vždy) je patch.Apply destruktivní/rušivá operace, gated
-// DVOJITĚ:
-//  1. lokálně grantovaná capability "patch_management:apply" (SEC-192
-//     defense in depth, stejný vzor jako runbook:execute/exec/
-//     quarantine:*/agent:update výše — gateway sama capability taky
-//     kontroluje před dispatchem, tohle je druhá, nezávislá brána).
-//  2. `patch.InMaintenanceWindow(msg.MaintenanceWindows)` — MUSÍ být true.
-//     `InMaintenanceWindow` vrací `false` pro PRÁZDNÝ seznam oken (žádné
-//     okno nakonfigurováno = nikdy neaplikovat, ne "kdykoliv") — volající
-//     (gateway/operátor) musí explicitně poslat aspoň jedno okno, ve
-//     kterém se aplikace právě nachází, jinak se apply vždy odmítne jako
-//     "skipped", i s grantovanou capability.
+// handleApplyPatches handles the server-push apply_patches message (F2.AGT.04,
+// patch management — sent from agent-gateway's POST
+// /dispatch-patch-apply). Unlike patch.Scan (cmd/start.go's 24h
+// goroutine, always runs), patch.Apply is a destructive/disruptive operation, gated
+// TWICE:
+//  1. a locally granted "patch_management:apply" capability (SEC-192
+//     defense in depth, the same pattern as runbook:execute/exec/
+//     quarantine:*/agent:update above — the gateway itself also checks the
+//     capability before dispatching; this is a second, independent gate).
+//  2. `patch.InMaintenanceWindow(msg.MaintenanceWindows)` — MUST be true.
+//     `InMaintenanceWindow` returns `false` for an EMPTY window list (no
+//     window configured = never apply, not "any time") — the caller
+//     (gateway/operator) must explicitly send at least one window that the
+//     current time falls within, otherwise apply always refuses with
+//     "skipped", even with the capability granted.
 //
-// Package manager se zjišťuje čerstvým `patch.Scan` těsně před `patch.Apply`
-// (ne z výsledku předchozí 24h scan goroutiny) — jednodušší a spolehlivější
-// než sdílet stav napříč nezávislými goroutinami jen kvůli jednomu poli.
+// The package manager is determined with a fresh `patch.Scan` right before `patch.Apply`
+// (not from the result of the earlier 24h scan goroutine) — simpler and more reliable
+// than sharing state across independent goroutines just for one field.
 func (c *Client) handleApplyPatches(ctx context.Context, msg serverMsg) {
 	if msg.ResultID == "" {
 		log.Printf("ws: apply_patches: missing result_id, ignoring")
@@ -1073,7 +1074,7 @@ func (c *Client) SendCISScanResult(result cis.ScanResult) {
 }
 
 // probeResultMsg reports a single custom-probe execution to the gateway
-// (Modul B, FLEET.B.07). Wire contract: {"type":"probe_result",
+// (Module B, FLEET.B.07). Wire contract: {"type":"probe_result",
 // "agent_id":...,"probe_definition_id":...,"output":...,"exit_code":...,
 // "truncated":...,"error":...,"collected_at":...} — gateway is expected to
 // relay this to sencai-backend's POST /probe-results/report
@@ -1090,13 +1091,13 @@ type probeResultMsg struct {
 	CollectedAt       string `json:"collected_at"`
 }
 
-// sendProbeResult odešle probe_result zprávu zpět na gateway. Na rozdíl od
-// SendPatchScanResult/SendInventoryResult/SendCISScanResult výše NENÍ tohle
-// samostatně capability-gated — gating pro probe se odehrává dřív, v
-// RunDueProbes, PŘED voláním probe.Execute (viz jeho doc comment: na
-// rozdíl od scan reportingu výše je tady citlivá věc samotné SPUŠTĚNÍ, ne
-// jen odeslání výsledku), takže volající sem předává už jen výsledky
-// probe, které skutečně proběhly.
+// sendProbeResult sends the probe_result message back to the gateway. Unlike
+// SendPatchScanResult/SendInventoryResult/SendCISScanResult above, this is NOT
+// separately capability-gated — the gating for probes happens earlier, in
+// RunDueProbes, BEFORE calling probe.Execute (see its doc comment: unlike
+// the scan reporting above, here the sensitive thing is the SPAWNING itself, not
+// just sending the result), so the caller passes in here only the results of
+// probes that actually ran.
 func (c *Client) sendProbeResult(def probe.ProbeDefinition, result probe.Result) {
 	msg := probeResultMsg{
 		Type:              "probe_result",
@@ -1135,7 +1136,7 @@ func selectDueProbes(caps []string, defs []probe.ProbeDefinition, lastRun map[st
 	return due
 }
 
-// RunDueProbes executes any custom probe (Modul B, FLEET.B.06) whose
+// RunDueProbes executes any custom probe (Module B, FLEET.B.06) whose
 // interval has elapsed since its last run, and reports each result back to
 // the gateway. Called periodically from cmd/start.go's own ticker — mirrors
 // the patch/inventory/CIS scan goroutine pattern in shape, but NOT in
@@ -1207,9 +1208,9 @@ func (c *Client) sendResult(logLabel string, msg interface{}) {
 	}
 }
 
-// hasCapability vrátí true, pokud caps obsahuje item (přesná shoda).
-// Používá se pro deny-by-default ověření grantované capability (SEC-192)
-// před provedením citlivé server-push akce.
+// hasCapability returns true if caps contains item (exact match).
+// Used for the deny-by-default check of a granted capability (SEC-192)
+// before performing a sensitive server-push action.
 func hasCapability(caps []string, item string) bool {
 	for _, c := range caps {
 		if c == item {
@@ -1219,9 +1220,9 @@ func hasCapability(caps []string, item string) bool {
 	return false
 }
 
-// sendRunbookDenied odešle runbook_result s chybou pro všechny akce, když
-// agent nemá grantovanou capability runbook:execute (SEC-192). Zajišťuje,
-// že gateway/Strapi dostane explicitní zamítnutí místo tichého zahození.
+// sendRunbookDenied sends a runbook_result with an error for every action when
+// the agent lacks the granted runbook:execute capability (SEC-192). Ensures that
+// the gateway/Strapi gets an explicit denial instead of a silent drop.
 func (c *Client) sendRunbookDenied(executionID string, actions []runbook.Action, dryRun bool) {
 	results := make([]runbook.Result, 0, len(actions))
 	for _, action := range actions {
@@ -1253,14 +1254,14 @@ func (c *Client) sendRunbookDenied(executionID string, actions []runbook.Action,
 	}
 }
 
-// buildTLSConfig sestaví TLS konfiguraci s mTLS klientským certifikátem.
+// buildTLSConfig builds the TLS configuration with the mTLS client certificate.
 //
-// Po enrollmentu agent NESMÍ používat InsecureSkipVerify — důvěřuje CA
-// z CACertPath. Selže-li načtení nebo parsování CA nebo klientského
-// certifikátu/klíče, konfigurace se NEVYTVOŘÍ (fail-closed, SEC-193/SEC-194)
-// — dřívější fallback na InsecureSkipVerify=true umožňoval MITM na root
-// command kanálu a dřívější fallback na chybějící klientský certifikát
-// umožňoval navázat spojení bez mTLS autentizace vůbec.
+// After enrollment, the agent MUST NOT use InsecureSkipVerify — it trusts the CA
+// from CACertPath. If loading or parsing the CA or the client
+// certificate/key fails, the configuration is NOT CREATED (fail-closed, SEC-193/SEC-194)
+// — the previous fallback to InsecureSkipVerify=true allowed an MITM on the root
+// command channel, and the previous fallback for a missing client certificate
+// allowed establishing a connection without mTLS authentication at all.
 func (c *Client) buildTLSConfig() (*tls.Config, error) {
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 
@@ -1283,7 +1284,7 @@ func (c *Client) buildTLSConfig() (*tls.Config, error) {
 	return tlsCfg, nil
 }
 
-// deriveWSURL převede gateway HTTP(S) URL na ws(s):// a připojí /ws.
+// deriveWSURL converts the gateway's HTTP(S) URL to ws(s):// and appends /ws.
 func deriveWSURL(gateway string) (string, error) {
 	if gateway == "" {
 		return "", errors.New("empty gateway URL")
@@ -1298,7 +1299,7 @@ func deriveWSURL(gateway string) (string, error) {
 	case "http":
 		u.Scheme = "ws"
 	case "wss", "ws":
-		// už je WebSocket schéma
+		// already a WebSocket scheme
 	default:
 		return "", fmt.Errorf("unsupported gateway scheme %q", u.Scheme)
 	}
@@ -1306,8 +1307,8 @@ func deriveWSURL(gateway string) (string, error) {
 	return u.String(), nil
 }
 
-// cleanCtxErr převádí context.Canceled na nil (čisté ukončení), ostatní
-// kontextové chyby propaguje.
+// cleanCtxErr converts context.Canceled to nil (a clean shutdown), and
+// propagates other context errors.
 func cleanCtxErr(err error) error {
 	if errors.Is(err, context.Canceled) {
 		return nil
