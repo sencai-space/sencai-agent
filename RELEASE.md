@@ -10,143 +10,25 @@ no unsigned fallback path and none should be added.
 
 ---
 
-## 1. One-time setup — two commands only the project owner can run
+## 1. One-time setup — internal, not in this repository
 
-Nothing in this repository can produce a release until two GitHub secrets exist.
-They cannot be created by CI or by an engineer without GCP IAM rights on the
-`sencaispace` project.
+Nothing in this repository can produce a release until two GitHub repository
+secrets exist: `GCP_WORKLOAD_IDENTITY_PROVIDER` and `GCP_SERVICE_ACCOUNT_EMAIL`.
+Creating them requires GCP IAM rights on the `sencaispace` project that only
+the project owner has.
 
-**What already exists and is _not_ created below:** the signing key itself,
-`projects/sencaispace/locations/europe-west3/keyRings/sencai-release/cryptoKeys/agent-signing`
-(algorithm `EC_SIGN_P256_SHA256`). The commands below only grant this repository
-the ability to *use* it.
+The exact `gcloud` commands (Workload Identity Federation pool/provider, the
+release-signing service account and its IAM bindings) are a map of internal
+GCP infrastructure, not customer-facing content, so they live in Sencai's
+internal operations documentation rather than here. Neither the commands nor
+the resource names they touch are secrets by themselves — the two GitHub
+secrets above are — but a step-by-step setup runbook naming a specific
+project, key ring and service account is not what belongs in a public
+repository's release doc.
 
-First, capture the project number — both commands need it:
-
-```bash
-gcloud config set project sencaispace
-
-PROJECT_NUMBER=$(gcloud projects describe sencaispace --format='value(projectNumber)')
-echo "$PROJECT_NUMBER"
-```
-
-### Command 1 — the Workload Identity Federation provider
-
-**What it is for:** lets a GitHub Actions run in *this repository* exchange its
-OIDC token for GCP credentials, so no long-lived service-account key has to be
-stored as a GitHub secret.
-
-```bash
-# The pool that holds GitHub as an identity source.
-gcloud iam workload-identity-pools create github-actions \
-  --project=sencaispace \
-  --location=global \
-  --display-name="GitHub Actions"
-
-# The provider that trusts GitHub's OIDC issuer.
-#
-# The --attribute-condition is load-bearing security, NOT boilerplate. Without
-# it, ANY repository on GitHub can mint a token this provider accepts and can
-# then sign binaries with the Sencai release key. It must name this repo exactly.
-gcloud iam workload-identity-pools providers create-oidc sencai-agent-release \
-  --project=sencaispace \
-  --location=global \
-  --workload-identity-pool=github-actions \
-  --display-name="sencai-agent release" \
-  --issuer-uri="https://token.actions.githubusercontent.com" \
-  --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository" \
-  --attribute-condition="assertion.repository == 'sencai-space/sencai-agent'"
-```
-
-Then print the value to paste into the GitHub secret
-**`GCP_WORKLOAD_IDENTITY_PROVIDER`**:
-
-```bash
-gcloud iam workload-identity-pools providers describe sencai-agent-release \
-  --project=sencaispace \
-  --location=global \
-  --workload-identity-pool=github-actions \
-  --format='value(name)'
-# -> projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/github-actions/providers/sencai-agent-release
-```
-
-### Command 2 — the signing service account and its roles
-
-**What it is for:** the identity the workflow impersonates. It signs release
-artifacts with the KMS key and writes them to the public download bucket.
-
-```bash
-gcloud iam service-accounts create agent-release-signer \
-  --project=sencaispace \
-  --display-name="sencai-agent release signer"
-
-SA="agent-release-signer@sencaispace.iam.gserviceaccount.com"
-
-# (a) Permission to sign with the agent-signing key -- the whole point.
-#     Scoped to this one key, not the whole project or key ring.
-gcloud kms keys add-iam-policy-binding agent-signing \
-  --project=sencaispace \
-  --location=europe-west3 \
-  --keyring=sencai-release \
-  --member="serviceAccount:${SA}" \
-  --role="roles/cloudkms.signerVerifier"
-
-# (b) Permission to publish the signed artifacts to the public mirror.
-#     install.sh downloads from this bucket; the GitHub repo is private and
-#     cannot serve anonymous downloads. Scoped to this one bucket.
-gcloud storage buckets add-iam-policy-binding gs://sencai-agent-downloads \
-  --member="serviceAccount:${SA}" \
-  --role="roles/storage.objectAdmin"
-
-# (c) Allow ONLY this GitHub repository to impersonate the account.
-gcloud iam service-accounts add-iam-policy-binding "${SA}" \
-  --project=sencaispace \
-  --role="roles/iam.workloadIdentityUser" \
-  --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github-actions/attribute.repository/sencai-space/sencai-agent"
-```
-
-The value for the GitHub secret **`GCP_SERVICE_ACCOUNT_EMAIL`** is:
-
-```
-agent-release-signer@sencaispace.iam.gserviceaccount.com
-```
-
-### Store both secrets
-
-Repository → Settings → Secrets and variables → Actions → New repository secret:
-
-| Secret | Value |
-|---|---|
-| `GCP_WORKLOAD_IDENTITY_PROVIDER` | output of the `providers describe` command above |
-| `GCP_SERVICE_ACCOUNT_EMAIL` | `agent-release-signer@sencaispace.iam.gserviceaccount.com` |
-
-Or from the CLI:
-
-```bash
-gh secret set GCP_WORKLOAD_IDENTITY_PROVIDER --repo sencai-space/sencai-agent
-gh secret set GCP_SERVICE_ACCOUNT_EMAIL      --repo sencai-space/sencai-agent
-```
-
-### Preconditions worth checking first (read-only)
-
-```bash
-# The signing key must exist and be EC_SIGN_P256_SHA256.
-gcloud kms keys describe agent-signing \
-  --project=sencaispace --location=europe-west3 --keyring=sencai-release
-
-# The public download bucket must exist.
-gcloud storage buckets describe gs://sencai-agent-downloads
-```
-
-If the bucket does not exist yet, create it and make it publicly readable —
-`install.sh` fetches from it anonymously:
-
-```bash
-gcloud storage buckets create gs://sencai-agent-downloads \
-  --project=sencaispace --location=europe-west3 --uniform-bucket-level-access
-gcloud storage buckets add-iam-policy-binding gs://sencai-agent-downloads \
-  --member=allUsers --role=roles/storage.objectViewer
-```
+What matters as a contributor: without those two secrets, `release.yml`
+refuses to start (see "Where the pipeline refuses to continue" below) — there
+is no path that falls back to publishing something unsigned.
 
 ---
 

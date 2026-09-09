@@ -348,16 +348,38 @@ timeoutem); `connectionToken` se nikdy neobjeví v zachyceném log výstupu
 
 ## Supply-chain security (F2.FLEET.01)
 
-### Distribuce: privátní repo + veřejný GCS mirror
+### Distribuce: veřejné repo + veřejný GCS mirror
 
-**`sencai-agent` GitHub repo zůstává privátní.** GitHub Releases tam jsou
-build/versioning zdroj pravdy, ale nejsou anonymně stažitelné (private repo
-release assets vyžadují autentizaci) — proto `install.sh` i tenhle dokument
-míří na veřejný GCS bucket `gs://sencai-agent-downloads`
+**`sencai-agent` GitHub repo je veřejné** (rozhodnutí majitele — zákazník,
+který si tenhle binární soubor pouští pod rootem, má vidět, co dělá, ne jen
+věřit podepsanému artefaktu; viz `README.md`'s License sekce). GitHub
+Releases tam jsou build/versioning zdroj pravdy a jsou dnes anonymně
+stažitelné stejně jako dřív jen autentizovaně.
+
+⚠️ **Historie repa se přitom vědomě nepřepisovala.** Dva starší commity nesou
+infrastrukturní identifikátory (`gs://sencai-agent-downloads`, KMS klíč
+`projects/sencaispace/.../cryptoKeys/agent-signing`, e-mail servisního účtu
+release podepisovače) — jsou to záměrné kotvy důvěry, ne uniklá tajemství.
+Workload Identity Federation vazba i `principalSet` v podepisovacím
+servisním účtu jsou připnuté na `assertion.repository ==
+'sencai-space/sencai-agent'`, takže fork repozitáře nic z toho nezmintí, a
+žádný skutečný secret (klíč, token) v gitu není — jen jméno bucketu, cesta ke
+klíči a e-mail účtu bez klíče.
+
+`install.sh` i tenhle dokument přesto dál míří na veřejný GCS bucket
+`gs://sencai-agent-downloads`
 (`https://storage.googleapis.com/sencai-agent-downloads`), který
-`release.yml` zrcadlí při každém tagovaném releasu. Layout: `/v<verze>/<artefakt>`
-plus kopie do `/latest/` (binárky, `checksums.txt`, `.sig` soubory, `cosign.pub`,
-`install.sh`).
+`release.yml` zrcadlí při každém tagovaném releasu — zůstává primární
+distribuční cestou, protože je to skutečně to, na co `install.sh`,
+self-updater i `release.yml` míří, a kde binárka, `checksums.txt`, `.sig`
+soubory a `cosign.pub` leží pohromadě pro jedno místo ověření. Layout:
+`/v<verze>/<artefakt>` plus kopie do `/latest/` (binárky, `checksums.txt`,
+`.sig` soubory, `cosign.pub`, `install.sh`).
+
+Jednorázový GCP setup potřebný k tomu, aby `release.yml` vůbec mohl
+podepisovat (Workload Identity Federation pool/provider, servisní účet, IAM
+grant) je mimo tenhle veřejný repozitář — viz
+`orchestration/docs/sencai-agent-release-setup.md`.
 
 ### CI/CD — cosign (KMS key-based) + SBOM
 
@@ -377,8 +399,14 @@ Postup:
    (EC_SIGN_P256_SHA256). Každý binární soubor i `checksums.txt` dostane
    `.sig`; `cosign public-key` exportuje odpovídající veřejný klíč jako
    `cosign.pub` (žádný `.pem` certifikát — key-based signing negeneruje
-   Fulcio cert). **Proč ne keyless:** repo je privátní, a keyless signing by
-   publikoval identitu repa/workflow do veřejného Rekor transparency logu.
+   Fulcio cert). **Proč ne keyless, i po zveřejnění repa:** původní důvod
+   (repo je privátní, keyless by publikoval identitu repa/workflow do
+   veřejného Rekor transparency logu) od zveřejnění neplatí — key-based ale
+   zůstává, protože `cosign.pub` je stabilní kotva důvěry, kterou si
+   zákazník jednou stáhne a připne (`--key cosign.pub`), zatímco keyless
+   vyžaduje online dostupný Rekor a ověřování přes certifikátový řetězec při
+   každé jednotlivé verifikaci — horší vlastnost pro binárku ověřovanou
+   opakovaně na produkčních hostech.
 5. `anchore/sbom-action` generuje `sbom.spdx.json` (SPDX formát).
 6. Docker image pushnut na `ghcr.io/sencai-space/sencai-agent:<tag>` (dřívější
    `ghcr.io/sencai/…` byl reálný rozpor s `dev-latest`, opraveno 2026-08-31).

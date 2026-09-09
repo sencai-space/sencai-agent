@@ -71,15 +71,15 @@ fi
 # --- tipy pro správce balíčků -----------------------------------------------
 
 # Poznámka: .deb/.rpm balíčky se dnes staví a GPG-podepisují
-# (.github/workflows/package.yml), ale přikládají se jen k GitHub Release
-# v privátním sencai-agent repu — anonymně/veřejně nestáhnutelné, a žádný
-# veřejný apt/yum repozitář (signed-by / gpg --dearmor) zatím neexistuje.
-# Dřívější tip sem odkazoval na `github.com/.../releases/.../download/` URL,
-# které by na privátním repu vždy vrátily 404 — nenechávat nefunkční návod.
+# (.github/workflows/package.yml) a přikládají se ke GitHub Release. Ty jsou
+# od zveřejnění repozitáře anonymně stažitelné (i tak zůstávají zrcadlené na
+# veřejný GCS bucket níže — viz jeho komentář), ale žádný veřejný apt/yum
+# repozitář (signed-by / gpg --dearmor) zatím neexistuje, takže sem přesto
+# není co odkazovat.
 if command -v apt-get &>/dev/null || command -v dnf &>/dev/null || command -v yum &>/dev/null || command -v zypper &>/dev/null; then
   echo "Note: no public apt/yum package repository is published yet."
-  echo "Signed .deb/.rpm packages exist but are attached only to GitHub Releases"
-  echo "in the private sencai-agent repo (not fetchable anonymously)."
+  echo "Signed .deb/.rpm packages are attached to GitHub Releases (and mirrored"
+  echo "to the public GCS bucket used below)."
   echo "The binary install below is the supported path for now."
   echo ""
 fi
@@ -97,9 +97,12 @@ case "${RAW_ARCH}" in
 esac
 log "detected architecture: ${ARCH}"
 
-# Veřejná distribuce: GitHub repo zůstává privátní, takže anonymní stažení
-# musí jít přes veřejný GCS bucket, který release.yml zrcadlí při každém
-# tagovaném releasu (viz .github/workflows/release.yml).
+# Veřejná distribuce: GitHub repo je od zveřejnění repozitáře veřejné, takže
+# GitHub Releases jsou dnes taky anonymně stažitelné — tenhle skript ale dál
+# míří na veřejný GCS bucket, který release.yml zrcadlí při každém tagovaném
+# releasu (viz .github/workflows/release.yml). Zůstává primární distribuční
+# cestou: je to jediné místo, kde binárka, checksums.txt, .sig soubory a
+# cosign.pub leží pohromadě pro jedno ověření.
 GCS_BASE_URL="https://storage.googleapis.com/sencai-agent-downloads"
 BINARY_URL="${BINARY_URL:-${GCS_BASE_URL}/latest/sencai-agent-linux-${ARCH}}"
 CHECKSUMS_URL="${CHECKSUMS_URL:-${GCS_BASE_URL}/latest/checksums.txt}"

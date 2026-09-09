@@ -101,21 +101,20 @@ Oba images publikuje jeden `publish-dev` job v `.github/workflows/ci.yml`
 
 ### Debian / Ubuntu (apt) / RHEL / CentOS / Fedora (rpm)
 
-**No public apt/yum repository is published yet.** The `sencai-agent` GitHub
-repo stays private, so the `.deb`/`.rpm` packages built and cosign/KMS-signed by
-`.github/workflows/release.yml` (přes `nfpm`) are attached only to GitHub
-Releases in that private repo — not downloadable anonymously (the
-`api.github.com`/`github.com/.../releases/download/...` URLs this section
-used to suggest 404 for an unauthenticated `curl`). The binary install below
+**No public apt/yum repository is published yet.** The `.deb`/`.rpm` packages
+built and cosign/KMS-signed by `.github/workflows/release.yml` (přes `nfpm`)
+are attached to GitHub Releases and are downloadable anonymously — the repo
+is public — but there is still no `signed-by`/`gpg --dearmor` package
+repository to point `apt`/`dnf`/`yum`/`zypper` at. The binary install below
 (via `install.sh` or the public GCS mirror) is the supported path for now.
 
-If you have authenticated access to the private repo, the packages are
-attached to each tagged release as usual and install with `dpkg -i` /
-`rpm -i`; postinstall (`scripts/postinstall.sh`) runs `systemctl
-daemon-reload` + `enable`, and `scripts/preremove.sh` stops the service
-before removal. They are also mirrored, with their `.sig` files, to
-`gs://sencai-agent-downloads/<verze>/` — that copy IS anonymously
-downloadable. Verify before installing:
+The packages install with `dpkg -i` / `rpm -i`; postinstall
+(`scripts/postinstall.sh`) runs `systemctl daemon-reload` + `enable`, and
+`scripts/preremove.sh` stops the service before removal. They are also
+mirrored, with their `.sig` files, to `gs://sencai-agent-downloads/<verze>/`
+— the same bucket `install.sh` and the self-updater use, and the recommended
+download path even though GitHub Releases work too now. Verify before
+installing:
 
 ```bash
 cosign verify-blob --key cosign.pub \
@@ -129,11 +128,13 @@ curl -fsSL https://storage.googleapis.com/sencai-agent-downloads/latest/install.
 ```
 
 `install.sh` samo o sobě je zrcadleno na stejný veřejný GCS bucket jako
-binárky (repo je privátní, takže `raw.githubusercontent.com` na něm
-nefunguje pro anonymní stažení) — viz [Bezpečnost a
-supply-chain](#security--supply-chain). Na Debian/Ubuntu hostech (detekce
-`apt-get`/`dnf`/`yum`/`zypper`) vypíše poznámku výše (žádný veřejný balíčkový
-repozitář zatím) a pokračuje binárním fallbackem popsaným níže.
+binárky — to zůstává primární distribuční cestou i po zveřejnění repa (je to
+to, na co `install.sh`, self-updater i `release.yml` reálně míří, a kde
+binárka, `checksums.txt`, `.sig` soubory a `cosign.pub` leží pohromadě pro
+jedno místo ověření) — viz [Bezpečnost a supply-chain](#security--supply-chain).
+Na Debian/Ubuntu hostech (detekce `apt-get`/`dnf`/`yum`/`zypper`) vypíše
+poznámku výše (žádný veřejný balíčkový repozitář zatím) a pokračuje binárním
+fallbackem popsaným níže.
 
 After installation via deb/rpm, enroll the agent and start the service:
 
@@ -455,16 +456,23 @@ including the separate `cmd/k8sagent` contract.
   linux/amd64 + linux/arm64, staví `.deb`/`.rpm` (`nfpm`), generuje SPDX SBOM
   a podepisuje **každý** artefakt i `checksums.txt` přes
   `cosign sign-blob --key gcpkms://...` (key-based proti GCP KMS klíči
-  `agent-signing`, **ne** keyless — repo je privátní, keyless by publikoval
-  jeho identitu do veřejného Rekor logu). Publikuje GitHub Release + podepsaný
-  image `ghcr.io/sencai-space/sencai-agent` a zrcadlí artefakty na veřejný GCS
-  bucket `gs://sencai-agent-downloads` pod `/<verze>/` a `/latest/` (jen
-  stabilní verze — prerelease `/latest/` nepřepisuje).
+  `agent-signing`, **ne** keyless). Repo je veřejné, takže původní důvod pro
+  key-based signing (repo je privátní, keyless by publikoval jeho identitu do
+  veřejného Rekor logu) dnes neplatí — key-based zůstává i tak, protože
+  `cosign.pub` je stabilní kotva důvěry, kterou si zákazník jednou stáhne a
+  připne, zatímco keyless vyžaduje online dostupný Rekor a ověřování přes
+  certifikátový řetězec při každé jednotlivé verifikaci. Publikuje GitHub
+  Release + podepsaný image `ghcr.io/sencai-space/sencai-agent` a zrcadlí
+  artefakty na veřejný GCS bucket `gs://sencai-agent-downloads` pod
+  `/<verze>/` a `/latest/` (jen stabilní verze — prerelease `/latest/`
+  nepřepisuje).
 
   Pipeline **nemá nepodepsanou cestu**: bez podpisového credentialu selže dřív,
   než cokoliv postaví, a před publikací každý podpis ověří stejným příkazem,
-  jaký spouští zákazník. Spouští ji **jen tag**, ne push. Postup a dva `gcloud`
-  příkazy, které musí spustit majitel projektu, jsou v **[RELEASE.md](RELEASE.md)**.
+  jaký spouští zákazník. Spouští ji **jen tag**, ne push. Jak se release
+  vyrábí a jak si stažený release ověřit je v **[RELEASE.md](RELEASE.md)**;
+  jednorázový GCP setup (dva `gcloud` příkazy, které musí spustit majitel
+  projektu) je interní provozní dokument mimo tenhle veřejný repozitář.
 - **Dev balíčky** — `.github/workflows/package.yml` je jen ruční
   (`workflow_dispatch`) build `.deb`/`.rpm` pro testování balení. Jeho výstup je
   **nepodepsaný** a jde pouze do workflow artefaktů, nikdy do Release ani do
@@ -533,16 +541,17 @@ trust gets earned instead of asked for.
   AGPL) would work against that goal by adding friction neither this
   project nor its customers need.
 
-⚠️ **Making the source visible requires one more step this change does not
-take: the GitHub repository itself is still private** (see
-[Supply-chain security](#security--supply-chain) / `CLAUDE.md`'s own
-"Distribuce: privátní repo + veřejný GCS mirror" section — release
-artifacts are already public via the GCS mirror, but the source tree is
-not). Flipping repository visibility is an action for the project owner,
-not something this change does on its own — see the note in this
-change's own report/commit for exactly what to do and what to check
-first (secrets in git history, any repo-specific GitHub Actions
-credentials, CI badge links) before making the switch.
+✅ **The source is public.** The `sencai-agent` GitHub repository was made
+public — a customer running this binary as root should be able to read what
+it does, not just trust a signed artifact. That closes the gap this section
+used to describe: release artifacts were already public via the GCS mirror
+(see [Supply-chain security](#security--supply-chain)), and now the source
+tree is too. See `CLAUDE.md`'s own "Distribuce: veřejné repo + veřejný GCS
+mirror" section for what did and did not change with the switch — in
+particular, repository history from before the switch was **not** rewritten;
+the identifiers it still carries (a GCS bucket name, a KMS key resource
+path, a service account email scoped to this one repo via Workload Identity
+Federation) are meant to be public and are not secrets.
 
 ---
 

@@ -44,10 +44,15 @@ permissions:
   packages: write   # push + sign the GHCR image
 
 env:
-  # Key-based signing against GCP KMS, NOT keyless/OIDC cosign: this repo is
-  # private, and keyless signing would publish the repo + workflow identity to
-  # the public Rekor transparency log. A key-based blob signature publishes only
-  # the artifact digest, the signature and the public key -- no identity.
+  # Key-based signing against GCP KMS, NOT keyless/OIDC cosign. This repo is
+  # public, so the original reason for that choice -- keeping repo/workflow
+  # identity out of the public Rekor transparency log -- no longer applies.
+  # Key-based stays anyway: cosign.pub is a stable trust anchor a customer
+  # downloads once and pins, while keyless needs an online Rekor lookup and
+  # cert-chain verification on every single check -- worse for a binary
+  # re-verified on every install and self-update. A key-based blob signature
+  # publishes only the artifact digest, the signature and the public key --
+  # no identity, regardless of repo visibility.
   KMS_KEY_URI: "gcpkms://projects/sencaispace/locations/europe-west3/keyRings/sencai-release/cryptoKeys/agent-signing/cryptoKeyVersions/1"
   GCS_BUCKET: "sencai-agent-downloads"
   # Must match ci.yml. The tagged-release path used to push to ghcr.io/sencai/…
@@ -309,8 +314,11 @@ jobs:
           prerelease: ${{ steps.v.outputs.stable == 'false' }}
 
       # --- Publish: public GCS mirror ----------------------------------------
-      # The GitHub repo is private, so releases there are not anonymously
-      # downloadable. This bucket is what install.sh and the website point at.
+      # The GitHub repo is public, so GitHub Releases are anonymously
+      # downloadable too -- but this bucket stays the primary distribution
+      # path: it's what install.sh, the self-updater and the website actually
+      # point at, and the one place the binary, checksums.txt, .sig files and
+      # cosign.pub all live together for a single verification flow.
       - name: Upload versioned artifacts to GCS
         env:
           VERSION: ${{ steps.v.outputs.version }}
