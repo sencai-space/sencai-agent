@@ -8,92 +8,91 @@ runs patch management, software inventory + EOL detection, CIS/Lynis hardening
 scans, Loki log shipping, and an alert-triggered runbook executor — all gated
 behind a deny-by-default capability whitelist.
 
-Lehký hostitelský agent: zaregistruje se u agent-gateway, posílá heartbeaty
-a přijímá příkazy přes WSS s mTLS. Kromě toho běží na pozadí patch management,
-software inventář + EOL detekce, CIS/Lynis hardening scan, Loki log shipping
-a alert-triggered runbook executor — vše za deny-by-default whitelistem schopností.
+Lightweight host agent: it registers with agent-gateway, sends heartbeats,
+and receives commands over WSS with mTLS. Beyond that, it runs patch management,
+software inventory + EOL detection, CIS/Lynis hardening scans, Loki log shipping,
+and an alert-triggered runbook executor in the background — all behind a deny-by-default capability whitelist.
 
-> **Pozor: tenhle repo staví DVĚ binárky.** Vedle host-fleet agenta popsaného
-> výše je tu `cmd/k8sagent/` — in-cluster Kubernetes agent, samostatný image
-> `sencai-k8s-agent`, žádné mTLS ani agent-gateway. Nasazuje ho sourozenecký
-> repo `k8s-agent`, který sám žádný kód neobsahuje. Viz
-> [Dvě binárky v jednom repu](#two-binaries-in-one-repo).
+> **Note: this repo builds TWO binaries.** Alongside the host-fleet agent described
+> above there is `cmd/k8sagent/` — an in-cluster Kubernetes agent, a separate image
+> `sencai-k8s-agent`, no mTLS or agent-gateway. It is deployed by the sibling
+> repo `k8s-agent`, which itself contains no code. See
+> [Two binaries in one repo](#two-binaries-in-one-repo).
 
 ---
 
-## Obsah
+## Contents
 
-- [Dvě binárky v jednom repu](#two-binaries-in-one-repo)
-- [Instalace](#installation)
-- [Příkazy](#commands)
-- [Co agent dělá na pozadí](#background-features)
-- [Konfigurace](#configuration)
-- [Build ze zdroje](#build-from-source)
+- [Two binaries in one repo](#two-binaries-in-one-repo)
+- [Installation](#installation)
+- [Commands](#commands)
+- [What the agent does in the background](#background-features)
+- [Configuration](#configuration)
+- [Build from source](#build-from-source)
 - [Docker build](#docker-build)
 - [systemd](#systemd)
-- [Jak to funguje](#how-it-works)
-- [Bezpečnost a supply-chain](#security--supply-chain)
-- [Licence](#license)
-- [Vydání release (RELEASE.md)](RELEASE.md)
-- [Související komponenty](#related-components)
+- [How it works](#how-it-works)
+- [Security / Supply-chain](#security--supply-chain)
+- [License](#license)
+- [Publishing a release (RELEASE.md)](RELEASE.md)
+- [Related components](#related-components)
 - [GitHub Overview](#github-overview)
 
 ---
 
 ## Two binaries in one repo
 
-Tenhle repozitář staví **dva samostatné programy a dva samostatné images**.
-Sdílejí `go.mod`/`go.sum` a nic víc — za běhu spolu vůbec nemluví.
+This repository builds **two separate programs and two separate images**.
+They share `go.mod`/`go.sum` and nothing else — at runtime they never talk to each other.
 
 | | host-fleet agent | Kubernetes agent |
 |---|---|---|
-| Balíček | `main` v kořeni + `cmd/{enroll,start,status,update}.go` | `cmd/k8sagent/` |
+| Package | `main` at the repo root + `cmd/{enroll,start,status,update}.go` | `cmd/k8sagent/` |
 | Dockerfile | `Dockerfile` | `Dockerfile.k8sagent` |
 | Image | `ghcr.io/sencai-space/sencai-agent` | `ghcr.io/sencai-space/sencai-k8s-agent` |
-| Kde běží | na hostu (VM/server), systemd | jako pod v clusteru zákazníka |
-| Protějšek | `agent-gateway` (WSS + mTLS, port 4400) | `sencai-backend`'s `/api/v1/k8s-agents/*` (HTTP) |
-| Stav / identita | `/etc/sencai-agent/` (certy + `config.yaml`) | Kubernetes Secret ve vlastním namespace |
-| Nasazuje | `install.sh`, `.deb`/`.rpm` | sourozenecký repo `k8s-agent` (Helm chart / flat manifest) |
+| Where it runs | on the host (VM/server), systemd | as a pod in the customer's cluster |
+| Counterpart | `agent-gateway` (WSS + mTLS, port 4400) | `sencai-backend`'s `/api/v1/k8s-agents/*` (HTTP) |
+| State / identity | `/etc/sencai-agent/` (certs + `config.yaml`) | Kubernetes Secret in its own namespace |
+| Deployed by | `install.sh`, `.deb`/`.rpm` | sibling repo `k8s-agent` (Helm chart / flat manifest) |
 
-**Zbytek tohohle README popisuje host-fleet agenta**, pokud není řečeno jinak.
-Kubernetes agent má vlastní kontrakt a vlastní gotchas — plný popis (identita,
-health endpointy, redakce URL, HTTP klient bez redirectů) je v
-[`CLAUDE.md`](./CLAUDE.md) v sekci „`cmd/k8sagent`".
+**The rest of this README describes the host-fleet agent**, unless stated otherwise.
+The Kubernetes agent has its own contract and its own gotchas — the full description (identity,
+health endpoints, URL redaction, HTTP client without redirects) is in
+[`CLAUDE.md`](./CLAUDE.md), in the "`cmd/k8sagent`" section.
 
-`cmd/k8sagent` přidal commit `3ea9500` (2026-08-08) a jako důvod ve své
-commit message uvádí, že `k8s-agent`'s DaemonSet do té doby nasazoval
-**host-fleet** image, který ani jednu z env proměnných z jeho ConfigMapy
-nikdy nečetl.
+`cmd/k8sagent` was added by commit `3ea9500` (2026-08-08), and its
+commit message gives as the reason that, until then, `k8s-agent`'s DaemonSet had been deploying
+the **host-fleet** image, which never read a single one of the env variables from its ConfigMap.
 
-**Doložitelné z gitu:** `k8s-agent`'s flat manifest i chart odkazovaly
-`ghcr.io/sencai-space/sencai-agent` (host-fleet image) až do commitu
-`a523a80` (`k8s-agent`, 2026-08-08) a nastavovaly mu šest env proměnných
+**Provable from git:** `k8s-agent`'s flat manifest and its chart both referenced
+`ghcr.io/sencai-space/sencai-agent` (the host-fleet image) up until commit
+`a523a80` (`k8s-agent`, 2026-08-08), and set six env variables on it
 (`SENCAI_API_URL`, `SENCAI_CLUSTER_NAME`, `SENCAI_NAMESPACE`,
 `SENCAI_ORGANISATION_ID`, `SENCAI_HEARTBEAT_INTERVAL`,
-`SENCAI_REGISTRATION_TOKEN`), zatímco jediný `os.Getenv` v celém tomhle
-stromě byl tehdy `SENCAI_PUSHGATEWAY_URL` (`git grep os.Getenv 3ea9500^`).
-Host-fleet binárka tedy z těch šesti nečetla ani jednu.
+`SENCAI_REGISTRATION_TOKEN`), while the only `os.Getenv` in this entire tree at the
+time was `SENCAI_PUSHGATEWAY_URL` (`git grep os.Getenv 3ea9500^`).
+So the host-fleet binary read none of those six.
 
-**Interpretace, kterou kód nepodporuje:** formulace „kontejner startoval,
-hlásil se jako zdravý a nedělal nic" (převzatá z téže commit message).
-DaemonSet nenastavoval `command` ani `args`, `Dockerfile`'s ENTRYPOINT je
-holá binárka a `rootCmd` (`cmd/root.go`) nemá `Run`/`RunE` — cobra tedy jen
-vypíše nápovědu a `Execute()` vrátí nil, proces skončí s 0. Při
-`restartPolicy: Always` to není tiše běžící pod, ale restart smyčka
-(`CrashLoopBackOff`). Tag `sencai-agent:dev-latest` navíc do stejného
-commitu nepublikoval žádný CI job (`publish-dev` vznikl až v něm), takže
-není jisté, že se ten pod vůbec kdy rozběhl. **Co ten DaemonSet dělal na
-živém clusteru, z tohohle repa ověřit nejde.**
+**An interpretation the code does not support:** the phrasing "the container started,
+reported healthy, and did nothing" (taken from that same commit message).
+The DaemonSet set neither `command` nor `args`, the `Dockerfile`'s ENTRYPOINT is the
+bare binary, and `rootCmd` (`cmd/root.go`) has no `Run`/`RunE` — so cobra just
+prints the help text and `Execute()` returns nil, and the process exits with 0. With
+`restartPolicy: Always` that is not a quietly running pod but a restart loop
+(`CrashLoopBackOff`). What's more, no CI job published the `sencai-agent:dev-latest` tag as of
+that same commit (`publish-dev` was only introduced in it), so
+it is not certain that pod ever even started. **What that DaemonSet actually did on the
+live cluster cannot be verified from this repo.**
 
-Přepnutí workloadu na `Deployment` s jednou replikou je samostatná, pozdější
-změna (`k8s-agent` commit `0b31c3e`, 2026-08-09 — dřív tu stálo „od téhož
-data", což git nedokládá): agent čte výhradně clusterová data, takže jeden
-pod na uzel vyráběl jednu nezávislou registraci téhož clusteru na uzel. Ta
-duplicita je živé pozorování z GKE (2 uzly) zapsané v commit message —
-z repa neověřitelné.
+Switching the workload to a `Deployment` with a single replica is a separate, later
+change (`k8s-agent` commit `0b31c3e`, 2026-08-09 — this used to say "as of the same
+date", which git does not support): the agent reads exclusively cluster-wide data, so one
+pod per node produced one independent registration of the same cluster per node. That
+duplication is a live observation from GKE (2 nodes) recorded in the commit message —
+not verifiable from this repo.
 
-Oba images publikuje jeden `publish-dev` job v `.github/workflows/ci.yml`
-(push do `dev` → `dev-latest`).
+Both images are published by a single `publish-dev` job in `.github/workflows/ci.yml`
+(push to `dev` → `dev-latest`).
 
 ---
 
@@ -102,7 +101,7 @@ Oba images publikuje jeden `publish-dev` job v `.github/workflows/ci.yml`
 ### Debian / Ubuntu (apt) / RHEL / CentOS / Fedora (rpm)
 
 **No public apt/yum repository is published yet.** The `.deb`/`.rpm` packages
-built and cosign/KMS-signed by `.github/workflows/release.yml` (přes `nfpm`)
+built and cosign/KMS-signed by `.github/workflows/release.yml` (via `nfpm`)
 are attached to GitHub Releases and are downloadable anonymously — the repo
 is public — but there is still no `signed-by`/`gpg --dearmor` package
 repository to point `apt`/`dnf`/`yum`/`zypper` at. The binary install below
@@ -111,7 +110,7 @@ repository to point `apt`/`dnf`/`yum`/`zypper` at. The binary install below
 The packages install with `dpkg -i` / `rpm -i`; postinstall
 (`scripts/postinstall.sh`) runs `systemctl daemon-reload` + `enable`, and
 `scripts/preremove.sh` stops the service before removal. They are also
-mirrored, with their `.sig` files, to `gs://sencai-agent-downloads/<verze>/`
+mirrored, with their `.sig` files, to `gs://sencai-agent-downloads/<version>/`
 — the same bucket `install.sh` and the self-updater use, and the recommended
 download path even though GitHub Releases work too now. Verify before
 installing:
@@ -127,14 +126,14 @@ cosign verify-blob --key cosign.pub \
 curl -fsSL https://storage.googleapis.com/sencai-agent-downloads/latest/install.sh | SENCAI_GATEWAY_URL=https://agent-gateway:4400 SENCAI_TOKEN=<token> bash
 ```
 
-`install.sh` samo o sobě je zrcadleno na stejný veřejný GCS bucket jako
-binárky — to zůstává primární distribuční cestou i po zveřejnění repa (je to
-to, na co `install.sh`, self-updater i `release.yml` reálně míří, a kde
-binárka, `checksums.txt`, `.sig` soubory a `cosign.pub` leží pohromadě pro
-jedno místo ověření) — viz [Bezpečnost a supply-chain](#security--supply-chain).
-Na Debian/Ubuntu hostech (detekce `apt-get`/`dnf`/`yum`/`zypper`) vypíše
-poznámku výše (žádný veřejný balíčkový repozitář zatím) a pokračuje binárním
-fallbackem popsaným níže.
+`install.sh` itself is mirrored to the same public GCS bucket as the
+binaries — that remains the primary distribution path even after the repo went public (it's
+what `install.sh`, the self-updater, and `release.yml` actually point at, and where
+the binary, `checksums.txt`, `.sig` files, and `cosign.pub` all live together as
+a single point of verification) — see [Security / Supply-chain](#security--supply-chain).
+On Debian/Ubuntu hosts (detected via `apt-get`/`dnf`/`yum`/`zypper`) it prints the
+note above (no public package repository yet) and falls through to the binary
+fallback described below.
 
 After installation via deb/rpm, enroll the agent and start the service:
 
@@ -204,77 +203,78 @@ certs under `certs/`).
 
 ## Background features
 
-Vedle heartbeatu spouští `sencai-agent start` několik staggerovaných background
-goroutin (odloženy po startu, aby si nešlapaly na paty, dále periodické á 24h).
-Všechny podléhají deny-by-default capability whitelistu (viz
-[Bezpečnost a supply-chain](#security--supply-chain)) — server musí danou
-schopnost explicitně přiznat, jinak se scan/akce neprovede.
+Alongside the heartbeat, `sencai-agent start` launches several staggered background
+goroutines (delayed after startup so they don't step on each other's toes, then periodic every 24h).
+All of them are subject to the deny-by-default capability whitelist (see
+[Security / Supply-chain](#security--supply-chain)) — the server must explicitly grant
+the given capability, otherwise the scan/action does not run.
 
-| Funkce | Balíček | Start delay | Perioda | Capability |
+| Feature | Package | Start delay | Period | Capability |
 |--------|---------|-------------|---------|-----------|
 | Patch scan | `internal/patch` | 5 min | 24 h | `patch_management:scan` |
-| Patch apply (reaktivní, viz níže) | `internal/patch` | — | — (server-push) | `patch_management:apply` + maintenance window |
-| Software inventory + EOL detekce (endoflife.date API) | `internal/inventory` | 10 min | 24 h | `inventory:scan` |
-| CIS/Lynis hardening scan | `internal/cis` | 15 min | 24 h | — (spuštěno lokálně, vyžaduje `lynis` binárku na hostu) |
-| Log shipping do Loki (journald + soubory, PII redakce) | `internal/logshipper` | ihned, tick 5 min | 5 min | `log_shipping:system` / `log_shipping:app` + `log_shipping_enabled: true` v config.yaml |
-| Prometheus Pushgateway export (opt-in) | `internal/pushgateway` | při každém heartbeatu | 30 s | — (opt-in přes `SENCAI_PUSHGATEWAY_URL`) |
-| Alert-triggered runbook executor | `internal/runbook` | reaktivní (server-push) | — | `runbook:execute` |
-| Self-update | `internal/update` | reaktivní (server-push) | — | `agent:update` |
+| Patch apply (reactive, see below) | `internal/patch` | — | — (server-push) | `patch_management:apply` + maintenance window |
+| Software inventory + EOL detection (endoflife.date API) | `internal/inventory` | 10 min | 24 h | `inventory:scan` |
+| CIS/Lynis hardening scan | `internal/cis` | 15 min | 24 h | — (runs locally, requires the `lynis` binary on the host) |
+| Log shipping to Loki (journald + files, PII redaction) | `internal/logshipper` | immediately, 5 min tick | 5 min | `log_shipping:system` / `log_shipping:app` + `log_shipping_enabled: true` in config.yaml |
+| Prometheus Pushgateway export (opt-in) | `internal/pushgateway` | on every heartbeat | 30 s | — (opt-in via `SENCAI_PUSHGATEWAY_URL`) |
+| Alert-triggered runbook executor | `internal/runbook` | reactive (server-push) | — | `runbook:execute` |
+| Self-update | `internal/update` | reactive (server-push) | — | `agent:update` |
 
 ### Patch management
 
-`internal/patch` detekuje `apt`/`dnf`/`zypper` a vypíše dostupné aktualizace
-(`Scan()`) na vlastním 24h tikeru, vždy — beze změny stavem `patch_management:apply`
-capability, tahle jen gatuje odeslání skenu (`patch_management:scan`, viz
-JSON kontrakty). `Apply()` nainstaluje dostupné aktualizace, ale **nespouští
-se sama** — vyžaduje server-push `apply_patches` zprávu (F2.AGT.04, přidáno
-2026-08-08 — dřív bylo `patch_management:apply`'s udělení úplný no-op,
-protože nic tuhle zprávu neposílalo ani neobsluhovalo) — viz „JSON
-kontrakty" níže pro přesný tvar a dvojí gating (capability A maintenance
-window). `InMaintenanceWindow()` parsuje zjednodušený cron formát (hodina +
-den v týdnu) pro plánovaná okna údržby — prázdný seznam oken znamená
-"nikdy", ne "kdykoliv".
+`internal/patch` detects `apt`/`dnf`/`zypper` and always lists available updates
+(`Scan()`) on its own 24h ticker, regardless of the `patch_management:apply`
+capability's state — it is the separate `patch_management:scan` capability that
+gates only whether the scan result gets sent (see JSON contracts). `Apply()`
+installs the available updates, but **does not run on its own** — it requires a
+server-push `apply_patches` message (F2.AGT.04, added
+2026-08-08 — previously, granting `patch_management:apply` was a complete no-op,
+because nothing ever sent or handled that message) — see "JSON
+contracts" below for the exact shape and the dual gating (capability AND maintenance
+window). `InMaintenanceWindow()` parses a simplified cron format (hour +
+day of week) for scheduled maintenance windows — an empty window list means
+"never", not "anytime".
 
-### Software inventory + EOL detekce
+### Software inventory + EOL detection
 
-`internal/inventory` čte instalované balíčky přes `dpkg-query` nebo
-`rpm -qa` a porovnává je s `endoflife.date/api`, aby detekoval balíčky
-blížící se/po EOL (`critical`/`warning`/`info` urgency).
+`internal/inventory` reads installed packages via `dpkg-query` or
+`rpm -qa` and compares them against `endoflife.date/api` to detect packages
+approaching or past EOL (`critical`/`warning`/`info` urgency).
 
 ### CIS/Lynis hardening scan
 
-`internal/cis` volá `lynis audit system --quiet --no-log --no-colors --cronjob`
-(pokud je `lynis` na hostu nainstalován — jinak se goroutine bez chyby ukončí)
-a parsuje hardening score (0–100), počet testů, varování a doporučení ze
-stdout výstupu.
+`internal/cis` calls `lynis audit system --quiet --no-log --no-colors --cronjob`
+(if `lynis` is installed on the host — otherwise the goroutine exits without error)
+and parses the hardening score (0–100), test count, warnings, and recommendations from
+the stdout output.
 
 ### Log shipping (Loki)
 
-`internal/logshipper` čte systemd journal (`journalctl --output=short-iso`)
-i logové soubory podle glob patternů (výchozí `/var/log/syslog`,
-`/var/log/messages`, `/var/log/*.log`), redaguje PII (e-maily, IPv4, MAC
-adresy, credential key-value páry, čísla platebních karet) a posílá dávky do
-Loki (`PushToLoki`, Loki push API, hlavička `X-Scope-OrgID` pro multi-tenant
-oddělení). Vypnuto ve výchozím stavu — aktivuje se přes `log_shipping_enabled`
-+ `loki_url` v configu.
+`internal/logshipper` reads the systemd journal (`journalctl --output=short-iso`)
+as well as log files matched by glob patterns (default `/var/log/syslog`,
+`/var/log/messages`, `/var/log/*.log`), redacts PII (emails, IPv4, MAC
+addresses, credential key-value pairs, payment card numbers), and sends batches to
+Loki (`PushToLoki`, Loki push API, `X-Scope-OrgID` header for multi-tenant
+separation). Disabled by default — enabled via `log_shipping_enabled`
++ `loki_url` in the config.
 
 ### Prometheus Pushgateway (opt-in)
 
-`internal/pushgateway` posílá tři gauge metriky (`sencai_agent_cpu_percent`,
-`sencai_agent_memory_used_bytes`, `sencai_agent_disk_used_bytes`) na
-Prometheus Pushgateway při každém heartbeatu. Zapíná se pouze nastavením
-`SENCAI_PUSHGATEWAY_URL` — bez něj se agent chová přesně jako dřív (žádný
-extra síťový provoz).
+`internal/pushgateway` sends three gauge metrics (`sencai_agent_cpu_percent`,
+`sencai_agent_memory_used_bytes`, `sencai_agent_disk_used_bytes`) to the
+Prometheus Pushgateway on every heartbeat. It is enabled only by setting
+`SENCAI_PUSHGATEWAY_URL` — without it, the agent behaves exactly as before (no
+extra network traffic).
 
 ### Runbook executor
 
-`internal/runbook` reaguje na server-push zprávu `execute_runbook` a spouští
-předschválené akce (`restart_service`, `clear_disk_space`, `kill_process`,
-`run_approved_script`) přes deny-by-default whitelist `AllowedActions`.
-Rate limiter omezuje max. 5 spuštění/hodinu na akci (in-memory, reset po
-restartu agenta). `run_approved_script` smí spouštět jen skripty pod
-`/etc/sencai-agent/scripts/`. Výsledek se vrací zprávou `runbook_result`
-s per-akčním výsledkem a celkovým success flagem.
+`internal/runbook` reacts to the server-push message `execute_runbook` and runs
+pre-approved actions (`restart_service`, `clear_disk_space`, `kill_process`,
+`run_approved_script`) through the deny-by-default `AllowedActions` whitelist.
+A rate limiter caps it at 5 executions/hour per action (in-memory, reset on
+agent restart). `run_approved_script` may only run scripts under
+`/etc/sencai-agent/scripts/`. The result is returned as a `runbook_result` message
+with a per-action result and an overall success flag.
 
 ---
 
@@ -307,34 +307,34 @@ probes:
     interval_minutes: 60
 ```
 
-Certy v `/etc/sencai-agent/certs/` (adresář `0700`, `key.pem` `0600`).
+Certs live in `/etc/sencai-agent/certs/` (directory `0700`, `key.pem` `0600`).
 
-`probes` se needituje ručně — plní ho server-push zpráva `probes_update`,
-a každá `binary` se ověřuje proti pevné compile-time množině
-`internal/probe.AllowedBinaries`. Viz [`CLAUDE.md`](./CLAUDE.md).
+`probes` is not edited by hand — it is populated by the server-push message `probes_update`,
+and each `binary` is checked against a fixed compile-time set,
+`internal/probe.AllowedBinaries`. See [`CLAUDE.md`](./CLAUDE.md).
 
-Prometheus Pushgateway export je konfigurován výhradně přes proměnnou
-prostředí `SENCAI_PUSHGATEWAY_URL` (není v `config.yaml`).
+Prometheus Pushgateway export is configured exclusively via the environment
+variable `SENCAI_PUSHGATEWAY_URL` (it is not in `config.yaml`).
 
-### Kubernetes agent — pouze proměnné prostředí
+### Kubernetes agent — environment variables only
 
-`cmd/k8sagent` **nemá `config.yaml`** ani nic v `/etc`. Čte jen tyhle
-proměnné (`internal/k8s/config.go`), které mu nastavuje ConfigMap/Secret
-z repa `k8s-agent`:
+`cmd/k8sagent` **has no `config.yaml`** or anything under `/etc`. It reads only these
+variables (`internal/k8s/config.go`), which are set for it by the ConfigMap/Secret
+from the `k8s-agent` repo:
 
-| Proměnná | Povinná | Popis |
+| Variable | Required | Description |
 |---|---|---|
-| `SENCAI_API_URL` | ano | URL platformního API (absolutní `http://`/`https://`) |
-| `SENCAI_CLUSTER_NAME` | ano | Jméno clusteru v dashboardu |
-| `SENCAI_REGISTRATION_TOKEN` | ano | Registrační token (ze Secretu, ne z ConfigMapy) |
-| `SENCAI_HEARTBEAT_INTERVAL` | ne | Sekundy, default `30`; musí být kladné celé číslo |
-| `SENCAI_NAMESPACE` | ne | Namespace, kde agent běží — určuje, kde hledá identity Secret |
-| `SENCAI_IDENTITY_SECRET_NAME` | ne | Secret, do kterého se persistuje identita po registraci |
-| `SENCAI_ORGANISATION_ID` | ne | Volitelný consistency check; špatná hodnota registraci jen rozbije |
-| `SENCAI_HEALTH_ADDR` | ne | Adresa probe listeneru, default `:8081`; **explicitně prázdná hodnota ho vypne** |
+| `SENCAI_API_URL` | yes | Platform API URL (absolute `http://`/`https://`) |
+| `SENCAI_CLUSTER_NAME` | yes | Cluster name shown in the dashboard |
+| `SENCAI_REGISTRATION_TOKEN` | yes | Registration token (from the Secret, not the ConfigMap) |
+| `SENCAI_HEARTBEAT_INTERVAL` | no | Seconds, default `30`; must be a positive integer |
+| `SENCAI_NAMESPACE` | no | Namespace the agent runs in — determines where it looks for the identity Secret |
+| `SENCAI_IDENTITY_SECRET_NAME` | no | Secret the identity is persisted into after registration |
+| `SENCAI_ORGANISATION_ID` | no | Optional consistency check; a wrong value only breaks registration |
+| `SENCAI_HEALTH_ADDR` | no | Probe listener address, default `:8081`; **an explicitly empty value disables it** |
 
-Chybějící povinná proměnná (nebo neparsovatelný interval) je fail-closed:
-proces skončí nenulově a nikdy nespustí smyčku.
+A missing required variable (or an unparsable interval) is fail-closed:
+the process exits non-zero and never starts the loop.
 
 ---
 
@@ -356,8 +356,8 @@ Cross-compile for a Linux host:
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o sencai-agent-linux-amd64 .
 ```
 
-Go není na vývojovém stroji nainstalované — použij `./scripts/go-docker.sh`,
-nebo přímo:
+Go is not installed on the development machine — use `./scripts/go-docker.sh`,
+or directly:
 
 ```bash
 docker run --rm -v "$PWD":/app -w /app golang:1.22-alpine \
@@ -368,25 +368,25 @@ docker run --rm -v "$PWD":/app -w /app golang:1.22-alpine \
 
 ## Docker build
 
-Dva images, dva Dockerfily:
+Two images, two Dockerfiles:
 
 ```bash
 # host-fleet agent
 docker build -t sencai-agent .
 docker run --rm sencai-agent --help
 
-# Kubernetes agent — vyžaduje in-cluster prostředí, mimo cluster
-# skončí na rest.InClusterConfig (to je správné chování, ne chyba)
+# Kubernetes agent — requires an in-cluster environment; outside a cluster
+# it fails on rest.InClusterConfig (this is expected behavior, not a bug)
 docker build -f Dockerfile.k8sagent -t sencai-k8s-agent .
 ```
 
-Obojí je minimální `scratch` image obsahující jen statickou binárku. Verze se
-injektuje přes `-ldflags -X`; `Dockerfile.k8sagent` na to má
-`--build-arg AGENT_VERSION`, default `0.1.0-dev`.
+Both are minimal `scratch` images containing only the static binary. The version is
+injected via `-ldflags -X`; `Dockerfile.k8sagent` has
+`--build-arg AGENT_VERSION` for that, default `0.1.0-dev`.
 
-> `sencai-k8s-agent` běží pod `readOnlyRootFilesystem: true` a nemá shell —
-> proto má liveness/readiness přes HTTP (`/healthz`, `/readyz`), ne `exec`
-> probe. Viz [`CLAUDE.md`](./CLAUDE.md).
+> `sencai-k8s-agent` runs under `readOnlyRootFilesystem: true` and has no shell —
+> that's why it has liveness/readiness over HTTP (`/healthz`, `/readyz`), not an `exec`
+> probe. See [`CLAUDE.md`](./CLAUDE.md).
 
 ---
 
@@ -411,10 +411,10 @@ The service runs as `root` (required for host-level metrics) with
 
 ## How it works
 
-> Tahle sekce popisuje **host-fleet** agenta. Kubernetes agent
-> (`cmd/k8sagent`) se neenrolluje, nemá mTLS ani WebSocket — registruje se
-> HTTP POSTem, persistuje identitu do Kubernetes Secretu a heartbeatuje
-> hlavičkou `X-K8s-Agent-Token`. Viz [`CLAUDE.md`](./CLAUDE.md).
+> This section describes the **host-fleet** agent. The Kubernetes agent
+> (`cmd/k8sagent`) does not enroll, and has no mTLS or WebSocket — it registers via
+> an HTTP POST, persists its identity into a Kubernetes Secret, and sends heartbeats
+> with the `X-K8s-Agent-Token` header. See [`CLAUDE.md`](./CLAUDE.md).
 
 - **Enroll** POSTs `{enrollment_token, hostname, os, arch, version}` to
   `<gateway>/enroll`. The first contact uses trust-on-first-use (the gateway's
@@ -427,7 +427,7 @@ The service runs as `root` (required for host-level metrics) with
 - **Heartbeat** every 30s carries `cpu_percent`, `memory_used_bytes`,
   `disk_used_bytes` collected via gopsutil.
 - **Background scans** (patch, inventory, CIS, log shipping — see
-  [Co agent dělá na pozadí](#background-features)) run staggered goroutines
+  [What the agent does in the background](#background-features)) run staggered goroutines
   alongside the heartbeat loop, each gated by the capability whitelist.
 - **Server pushes**: `capabilities_update` persists a new capability set
   (filtered through the whitelist — unlisted capabilities are dropped and
@@ -446,45 +446,45 @@ including the separate `cmd/k8sagent` contract.
 
 ## Security / Supply-chain
 
-- **mTLS** — po enrollmentu agent ověřuje gateway proti CA vydané při
-  enrollmentu (žádné trust-on-first-use kromě prvního `/enroll` volání, a i
-  to jen s pinovaným fingerprintem nebo explicitním `--insecure-tofu`).
-- **Deny-by-default capability whitelist** (`internal/whitelist`) — každá
-  schopnost přiznaná serverem (i runbook akce) musí být explicitně
-  whitelistovaná v binárce, jinak je zahozena.
-- **Signed releases** — `.github/workflows/release.yml` cross-kompiluje
-  linux/amd64 + linux/arm64, staví `.deb`/`.rpm` (`nfpm`), generuje SPDX SBOM
-  a podepisuje **každý** artefakt i `checksums.txt` přes
-  `cosign sign-blob --key gcpkms://...` (key-based proti GCP KMS klíči
-  `agent-signing`, **ne** keyless). Repo je veřejné, takže původní důvod pro
-  key-based signing (repo je privátní, keyless by publikoval jeho identitu do
-  veřejného Rekor logu) dnes neplatí — key-based zůstává i tak, protože
-  `cosign.pub` je stabilní kotva důvěry, kterou si zákazník jednou stáhne a
-  připne, zatímco keyless vyžaduje online dostupný Rekor a ověřování přes
-  certifikátový řetězec při každé jednotlivé verifikaci. Publikuje GitHub
-  Release + podepsaný image `ghcr.io/sencai-space/sencai-agent` a zrcadlí
-  artefakty na veřejný GCS bucket `gs://sencai-agent-downloads` pod
-  `/<verze>/` a `/latest/` (jen stabilní verze — prerelease `/latest/`
-  nepřepisuje).
+- **mTLS** — after enrollment, the agent verifies the gateway against the CA issued during
+  enrollment (no trust-on-first-use except for the first `/enroll` call, and even
+  that only with a pinned fingerprint or an explicit `--insecure-tofu`).
+- **Deny-by-default capability whitelist** (`internal/whitelist`) — every
+  capability granted by the server (including runbook actions) must be explicitly
+  whitelisted in the binary, otherwise it is dropped.
+- **Signed releases** — `.github/workflows/release.yml` cross-compiles for
+  linux/amd64 + linux/arm64, builds `.deb`/`.rpm` (`nfpm`), generates an SPDX SBOM,
+  and signs **every** artifact as well as `checksums.txt` via
+  `cosign sign-blob --key gcpkms://...` (key-based, against the GCP KMS key
+  `agent-signing`, **not** keyless). The repo is public, so the original reason for
+  key-based signing (the repo was private, keyless would have published its identity to
+  the public Rekor log) no longer applies — key-based signing stays anyway, because
+  `cosign.pub` is a stable trust anchor that a customer downloads once and
+  pins, whereas keyless requires an online Rekor and verification via a
+  certificate chain on every single verification. It publishes a GitHub
+  Release + a signed image `ghcr.io/sencai-space/sencai-agent`, and mirrors
+  artifacts to the public GCS bucket `gs://sencai-agent-downloads` under
+  `/<version>/` and `/latest/` (stable versions only — a prerelease does not
+  overwrite `/latest/`).
 
-  Pipeline **nemá nepodepsanou cestu**: bez podpisového credentialu selže dřív,
-  než cokoliv postaví, a před publikací každý podpis ověří stejným příkazem,
-  jaký spouští zákazník. Spouští ji **jen tag**, ne push. Jak se release
-  vyrábí a jak si stažený release ověřit je v **[RELEASE.md](RELEASE.md)**;
-  jednorázový GCP setup (dva `gcloud` příkazy, které musí spustit majitel
-  projektu) je interní provozní dokument mimo tenhle veřejný repozitář.
-- **Dev balíčky** — `.github/workflows/package.yml` je jen ruční
-  (`workflow_dispatch`) build `.deb`/`.rpm` pro testování balení. Jeho výstup je
-  **nepodepsaný** a jde pouze do workflow artefaktů, nikdy do Release ani do
-  distribučního bucketu. Dřívější GPG podepisování zaniklo — vše podepisuje
-  jediný KMS klíč výše.
-- **Self-update s ring rollout** (`internal/update`) — `sencai-agent update`
-  ověří SHA-256 checksum, provede atomickou výměnu binárky se zálohou
-  (`.bak`) a umí rollback; nasazení je řízeno ring-assignmentem
-  (10 / 50 / 100 %) podle `agent_id`.
+  The pipeline **has no unsigned path**: without a signing credential it fails before
+  it builds anything, and before publishing it verifies every signature with the same command
+  a customer would run. It is triggered **only by a tag**, never by a push. How a release
+  is built and how to verify a downloaded release is in **[RELEASE.md](RELEASE.md)**;
+  the one-time GCP setup (two `gcloud` commands that the project owner
+  must run) is an internal operational document outside this public repository.
+- **Dev packages** — `.github/workflows/package.yml` is only a manual
+  (`workflow_dispatch`) `.deb`/`.rpm` build for testing the packaging. Its output is
+  **unsigned** and goes only into workflow artifacts, never into a Release or the
+  distribution bucket. The earlier GPG signing is gone — everything is now signed by
+  the single KMS key described above.
+- **Self-update with ring rollout** (`internal/update`) — `sencai-agent update`
+  verifies the SHA-256 checksum, performs an atomic binary swap with a backup
+  (`.bak`), and supports rollback; the rollout is controlled by a ring assignment
+  (10 / 50 / 100 %) based on `agent_id`.
 
-Verifikace staženého binárního souboru (key-based — vyžaduje `cosign.pub`,
-ne certifikát):
+Verifying a downloaded binary (key-based — requires `cosign.pub`,
+not a certificate):
 
 ```bash
 cosign verify-blob \
@@ -493,10 +493,10 @@ cosign verify-blob \
   sencai-agent-linux-amd64
 ```
 
-`install.sh` tohle ověření provádí automaticky, pokud je `cosign` na hostu
-nainstalovaný — doplněk k povinné sha256 checksum kontrole, ne náhrada.
+`install.sh` performs this verification automatically if `cosign` is
+installed on the host — an addition to the mandatory sha256 checksum check, not a replacement.
 
-Plné detaily (JSON formáty zpráv, gotchas, kód-struktura) viz
+Full details (message JSON formats, gotchas, code structure) are in
 [`CLAUDE.md`](./CLAUDE.md).
 
 ---
@@ -557,9 +557,9 @@ Federation) are meant to be public and are not secrets.
 
 ## Related components
 
-- **agent-gateway** (port `4400`) — C2 brána, se kterou se páruje **host-fleet** agent (WS + REST, enrollment, server-push). Kubernetes agent přes ni nejde vůbec.
-- **sencai-backend (Go)** — `sencai-agent` content-type (`/api/v1/sencai-agents`) eviduje host-fleet agenty; `k8s-agent` content-type (`/api/v1/k8s-agents/*`) eviduje clustery a přijímá jejich register/heartbeat (repointed from Strapi 2026-07-29).
-- **k8s-agent** — deployment artefakty (Helm chart + flat manifest) pro Kubernetes agenta. **Neobsahuje žádný zdrojový kód** — binárka, kterou nasazuje, se staví tady z `cmd/k8sagent/`. Jméno toho repa svádí k opačnému čtení.
+- **agent-gateway** (port `4400`) — the C2 gateway that the **host-fleet** agent pairs with (WS + REST, enrollment, server-push). The Kubernetes agent does not go through it at all.
+- **sencai-backend (Go)** — the `sencai-agent` content-type (`/api/v1/sencai-agents`) records host-fleet agents; the `k8s-agent` content-type (`/api/v1/k8s-agents/*`) records clusters and receives their register/heartbeat calls (repointed from Strapi 2026-07-29).
+- **k8s-agent** — deployment artifacts (Helm chart + flat manifest) for the Kubernetes agent. **Contains no source code at all** — the binary it deploys is built here, from `cmd/k8sagent/`. The name of that repo invites the opposite reading.
 
 ---
 
@@ -569,6 +569,6 @@ Federation) are meant to be public and are not secrets.
 
 | | |
 |---|---|
-| **CI/CD** | `ci.yml` builduje, vetuje a testuje (`go build`/`go vet`/`go test`) na push do `main`/`dev` a na PR, plus `govulncheck` (pinnutý na `v1.1.4` — poslední verze kompatibilní s Go 1.22, `continue-on-error: true`, takže **nález pipeline neshodí**). Na push do `dev` navíc job `publish-dev` staví a pushuje oba `dev-latest` images. Release (`release.yml`) běží **jen na tag `v*`** (nebo ruční `workflow_dispatch`) — žádný push trigger, viz [RELEASE.md](RELEASE.md); staví, podepisuje i balíčkuje vše v jednom běhu. `package.yml` je jen ruční nepodepsaný dev build balíčků. Tento repo nemá samostatné Dependency Audit ani Gitleaks workflow (na rozdíl od některých jiných služeb v monorepu). |
-| **Security** | mTLS, cosign key-based signing (GCP KMS) **všech** release artefaktů — binárky, `.deb`/`.rpm`, SBOM (SPDX) i `checksums.txt` — s ověřením podpisů v pipeline před publikací, deny-by-default capability whitelist, atomické self-update s rollbackem a ring rollout. |
-| **Image** | Dva images, viz [Dvě binárky v jednom repu](#two-binaries-in-one-repo). `dev-latest` pro **oba** publikuje `ci.yml`'s `publish-dev` job pod org `sencai-space`. Tagovaný release publikuje `release.yml` — jen **host-fleet** image, nově pod stejnou org `ghcr.io/sencai-space/sencai-agent:<tag>` a podepsaný cosignem podle digestu (dřívější `ghcr.io/sencai/…` byl reálný rozpor, opraveno). `sencai-k8s-agent` dnes pořád **nemá tagovanou release cestu vůbec**, existuje jen jako `dev-latest` — nasazuje ho Helm chart v repu `k8s-agent`. Podepsané `.deb`/`.rpm` staví tentýž `release.yml`. |
+| **CI/CD** | `ci.yml` builds, vets, and tests (`go build`/`go vet`/`go test`) on push to `main`/`dev` and on PRs, plus `govulncheck` (pinned to `v1.1.4` — the last version compatible with Go 1.22, `continue-on-error: true`, so **a finding does not fail the pipeline**). On push to `dev`, the `publish-dev` job additionally builds and pushes both `dev-latest` images. Release (`release.yml`) runs **only on tag `v*`** (or a manual `workflow_dispatch`) — no push trigger, see [RELEASE.md](RELEASE.md); it builds, signs, and packages everything in a single run. `package.yml` is only a manual, unsigned dev package build. This repo has no separate Dependency Audit or Gitleaks workflow (unlike some other services in the monorepo). |
+| **Security** | mTLS, cosign key-based signing (GCP KMS) of **all** release artifacts — binaries, `.deb`/`.rpm`, SBOM (SPDX), and `checksums.txt` — with signature verification in the pipeline before publishing, a deny-by-default capability whitelist, atomic self-update with rollback, and ring rollout. |
+| **Image** | Two images, see [Two binaries in one repo](#two-binaries-in-one-repo). `dev-latest` for **both** is published by `ci.yml`'s `publish-dev` job under the `sencai-space` org. A tagged release is published by `release.yml` — only the **host-fleet** image, now under the same org, `ghcr.io/sencai-space/sencai-agent:<tag>`, signed by cosign against its digest (an earlier `ghcr.io/sencai/…` was a real inconsistency, now fixed). `sencai-k8s-agent` still today **has no tagged release path at all**, it exists only as `dev-latest` — deployed by the Helm chart in the `k8s-agent` repo. The signed `.deb`/`.rpm` are built by that same `release.yml`. |
