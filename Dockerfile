@@ -1,8 +1,9 @@
 FROM golang:1.22-alpine AS builder
 WORKDIR /app
-# Verze injektovaná do binárky přes -ldflags -X (viz cmd/root.go — AgentVersion
-# je `var`, ne `const`, právě kvůli tomuto override). Sensible default, pokud
-# se image staví bez --build-arg AGENT_VERSION (nikdy prázdný string).
+# Version injected into the binary via -ldflags -X (see cmd/root.go —
+# AgentVersion is a `var`, not a `const`, specifically for this override).
+# Sensible default if the image is built without --build-arg AGENT_VERSION
+# (never an empty string).
 ARG AGENT_VERSION=0.1.0-dev
 COPY go.mod go.sum* ./
 RUN go mod download

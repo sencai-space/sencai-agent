@@ -546,7 +546,7 @@ public — a customer running this binary as root should be able to read what
 it does, not just trust a signed artifact. That closes the gap this section
 used to describe: release artifacts were already public via the GCS mirror
 (see [Supply-chain security](#security--supply-chain)), and now the source
-tree is too. See `CLAUDE.md`'s own "Distribuce: veřejné repo + veřejný GCS
+tree is too. See `CLAUDE.md`'s own "Distribution: private repo + public GCS
 mirror" section for what did and did not change with the switch — in
 particular, repository history from before the switch was **not** rewritten;
 the identifiers it still carries (a GCS bucket name, a KMS key resource

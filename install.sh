@@ -2,10 +2,10 @@
 #
 # Sencai Agent installer (F2.AGT.01)
 #
-# Stáhne/zkopíruje binárku, nainstaluje systemd unit, zaregistruje agenta
-# u agent-gateway a spustí službu.
+# Downloads/copies the binary, installs the systemd unit, enrolls the agent
+# with agent-gateway, and starts the service.
 #
-# Použití:
+# Usage:
 #   curl -fsSL https://agent.sencai.space/install.sh \
 #     | SENCAI_GATEWAY_URL=https://agent-gateway:4400 SENCAI_TOKEN=xxx bash
 #
@@ -16,7 +16,7 @@ BINARY_PATH="${INSTALL_DIR}/sencai-agent"
 CONFIG_DIR="/etc/sencai-agent"
 UNIT_PATH="/etc/systemd/system/sencai-agent.service"
 
-# Adresář skriptu (pro dev/CI: preferuj lokální binárku a unit soubor).
+# Script directory (for dev/CI: prefer the local binary and unit file).
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" >/dev/null 2>&1 && pwd || echo "")"
 
 log()  { printf '[sencai-agent] %s\n' "$*"; }
@@ -51,13 +51,13 @@ EOF
 # --- preflight ---------------------------------------------------------------
 
 if [ "$(id -u)" -eq 0 ]; then
-  : # běžíme jako root, OK
+  : # running as root, OK
 else
   err "this installer must be run as root"
   exit 1
 fi
 
-# Token: akceptuj SENCAI_TOKEN nebo alias SENCAI_ENROLLMENT_TOKEN.
+# Token: accept SENCAI_TOKEN or its alias SENCAI_ENROLLMENT_TOKEN.
 SENCAI_TOKEN="${SENCAI_TOKEN:-${SENCAI_ENROLLMENT_TOKEN:-}}"
 SENCAI_GATEWAY_URL="${SENCAI_GATEWAY_URL:-}"
 SENCAI_GATEWAY_FINGERPRINT="${SENCAI_GATEWAY_FINGERPRINT:-}"
@@ -68,14 +68,14 @@ if [ -z "${SENCAI_GATEWAY_URL}" ] || [ -z "${SENCAI_TOKEN}" ]; then
   exit 1
 fi
 
-# --- tipy pro správce balíčků -----------------------------------------------
+# --- package manager tips ----------------------------------------------------
 
-# Poznámka: .deb/.rpm balíčky se dnes staví a GPG-podepisují
-# (.github/workflows/package.yml) a přikládají se ke GitHub Release. Ty jsou
-# od zveřejnění repozitáře anonymně stažitelné (i tak zůstávají zrcadlené na
-# veřejný GCS bucket níže — viz jeho komentář), ale žádný veřejný apt/yum
-# repozitář (signed-by / gpg --dearmor) zatím neexistuje, takže sem přesto
-# není co odkazovat.
+# Note: .deb/.rpm packages are built and GPG-signed today
+# (.github/workflows/package.yml) and attached to GitHub Releases. Since
+# this repo is private, those releases aren't anonymously downloadable
+# (they're mirrored to the public GCS bucket below regardless — see its
+# comment), and no public apt/yum repository (signed-by / gpg --dearmor)
+# exists yet either, so there's still nothing else to point at here.
 if command -v apt-get &>/dev/null || command -v dnf &>/dev/null || command -v yum &>/dev/null || command -v zypper &>/dev/null; then
   echo "Note: no public apt/yum package repository is published yet."
   echo "Signed .deb/.rpm packages are attached to GitHub Releases (and mirrored"
@@ -84,7 +84,7 @@ if command -v apt-get &>/dev/null || command -v dnf &>/dev/null || command -v yu
   echo ""
 fi
 
-# --- detekce architektury ----------------------------------------------------
+# --- architecture detection ---------------------------------------------------
 
 RAW_ARCH="$(uname -m)"
 case "${RAW_ARCH}" in
@@ -97,22 +97,22 @@ case "${RAW_ARCH}" in
 esac
 log "detected architecture: ${ARCH}"
 
-# Veřejná distribuce: GitHub repo je od zveřejnění repozitáře veřejné, takže
-# GitHub Releases jsou dnes taky anonymně stažitelné — tenhle skript ale dál
-# míří na veřejný GCS bucket, který release.yml zrcadlí při každém tagovaném
-# releasu (viz .github/workflows/release.yml). Zůstává primární distribuční
-# cestou: je to jediné místo, kde binárka, checksums.txt, .sig soubory a
-# cosign.pub leží pohromadě pro jedno ověření.
+# Distribution: this repo is private, so GitHub Releases aren't anonymously
+# downloadable — this script instead targets the public GCS bucket that
+# release.yml mirrors to on every tagged release (see
+# .github/workflows/release.yml). That mirror is the actual distribution
+# path: it's the one place where the binary, checksums.txt, .sig files, and
+# cosign.pub all live together for a single point of verification.
 GCS_BASE_URL="https://storage.googleapis.com/sencai-agent-downloads"
 BINARY_URL="${BINARY_URL:-${GCS_BASE_URL}/latest/sencai-agent-linux-${ARCH}}"
 CHECKSUMS_URL="${CHECKSUMS_URL:-${GCS_BASE_URL}/latest/checksums.txt}"
-# Volitelné cosign key-based ověření (viz níže) — signature souboru a KMS
-# public key mirroruje release.yml na stejné místo jako binárku.
+# Optional cosign key-based verification (see below) — release.yml mirrors
+# the signature file and the KMS public key to the same place as the binary.
 SIG_URL="${SIG_URL:-${BINARY_URL}.sig}"
 COSIGN_PUBKEY_URL="${COSIGN_PUBKEY_URL:-${GCS_BASE_URL}/latest/cosign.pub}"
 BINARY_NAME="sencai-agent-linux-${ARCH}"
 
-# --- instalace binárky -------------------------------------------------------
+# --- binary installation ------------------------------------------------------
 
 install -d -m 0755 "${INSTALL_DIR}"
 
@@ -127,10 +127,10 @@ else
   log "downloading binary from ${BINARY_URL}"
   curl -fsSL "${BINARY_URL}" -o "${DOWNLOADED_BINARY}"
 
-  # Povinné ověření integrity: SHA-256 checksum ze stejného release manifestu.
-  # Bez tohoto ověření by kompromitovaný/MITM download vedl k tichému spuštění
-  # neautorizovaného binárního souboru s root právy (viz release.yml — checksums.txt
-  # se generuje a podepisuje cosign při každém releasu).
+  # Mandatory integrity check: SHA-256 checksum from the same release manifest.
+  # Without this check, a compromised/MITM download would silently run an
+  # unauthorized binary with root privileges (see release.yml — checksums.txt
+  # is generated and cosign-signed on every release).
   log "downloading checksums manifest from ${CHECKSUMS_URL}"
   curl -fsSL "${CHECKSUMS_URL}" -o "${DOWNLOAD_DIR}/checksums.txt"
 
@@ -147,10 +147,11 @@ else
   fi
   log "checksum verified: ${ACTUAL_SHA256}"
 
-  # Volitelné ověření cosign key-based podpisem (KMS-signed, viz release.yml).
-  # Toto je doplněk k povinné sha256 kontrole výše, ne náhrada — pokud cosign
-  # není nainstalovaný, krok se přeskočí s jasnou hláškou a sha256 checksum
-  # zůstává jediným (povinným) základem ověření integrity.
+  # Optional verification via a cosign key-based signature (KMS-signed, see
+  # release.yml). This is a supplement to the mandatory sha256 check above,
+  # not a replacement — if cosign isn't installed, the step is skipped with
+  # a clear message, and the sha256 checksum remains the sole (mandatory)
+  # basis for integrity verification.
   if command -v cosign &>/dev/null; then
     log "cosign found — verifying key-based signature (optional, in addition to sha256)"
     curl -fsSL "${SIG_URL}" -o "${DOWNLOAD_DIR}/${BINARY_NAME}.sig"
@@ -171,7 +172,7 @@ else
   install -m 0755 "${DOWNLOADED_BINARY}" "${BINARY_PATH}"
 fi
 
-# --- konfigurace + systemd unit ----------------------------------------------
+# --- configuration + systemd unit ---------------------------------------------
 
 install -d -m 0700 "${CONFIG_DIR}"
 
@@ -203,7 +204,7 @@ WantedBy=multi-user.target
 EOF
 fi
 
-# --- enrollment --------------------------------------------------------------
+# --- enrollment ----------------------------------------------------------------
 
 log "enrolling with gateway ${SENCAI_GATEWAY_URL}"
 ENROLL_ARGS=(enroll --gateway "${SENCAI_GATEWAY_URL}" --token "${SENCAI_TOKEN}")
@@ -236,7 +237,7 @@ else
 fi
 "${BINARY_PATH}" "${ENROLL_ARGS[@]}"
 
-# --- spuštění služby ---------------------------------------------------------
+# --- starting the service -------------------------------------------------------
 
 log "enabling and starting service"
 systemctl daemon-reload

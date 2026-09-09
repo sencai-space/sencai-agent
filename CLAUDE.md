@@ -1,420 +1,440 @@
 # CLAUDE.md — sencai-agent
 
-Lehký hostitelský agent (Go binárka), který se zaregistruje u **agent-gateway**,
-odesílá heartbeaty s telemetrií a přijímá aktualizace schopností a příkaz
-k odvolání přes WebSocket-over-TLS s mTLS klientským certifikátem.
+Context for contributors and maintainers of this repository.
+
+A lightweight host agent (Go binary) that enrolls with **agent-gateway**,
+sends telemetry heartbeats, and receives capability updates and revocation
+commands over a WebSocket-over-TLS connection secured with an mTLS client
+certificate.
 
 ---
 
-## Účel
+## Purpose
 
-`sencai-agent` běží na spravovaném hostiteli (VM/server) zákazníka. Jeho úkolem je:
+`sencai-agent` runs on a customer's managed host (VM/server). Its job is to:
 
-1. **Enroll** — vyměnit jednorázový enrollment token za mTLS klientský
-   certifikát vydaný agent-gateway a uložit konfiguraci do `/etc/sencai-agent/`.
-2. **Heartbeat** — každých 30 s odeslat snímek telemetrie (CPU, paměť, disk).
-3. **Capability/Revoke** — přijímat server-push zprávy: aktualizaci sady
-   schopností (perzistuje se) nebo odvolání (smaže lokální stav a zastaví službu).
+1. **Enroll** — exchange a one-time enrollment token for an mTLS client
+   certificate issued by agent-gateway, and write the resulting
+   configuration to `/etc/sencai-agent/`.
+2. **Heartbeat** — send a telemetry snapshot (CPU, memory, disk) every 30s.
+3. **Capability/Revoke** — receive server-push messages: a capability-set
+   update (persisted to disk) or a revocation (wipes local state and stops
+   the service).
 
-Páruje se se službou **agent-gateway** (port `4400`) a se **sencai-backend (Go)**'s
-content-typem `sencai-agent` (`/api/v1/sencai-agents`), který eviduje registrované
-agenty a jejich stav — repointed ze Strapi 2026-07-29; Strapi i její databáze byly
-smazány 2026-07-30 (viz monorepo `CLAUDE.md`).
+It pairs with the **agent-gateway** service (port `4400`) and with
+**sencai-backend**, which tracks each enrolled agent and its status.
 
 ---
 
-## Architektura
+## Architecture
 
-CLI (cobra) má čtyři příkazy:
+The CLI (cobra) has four commands:
 
-| Příkaz | Popis |
-|--------|-------|
-| `sencai-agent enroll --gateway <url> --token <t>` | registrace, uloží certy + config |
-| `sencai-agent start` | naváže perzistentní WSS+mTLS spojení, heartbeat smyčka |
-| `sencai-agent status` | vypíše config, platnost certifikátu, dostupnost gateway |
-| `sencai-agent update` | zkontroluje dostupnost nové verze a aplikuje podepsanou aktualizaci |
+| Command | Description |
+|---------|-------------|
+| `sencai-agent enroll --gateway <url> --token <t>` | enrollment — stores certs + config |
+| `sencai-agent start` | opens a persistent WSS+mTLS connection, heartbeat loop |
+| `sencai-agent status` | prints config, certificate validity, gateway reachability |
+| `sencai-agent update` | checks for a new version and applies a signed update |
 
-### Tok
+### Flow
 
 ```
 enroll:
   POST <gateway>/enroll {enrollment_token, hostname, os, arch, version}
     ← {agent_id, cert, key, ca_cert, capabilities}
-  → zápis certs do /etc/sencai-agent/certs/{cert,key,ca}.pem
-  → zápis /etc/sencai-agent/config.yaml
+  → write certs to /etc/sencai-agent/certs/{cert,key,ca}.pem
+  → write /etc/sencai-agent/config.yaml
 
 start:
-  wss://<gateway-host>/ws  (mTLS klientský cert)
-  → heartbeat každých 30 s
-  → read-loop pro server-push
-  → výpadek → reconnect s exponenciálním backoffem (1s → 60s, reset po 30s stabilního spojení)
+  wss://<gateway-host>/ws  (mTLS client cert)
+  → heartbeat every 30s
+  → read-loop for server-push messages
+  → disconnect → reconnect with exponential backoff (1s → 60s, reset after 30s of a stable connection)
 
 revoke:
-  server pošle {type:"revoke", reason}
+  server sends {type:"revoke", reason}
   → os.RemoveAll(/etc/sencai-agent)
   → best-effort `systemctl stop sencai-agent`
-  → proces skončí s exit 0
+  → process exits 0
 ```
 
-### Struktura kódu
+### Code layout
 
 ```
 main.go                       # entrypoint → cmd.Execute()
 cmd/
   root.go                     # cobra root, --config flag, AgentVersion var (ldflags-overridable)
-  enroll.go                   # POST /enroll, zápis certů + configu
+  enroll.go                   # POST /enroll, writes certs + config
   start.go                    # signal handling + ws.Client.Run
   status.go                   # config + x509 expiry + TCP dial reachability
   update.go                   # sencai-agent update — ring-based signed self-update
 internal/
-  cis/                         # Lynis CIS hardening scan (F2.AGT.06)
+  cis/                         # Lynis CIS hardening scan
   config/config.go            # Load/Save YAML, ConfigDir, DataDir
-  inventory/                  # software inventory + EOL detection (F2.AGT.05) + Docker/K8s-node BOM (Modul B FLEET.B.02)
-  logshipper/                  # log shipping do Loki s PII redakcí (F2.AGT.03)
-  metrics/collector.go        # gopsutil sběr (cpu/mem/disk/host)
-  patch/                      # patch scan + apply + maintenance window (F2.AGT.04)
-  probe/                      # custom probe: hardcoded binary allowlist + rate-limited exec (Modul B FLEET.B.06)
-  pushgateway/                # Prometheus Pushgateway push klient (F2.AGT.02)
-  quarantine/                 # síťová izolace TOHOTO hostitele — iptables OUTPUT DROP (F2.FLEET.08)
-  runbook/                     # alert-triggered runbook executor (F2.AGT.07)
+  inventory/                  # software inventory + EOL detection + Docker/K8s-node BOM
+  logshipper/                  # log shipping to Loki with PII redaction
+  metrics/collector.go        # gopsutil collection (cpu/mem/disk/host)
+  patch/                      # patch scan + apply + maintenance window
+  probe/                      # custom probes: hardcoded binary allowlist + rate-limited exec
+  pushgateway/                # Prometheus Pushgateway push client
+  quarantine/                 # network isolation for THIS host — iptables OUTPUT DROP
+  runbook/                     # alert-triggered runbook executor
   update/updater.go           # self-update: CheckAndApply, VerifyChecksum, AtomicReplace, Rollback, RingAssignment
-  whitelist/whitelist.go      # deny-by-default capability whitelist (F2.FLEET.01)
-  ws/client.go                # WSS+mTLS klient, heartbeat, reconnect, revoke, whitelist-gated caps
+  whitelist/whitelist.go      # deny-by-default capability whitelist
+  ws/client.go                # WSS+mTLS client, heartbeat, reconnect, revoke, whitelist-gated capabilities
 .github/
   workflows/ci.yml            # PR build: go build + vet + test
-  workflows/release.yml       # Release: cross-compile + cosign KMS (key-based) signing + SBOM + GHCR push + GCS mirror
-  workflows/package.yml       # deb/rpm balíčky přes nfpm + GPG signing (F2.FLEET.02)
-nfpm.yaml                     # nfpm konfigurace pro .deb/.rpm balíčky
+  workflows/release.yml       # release: cross-compile + cosign KMS (key-based) signing + SBOM + GHCR push + GCS mirror
+  workflows/package.yml       # .deb/.rpm packages via nfpm + GPG signing
+nfpm.yaml                     # nfpm configuration for .deb/.rpm packages
 scripts/postinstall.sh        # deb/rpm postinstall — systemctl enable
 scripts/preremove.sh          # deb/rpm preremove — systemctl stop
 systemd/sencai-agent.service  # systemd unit (root, CAP_NET_ADMIN)
 install.sh                    # root installer (curl|bash)
 Dockerfile                    # multi-stage → scratch — host-fleet sencai-agent binary
-cmd/k8sagent/main.go          # entrypoint — samostatná binárka, viz sekce níže
-internal/k8s/                 # config, register/heartbeat HTTP klient, client-go collector, Run smyčka
-Dockerfile.k8sagent           # multi-stage → scratch — cmd/k8sagent binárka (sencai-k8s-agent image)
+cmd/k8sagent/main.go          # entrypoint — separate binary, see section below
+internal/k8s/                 # config, register/heartbeat HTTP client, client-go collector, Run loop
+Dockerfile.k8sagent           # multi-stage → scratch — cmd/k8sagent binary (sencai-k8s-agent image)
 ```
 
 ---
 
-## `cmd/k8sagent` — in-cluster Kubernetes agent (jiná binárka, jiný image)
+## `cmd/k8sagent` — in-cluster Kubernetes agent (a different binary, a different image)
 
-**Není totéž co host-fleet `sencai-agent` výše** — sdílí jen tenhle repo/`go.mod`,
-za běhu spolu vůbec nemluví. `cmd/k8sagent` se nikdy neenrolluje do
-`agent-gateway`, nepoužívá mTLS certifikáty ani `/etc/sencai-agent/` — jediné,
-co dělá, je mluvit s `sencai-backend`'s `/api/v1/k8s-agents/*` HTTP
-kontraktem a s in-cluster Kubernetes API (`k8s.io/client-go`,
-`rest.InClusterConfig()`).
+**Not the same thing as the host-fleet `sencai-agent` above** — it only
+shares this repo/`go.mod`; the two never talk to each other at runtime.
+`cmd/k8sagent` never enrolls with `agent-gateway`, never uses mTLS
+certificates or `/etc/sencai-agent/` — the only thing it does is speak
+**sencai-backend**'s `/api/v1/k8s-agents/*` HTTP contract and the
+in-cluster Kubernetes API (`k8s.io/client-go`, `rest.InClusterConfig()`).
 
-Nasazuje ho sourozenecký repo **`k8s-agent`** (Helm chart / flat manifest)
-jako `Deployment` s `replicas: 1` (do 2026-08-08 to byl `DaemonSet` — jeden
-pod na node vyráběl jednu nezávislou registraci clusteru na node, viz
-`k8s-agent/CLAUDE.md` sekce „Workload: Deployment, ne DaemonSet") — image
-`ghcr.io/sencai-space/sencai-k8s-agent:dev-latest`, publikovaný z tohoto
-repa vedle host-fleet `sencai-agent` image (`.github/workflows/ci.yml`'s
-`publish-dev` job, oba images stejným workflow během).
+It's deployed by a separate, sibling repository (Helm chart / flat
+manifest) as a `Deployment` with `replicas: 1` — an earlier version
+deployed it as a `DaemonSet`, which produced one independent cluster
+registration per node instead of one per cluster, which is why the
+workload type matters here — as the image
+`ghcr.io/sencai-space/sencai-k8s-agent:dev-latest`, published from this
+repo alongside the host-fleet `sencai-agent` image (built in the same CI
+workflow run as `.github/workflows/ci.yml`'s `publish-dev` job).
 
-**Vznikl proto, že DaemonSet předtím nasazoval `sencai-agent` image a
-nastavoval čtyři env proměnné, které ta binárka nikdy nečetla** (ověřeno
-`grep -rhoE 'os\.Getenv\("[A-Z_]+"\)'` napříč celým repem — jediný hit je
-`SENCAI_PUSHGATEWAY_URL`) — DaemonSet tedy vždy jen běžel, hlásil se jako
-zdravý a nedělal nic. `internal/inventory/kubernetes.go`'s vlastní
-komentář na tenhle in-cluster proces odkazoval už dřív, ale kód pro něj
-neexistoval.
+**It exists because that DaemonSet used to deploy the `sencai-agent`
+image and set four env vars that binary never read** (verified via
+`grep -rhoE 'os\.Getenv("[A-Z_]+")'` across the whole repo — the only hit
+is `SENCAI_PUSHGATEWAY_URL`) — so the DaemonSet just ran, reported
+healthy, and did nothing. `internal/inventory/kubernetes.go`'s own
+comment referenced this in-cluster process earlier, but the code for it
+didn't exist yet.
 
-### Tok (identita → register → heartbeat)
+### Flow (identity → register → heartbeat)
 
 ```
-enroll (fail-closed při startu):
-  chybí SENCAI_API_URL / SENCAI_CLUSTER_NAME / SENCAI_REGISTRATION_TOKEN
-  nebo SENCAI_HEARTBEAT_INTERVAL neparsuje jako kladné celé číslo
-    → exit 1, nikdy nespustí smyčku
+enroll (fail-closed at startup):
+  missing SENCAI_API_URL / SENCAI_CLUSTER_NAME / SENCAI_REGISTRATION_TOKEN
+  or SENCAI_HEARTBEAT_INTERVAL doesn't parse as a positive integer
+    → exit 1, never starts the loop
 
-identita (přednost před register, od 2026-08-08):
-  GET Secret <SENCAI_IDENTITY_SECRET_NAME> v namespace agenta
-    (`sencai-agent-identity` default, viz k8s-agent Helm/manifest)
-  existuje a obsahuje agentId+connectionToken → SKIP register,
-    rovnou heartbeat smyčka s touhle identitou
-  chybí / poškozený / API chyba čtení → register jako dřív
+identity (takes precedence over register):
+  GET Secret <SENCAI_IDENTITY_SECRET_NAME> in the agent's namespace
+    (default `sencai-agent-identity`, see the k8s-agent deployment's
+    Helm chart/manifest)
+  exists and contains agentId+connectionToken → SKIP register,
+    go straight into the heartbeat loop with this identity
+  missing / corrupt / API read error → register as before
 
-register (jen když žádná platná identita neexistuje; retry +
-exponenciální backoff 1s→60s, jako WSS reconnect výše):
+register (only when no valid identity exists; retry + exponential
+backoff 1s→60s, same as the WSS reconnect above):
   POST {SENCAI_API_URL}/api/v1/k8s-agents/register
     {registrationToken, clusterName, organisationId?, namespace?,
-     agentVersion?, kubernetesVersion?}   ← ŽÁDNÁ auth hlavička,
-                                             secret jde jen v těle
+     agentVersion?, kubernetesVersion?}   ← NO auth header,
+                                             the secret only travels in the body
     ← {"data":{"agentId","connectionToken","clusterName"}}
-  úspěch → zapiš agentId+connectionToken do identity Secretu
-    (best-effort — chyba zápisu se jen zaloguje, Run nespadne;
-     příští restart prostě zaregistruje znovu)
-  4xx (špatný/expirovaný token) → trvalé selhání, exit s chybou
-    (retry nikdy nepomůže, ať běží donekonečna)
-  síťová chyba / 5xx → retry s backoffem donekonečna
+  success → write agentId+connectionToken into the identity Secret
+    (best-effort — a write failure is only logged, Run doesn't crash;
+     the next restart will simply register again)
+  4xx (bad/expired token) → permanent failure, exit with an error
+    (retrying would never help, however long it runs)
+  network error / 5xx → retry with backoff indefinitely
 
-heartbeat (každých SENCAI_HEARTBEAT_INTERVAL, default 30s):
+heartbeat (every SENCAI_HEARTBEAT_INTERVAL, default 30s):
   POST {SENCAI_API_URL}/api/v1/k8s-agents/{agentId}/heartbeat
-    hlavička X-K8s-Agent-Token: <connectionToken>   ← NIKDY Authorization,
-                                                        NIKDY registrationToken
+    header X-K8s-Agent-Token: <connectionToken>   ← NEVER Authorization,
+                                                      NEVER registrationToken
     {nodeCount?, podCount?, namespaceCount?, agentVersion?, kubernetesVersion?}
-  404/401/403 → connectionToken už neplatí → re-registruj (bounded, viz níže)
-    (backend dnes vždy vrací 404 pro obojí "agent neexistuje" i "token
-     nesedí" — existence-oracle-safe kolaps, viz
-     sencai-backend/internal/k8sagent/handler.go — 401/403 se zpracovává
-     stejně jen jako defense-in-depth pro budoucí změnu kontraktu)
-  jiná chyba (5xx apod.) → zaloguj, zkus znovu za SENCAI_HEARTBEAT_INTERVAL
+  404/401/403 → connectionToken is no longer valid → re-register (bounded, see below)
+    (the backend today always returns 404 for both "agent doesn't exist"
+     and "token doesn't match" — an existence-oracle-safe collapse;
+     401/403 are handled the same way only as defense-in-depth against a
+     future contract change)
+  other error (5xx etc.) → log, retry after SENCAI_HEARTBEAT_INTERVAL
 
-re-registrace (bounded):
-  úspěšná re-registrace → zapiš NOVOU identitu do Secretu (přepíše starou)
-  strop 5 po sobě jdoucích pokusů (reset na 0 při jakémkoliv úspěšném
-  heartbeatu) + minimální prodleva ReRegistrationCooldown (5 min, na
-  SENCAI_HEARTBEAT_INTERVAL nezávislá) mezi jednotlivými pokusy →
-    bez toho by opakovaná 404 zaplavovala backend jedním /register
-    voláním za každý heartbeat tick (default 30s, méně pokud operátor
-    interval zkrátí)
-  po vyčerpání stropu → Run vrátí chybu, proces skončí nenulovým exit
-    kódem (viditelný CrashLoopBackOff, který operátor může řešit —
-    typicky obnovení registračního tokenu — místo tichého nekonečného
-    opakování)
+re-registration (bounded):
+  successful re-registration → write a NEW identity to the Secret
+  (overwrites the old one)
+  cap of 5 consecutive attempts (reset to 0 on any successful heartbeat)
+  + a minimum delay, ReRegistrationCooldown (5 min, independent of
+  SENCAI_HEARTBEAT_INTERVAL), between attempts →
+    without this, repeated 404s would flood the backend with one
+    /register call per heartbeat tick (default 30s, less if the operator
+    shortens the interval)
+  once the cap is exhausted → Run returns an error, the process exits
+    with a non-zero code (a visible CrashLoopBackOff the operator can
+    act on — typically by refreshing the registration token — instead
+    of silently retrying forever)
 
 shutdown:
-  SIGTERM/SIGINT → signal.NotifyContext zruší kontext → čisté ukončení
+  SIGTERM/SIGINT → signal.NotifyContext cancels the context → clean shutdown
 ```
 
-**Klient NIKDY nenásleduje HTTP přesměrování (2026-08-09).**
-`NewBackendClient` instaluje `CheckRedirect`, které každý `30x` odmítne
-(`ErrRedirectRefused`) — i nad klientem, který si zavolající dodá sám.
-Důvod: `net/http` při přesměrování na jiný host strhává jen
-`Authorization`/`WWW-Authenticate`/`Cookie`/`Cookie2`, **vlastní hlavičky
-přeposílá dál** — a celá autentizace heartbeatu je vlastní hlavička
-(`X-K8s-Agent-Token`). `307`/`308` navíc přehraje i tělo požadavku, tedy
-`registrationToken`. Backend, proxy nebo unesený/špatně nastavený DNS
-záznam odpovídající přesměrováním by tak předal živé credentials cizímu
-hostu a `2xx` na konci řetězu by to zamaskoval jako zdravý heartbeat.
-Není to teoretické: `dns.hetzner.com` odpovídá `301` na jiný host.
-Ověřeno vypnutím zábradlí — bez něj `Register` přes cross-host `307`
-**uspěl** proti cizímu hostu a převzal identitu, kterou mu vrátil.
+**The client NEVER follows HTTP redirects.** `NewBackendClient` installs a
+`CheckRedirect` that rejects every `30x` (`ErrRedirectRefused`) — even on
+a client a caller supplies itself. Reason: `net/http`, when redirecting to
+a different host, only strips `Authorization`/`WWW-Authenticate`/`Cookie`/
+`Cookie2` — **it forwards custom headers as-is** — and this whole
+heartbeat authentication scheme is a custom header
+(`X-K8s-Agent-Token`). `307`/`308` also replay the request body, i.e.
+`registrationToken`. A backend, a proxy, or a hijacked/misconfigured DNS
+record that answers with a redirect would hand live credentials to an
+unrelated host, and a `2xx` at the end of the chain would mask it as a
+healthy heartbeat. This isn't theoretical: `dns.hetzner.com` is known to
+answer with a `301` to a different host. Verified by disabling the guard
+— without it, `Register` **succeeded** against an unrelated host over a
+cross-host `307` and adopted whatever identity it returned.
 
-**Chybové hlášky se před logováním čistí.** `Heartbeat`/`Register` vkládají
-tělo odpovědi serveru do textu chyby a `Run` tu chybu loguje při každém
-neúspěšném ticku — takže error page proxy/WAF, která cituje inkriminovanou
-hlavičku, by zapsala živý `connectionToken` do logu podu. Obě místa proto
-jdou přes `sanitizeErrorBody` (odstranění secretu, který ten hovor poslal,
-a teprve pak ořez na 512 B).
+**Error messages are sanitized before logging.** `Heartbeat`/`Register`
+embed the server's response body in the error text, and `Run` logs that
+error on every failed tick — so an error page from a proxy/WAF that
+echoes back the offending header would write a live `connectionToken`
+into the pod log. Both call sites therefore go through
+`sanitizeErrorBody` (strips the secret that request sent, then truncates
+to 512 bytes).
 
-**`SENCAI_API_URL` se nikdy nevypisuje syrově — jediná cesta je
-`internal/k8s/redact.go`'s `redactURL` (2026-08-09).** Ta proměnná smí
-legitimně nést basic-auth userinfo (`http://uzivatel:heslo@host`, backend za
-autentizující proxy), takže jde o reálný únik credentials, ne teorii. Místa,
-která ji renderují pro člověka, jsou **tři** — startovní banner
-(`Config.StartupLogLine`, úplně první řádek logu každého podu),
-`LoadConfig`'s hláška „is not a valid absolute URL" (kterou `main.go` posílá
-do `log.Fatalf`) a endpoint v chybách `Register`/`Heartbeat` (loguje
-`agent.go` při každém neúspěšném ticku a `health.go` ho navíc servíruje v
-těle `/readyz`). Všechny tři to dřív pouštěly ven: první bez jakékoliv
-redakce, zbylé dvě proto, že tehdejší kontrola byla `if err != nil ||
-u.User == nil { return rawURL }` — tedy přesně obráceně, než měla být.
+**`SENCAI_API_URL` is never printed raw — the only path is
+`internal/k8s/redact.go`'s `redactURL`.** That variable may legitimately
+carry basic-auth userinfo (`http://user:password@host`, a backend behind
+an authenticating proxy), so this is a real credential-leak risk, not a
+theoretical one. There are **three** places that render it for a human —
+the startup banner (`Config.StartupLogLine`, the very first line every
+pod logs), `LoadConfig`'s "is not a valid absolute URL" message (which
+`main.go` sends to `log.Fatalf`), and the endpoint field in
+`Register`/`Heartbeat` errors (logged by `agent.go` on every failed tick,
+and also served in the `/readyz` body by `health.go`). All three used to
+leak it: the first with no redaction at all, the other two because the
+guard at the time was `if err != nil || u.User == nil { return rawURL }`
+— exactly backwards from what it should have been.
 
-`redactURL` je **fail-closed**: dobře utvořená URL bez userinfo se vrací
-byte-for-byte, s userinfo přes `url.Redacted()`, a **cokoliv jiného**
-(neparsovatelná URL, nebo opaque URL typu `svc:heslo@host` — `url.Parse`
-uspěje, ale `u.User` je `nil`) dostane textový scrub, který celou userinfo
-sekci nahradí `[redacted]`. Scrub pracuje jen s authority částí, takže `@`
-v cestě nestojí operátora hostname, ale heslo obsahující `@` zmizí celé
-(vyhrává poslední `@` v authority). `redactURLError` totéž dělá s
-`*url.Error` z `net/http` — `http.NewRequestWithContext` vrací ten od
-`url.Parse` se **syrovým** URL polem, a `net/http`'s vlastní
-`stripPassword` je no-op na URL bez naparsované userinfo sekce.
+`redactURL` is **fail-closed**: a well-formed URL with no userinfo is
+returned byte-for-byte, one with userinfo goes through `url.Redacted()`,
+and **anything else** (an unparsable URL, or an opaque URL like
+`svc:password@host` where `url.Parse` succeeds but `u.User` is `nil`)
+gets a text scrub that replaces the entire userinfo section with
+`[redacted]`. The scrub only touches the authority part, so an `@` in the
+path doesn't cost the operator the hostname, but a password containing
+`@` disappears entirely (the last `@` in the authority wins).
+`redactURLError` does the same for the `*url.Error` that `net/http`
+returns — `http.NewRequestWithContext` returns the one from `url.Parse`
+with the **raw** URL field, and `net/http`'s own `stripPassword` is a
+no-op on a URL whose userinfo section didn't parse.
 
-**Proč `StartupLogLine` není prostý `Printf` v `main()`:** `main()` je z
-testu nedosažitelný (skončí na `rest.InClusterConfig` dávno předtím, než
-cokoliv zaloguje), takže `Printf` tam jde pojistit jen testem, který si
-formátovací řetězec přepíše a assertuje na vlastní kopii. Formátování proto
-žije v `internal/k8s/config.go` a binárka volá tutéž funkci jako test.
-`TestAPIURLPasswordNeverReachesLog` (v `logleak_test.go`) prožene URL s
-heslem všemi třemi cestami a assertuje **obsah zachyceného log bufferu**,
-ne to, že „kód neloguje".
+**Why `StartupLogLine` isn't a plain `Printf` in `main()`:** `main()` is
+unreachable from a test (it exits at `rest.InClusterConfig` long before
+logging anything), so a `Printf` there could only be pinned down by a
+test that rewrites the format string and asserts against its own copy.
+The formatting therefore lives in `internal/k8s/config.go`, and the
+binary calls the same function the test does.
+`TestAPIURLPasswordNeverReachesLog` (in `logleak_test.go`) runs a URL
+with a password through all three paths and asserts on the **captured
+log buffer's contents**, not on "the code doesn't log it".
 
-### Liveness/readiness endpointy (`internal/k8s/health.go`, 2026-08-09)
+### Liveness/readiness endpoints (`internal/k8s/health.go`)
 
-Binárka do 2026-08-09 **neměla žádný HTTP povrch**, takže `k8s-agent`'s
-Deployment nemohl mít probe žádného druhu — a to zrovna u workloadu,
-jehož zdokumentovaná, jednou už reálně nastalá porucha je „kontejner
-běží, hlásí se jako zdravý, nedělá nic". Naslouchá se na
-`SENCAI_HEALTH_ADDR` (default `:8081`; **explicitně prázdná** hodnota
-listener vypne — `LoadConfig` používá `os.LookupEnv`, takže „nastaveno na
-prázdno" a „nenastaveno" jsou schválně různé vstupy; neparsovatelná
-hodnota je fail-closed chyba).
+Until this was added, the binary had **no HTTP surface at all**, so the
+Deployment that runs it couldn't have a probe of any kind — for a
+workload whose one documented, previously-real failure mode is
+"container runs, reports healthy, does nothing". It listens on
+`SENCAI_HEALTH_ADDR` (default `:8081`; an **explicitly empty** value
+disables the listener — `LoadConfig` uses `os.LookupEnv`, so "set to
+empty" and "unset" are deliberately different inputs; an unparsable
+value is a fail-closed error).
 
-⚠️ **`net.SplitHostPort` NENÍ validace portu** — dělí jen na posledním
-dvojtečce a co je za ní vůbec nezkoumá. `":abc"`, `":-1"`, `":0"`, `":"`
-i `":99999"` z něj vyjdou s `err == nil`. `LoadConfig` proto port navíc
-parsuje a vynucuje rozsah 1–65535. Nejzrádnější z těch hodnot je `":0"`:
-ta se **úspěšně nabinduje** na náhodný ephemeral port, takže startovní
-log hlásí naslouchající health endpointy, kubelet probuje port z
-manifestu, kde nikdo neodpovídá, a pod se restartuje donekonečna z
-důvodu, který jeho vlastní log popírá. Bind chyba je tu záměrně
-nefatální (zabít funkčního agenta kvůli konfliktu portu je horší
-výsledek), takže špatnou hodnotu nezachytí nic jiného než tahle
-validace.
+⚠️ **`net.SplitHostPort` is NOT port validation** — it only splits on
+the last colon and never inspects what follows it. `":abc"`, `":-1"`,
+`":0"`, `":"` and `":99999"` all come back with `err == nil`.
+`LoadConfig` therefore additionally parses the port and enforces the
+1–65535 range. The nastiest of those values is `":0"`: it **binds
+successfully** to a random ephemeral port, so the startup log reports
+listening health endpoints, the kubelet probes the port from the
+manifest where nothing answers, and the pod restarts forever for a
+reason its own log denies. A listener bind failure is deliberately
+non-fatal here (killing a working agent over a port conflict is a worse
+outcome), so only this validation catches a bad value.
 
-| Endpoint | Otázka | Selže když |
-|----------|--------|------------|
-| `/healthz` (liveness) | Postupuje register→heartbeat smyčka vůbec? | `max(4× interval, 2 min)` bez jakéhokoliv pokroku |
-| `/readyz` (readiness) | Je agent zaregistrovaný A přijímá backend jeho heartbeaty? | není identita, nebo `max(3× interval, 90 s)` bez přijatého heartbeatu |
+| Endpoint | Question | Fails when |
+|----------|----------|------------|
+| `/healthz` (liveness) | Is the register→heartbeat loop making progress at all? | `max(4× interval, 2 min)` with no progress |
+| `/readyz` (readiness) | Is the agent registered AND does the backend accept its heartbeats? | no identity yet, or `max(3× interval, 90s)` with no accepted heartbeat |
 
-**Liveness je záměrně NEZÁVISLÁ na dostupnosti backendu.** Restart cizí
-výpadek neopraví; liveness navázaná na vzdálenou závislost udělá z jednoho
-incidentu fleet-wide CrashLoopBackOff, který ten incident přežije. Pokrok
-značí každý pokus o registraci (včetně každého backoff retry, strop 60 s)
-i každý pokus o heartbeat — takže ji shodí jen skutečně zaseknutý proces.
+**Liveness is deliberately INDEPENDENT of backend availability.** A
+restart won't fix an outage elsewhere; liveness tied to a remote
+dependency turns one incident into a fleet-wide CrashLoopBackOff that
+outlives the incident. Progress is counted on every registration attempt
+(including every backoff retry, capped at 60s) and every heartbeat
+attempt — so only a genuinely stuck process trips it.
 
-**Readiness je ta provozně zajímavá.** Před nasazením není žádná Service,
-takže její selhání nic neodřízne — přináší (a) viditelný, alertovatelný
-NotReady stav a (b) gating rolloutu: s `maxUnavailable: 0`/`maxSurge: 1`
-se nový pod, který se nedokáže zaregistrovat, nikdy nestane Ready, takže
-rollout uvázne místo aby nahradil funkční pod rozbitým. Identita načtená
-z persistovaného Secretu se počítá stejně jako čerstvá registrace — jinak
-by pod, který registraci přeskočil, hlásil NotReady po celý svůj život.
+**Readiness is the operationally interesting one.** There's no Service
+in front of this workload, so its failure doesn't cut anything off —
+what it buys is (a) a visible, alertable NotReady state and (b) rollout
+gating: with `maxUnavailable: 0`/`maxSurge: 1`, a new pod that can't
+register never becomes Ready, so the rollout stalls instead of replacing
+a working pod with a broken one. Identity loaded from a persisted Secret
+counts the same as a fresh registration — otherwise a pod that skipped
+registration would report NotReady for its entire life.
 
-**Ani jeden endpoint nevrací statickou 200** — statický health je horší
-než žádný, protože z „zaseknuto / nikdy nezaregistrováno / všechny
-heartbeaty odmítnuté" udělá zelené zaškrtnutí. Tělo (JSON) nese čítače,
-stáří a poslední chybu heartbeatu (ořez 256 B). **Pozor: `kubectl describe
-pod` to tělo neukáže** — kubelet do události dává jen `HTTP probe failed
-with statuscode: <kód>` a tělo odpovědi z ní záměrně vynechává (upstream
-`pkg/probe/http/http.go`, viz kubernetes/kubernetes#99425; chování upstream
-Kubernetes, odsud neověřitelné). Čte se `kubectl port-forward … 8081:8081`
-+ `curl -s localhost:8081/readyz`; do 2026-08-09 tady stálo, že ho ukáže
-`kubectl describe pod`.
+**Neither endpoint ever returns a static 200** — a static health check
+is worse than none, because it turns "stuck / never registered / every
+heartbeat rejected" into a green checkmark. The body (JSON) carries
+counters, age, and the last heartbeat error (truncated to 256 bytes).
+**Note: `kubectl describe pod` will not show that body** — the kubelet
+only puts `HTTP probe failed with statuscode: <code>` into the event and
+deliberately omits the response body from it (upstream Kubernetes
+behavior, not independently verifiable from this repo). Read it with
+`kubectl port-forward … 8081:8081` + `curl -s localhost:8081/readyz`.
 
-`Health` **nikdy nedostane ani neuloží** agentId ani žádný
-token — tělo je čitelné pro cokoliv, co dosáhne na pod IP (assertnuto
-testem, ne jen konvencí).
+`Health` **never receives or stores** the agentId or any token — the
+body is readable by anything that can reach the pod IP (asserted by a
+test, not just convention).
 
-**Proč HTTP, a ne `exec` probe:** image je `FROM scratch` — znovu
-spuštěný potomek by neviděl in-memory stav rodiče a musel by si vyrobit
-IPC přes soubor v `/tmp`, aby odpověděl na otázku, na kterou dva HTTP
-handlery odpovídají přímo. Selhání bindu listeneru se hlasitě loguje, ale
-**není fatální** — vlastní práce agenta funguje i bez probes a zabít
-funkčního agenta kvůli konfliktu portu je horší výsledek než zhoršená
-observabilita.
+**Why HTTP, not an `exec` probe:** the image is `FROM scratch` — a
+re-spawned child process wouldn't see the parent's in-memory state and
+would need to build its own IPC via a file in `/tmp` to answer a
+question the two HTTP handlers answer directly. A listener bind failure
+is logged loudly but **is not fatal** — the agent's actual job still
+works without probes, and killing a working agent over a port conflict
+is a worse outcome than degraded observability.
 
-**Proč perzistence vůbec existuje (nález 2026-08-08).** Bez ní se agent po
-KAŽDÉM restartu (rollout, upgrade uzlu, OOM kill, evikce) registroval od
-nuly. Registrační token má výchozí TTL 24 h (strop 7 dní,
-`sencai-backend/internal/k8sagent/regtoken.go`), takže restart po
-expiraci tokenu znamenal trvale odmítnutou re-registraci → `Fatalf` →
-exit 1 → **CrashLoopBackOff, ze kterého se agent sám nikdy nedostal**. I
-"úspěšný" restart navíc vyráběl nový duplicitní záznam clusteru na
-serveru (server-side dedup je mimo scope tohoto repa). Identita se
-ukládá do Kubernetes Secretu (`internal/k8s/identity.go`), nikdy na disk
-— pod má `readOnlyRootFilesystem: true` a `/tmp` je `emptyDir`, který
-restart nepřežije, Secret ano.
+**Why persistence exists at all.** Without it, the agent re-registered
+from scratch on EVERY restart (rollout, node upgrade, OOM kill,
+eviction). Registration tokens default to a 24h TTL (capped at 7 days)
+on the backend side, so a restart after the token expired meant a
+permanently rejected re-registration → `Fatalf` → exit 1 → **a
+CrashLoopBackOff the agent could never recover from on its own.** Even a
+"successful" restart also produced a new, duplicate cluster record on
+the backend (server-side dedup is out of scope for this repo). Identity
+is stored in a Kubernetes Secret (`internal/k8s/identity.go`), never on
+disk — the pod runs with `readOnlyRootFilesystem: true` and `/tmp` is an
+`emptyDir`, which doesn't survive a restart; the Secret does.
 
-### Sběr metrik (`internal/k8s/collector.go`)
+### Metrics collection (`internal/k8s/collector.go`)
 
-Node/pod/namespace počty přes `k8s.io/client-go` (`v0.31.14`, poslední
-verze deklarující `go 1.22.0` — sedí s tímhle repem pinnutým toolchainem
-beze změny). `List` s `Limit: 1` + čtení `ListMeta.RemainingItemCount` je
-levnější než tahat všechny objekty; pokud server `RemainingItemCount`
-nevyplní, fallback na skutečný neomezený `List`. RBAC pro tohle stačí
-`list`/`watch` — žádné `Get` se nikde nevolá, takže existující, dnes už
-zúžené ClusterRole (SEC-259, `k8s-agent` repo) nepotřebovalo žádnou změnu.
+Node/pod/namespace counts via `k8s.io/client-go` (`v0.31.14`, the last
+version declaring `go 1.22.0` — matches this repo's pinned toolchain with
+no change needed). `List` with `Limit: 1` plus reading
+`ListMeta.RemainingItemCount` is cheaper than pulling every object; if
+the server doesn't populate `RemainingItemCount`, it falls back to a
+real unbounded `List`. This only needs `list`/`watch` RBAC — no `Get` is
+ever called, so the existing, already-narrowed ClusterRole in the
+k8s-agent deployment needed no change.
 
-Selhání čtení jednoho typu zdroje (např. `pods`) nikdy nezastaví ostatní a
-nikdy se nepošle jako `0` — pole se v heartbeat těle prostě vynechá
-(`omitempty` na `nil` pointeru). Server verze (`kubernetesVersion`) se
-čte přes `Discovery().ServerVersion()` — nevyžaduje žádné extra RBAC
-(`/version` je bindnutý na `system:discovery` pro každého autentizovaného
-volajícího defaultně).
+A failure reading one resource type (e.g. `pods`) never blocks the
+others and is never reported as `0` — the field is simply omitted from
+the heartbeat body (`omitempty` on a `nil` pointer). The server version
+(`kubernetesVersion`) is read via `Discovery().ServerVersion()` — this
+needs no extra RBAC (`/version` is bound to `system:discovery` for every
+authenticated caller by default).
 
-### Testování
+### Testing
 
-`internal/k8s/*_test.go` — HTTP kontrakt přes `httptest.Server`
-(přesný tvar požadavků/hlaviček, 404/401/403→re-register, permanent-vs-
-transient registrace), Kubernetes přes `k8s.io/client-go/kubernetes/fake`
-(counting logic, partial-failure-never-zeroes-other-fields, server verze).
-`identity_test.go` pokrývá `LoadIdentity`/`SaveIdentity` samostatně
-(chybějící/částečný/cizí-namespace Secret, create-vs-update). `agent_test.go`
-pokrývá celý `Run()` běh end-to-end přes fake klienty: uložená identita →
-žádné volání `/register`; chybějící identita → registrace + zápis do
-Secretu se správným obsahem; heartbeat 404 → zahození identity +
-re-registrace + přepsání Secretu; opakovaná 404 nikdy nevede k nekonečné
-smyčce (bounded pokusy, ověřeno počtem volání `/register`, ne jen
-timeoutem); `connectionToken` se nikdy neobjeví v zachyceném log výstupu
-(assertnuto na obsahu bufferu, ne jen že kód "neloguje").
+`internal/k8s/*_test.go` — HTTP contract via `httptest.Server` (exact
+shape of requests/headers, 404/401/403→re-register, permanent-vs-
+transient registration failures), Kubernetes via
+`k8s.io/client-go/kubernetes/fake` (counting logic,
+partial-failure-never-zeroes-other-fields, server version).
+`identity_test.go` covers `LoadIdentity`/`SaveIdentity` in isolation
+(missing/partial/foreign-namespace Secret, create-vs-update).
+`agent_test.go` covers a full `Run()` cycle end-to-end via fake clients:
+stored identity → no `/register` call; missing identity → registration +
+a write to the Secret with the right content; heartbeat 404 → identity
+discarded + re-registration + Secret overwritten; repeated 404 never
+causes an infinite loop (bounded attempts, verified by the number of
+`/register` calls, not just a timeout); `connectionToken` never shows up
+in captured log output (asserted against buffer contents, not just that
+the code "doesn't log it").
 
 ---
 
-## Supply-chain security (F2.FLEET.01)
+## Supply-chain security
 
-### Distribuce: veřejné repo + veřejný GCS mirror
+### Distribution: private repo + public GCS mirror
 
-**`sencai-agent` GitHub repo je veřejné** (rozhodnutí majitele — zákazník,
-který si tenhle binární soubor pouští pod rootem, má vidět, co dělá, ne jen
-věřit podepsanému artefaktu; viz `README.md`'s License sekce). GitHub
-Releases tam jsou build/versioning zdroj pravdy a jsou dnes anonymně
-stažitelné stejně jako dřív jen autentizovaně.
+**The `sencai-agent` source repository is private.** What ships to
+customers is the **build**, not the source: signed binaries,
+`checksums.txt`, `.sig` signature files, `cosign.pub`, and `install.sh`
+are mirrored to a public GCS bucket on every tagged release. That mirror
+is the only way a customer actually obtains this agent — GitHub Releases
+on a private repo aren't anonymously downloadable, which is the reason
+this mirror exists at all.
 
-⚠️ **Historie repa se přitom vědomě nepřepisovala.** Dva starší commity nesou
-infrastrukturní identifikátory (`gs://sencai-agent-downloads`, KMS klíč
-`projects/sencaispace/.../cryptoKeys/agent-signing`, e-mail servisního účtu
-release podepisovače) — jsou to záměrné kotvy důvěry, ne uniklá tajemství.
-Workload Identity Federation vazba i `principalSet` v podepisovacím
-servisním účtu jsou připnuté na `assertion.repository ==
-'sencai-space/sencai-agent'`, takže fork repozitáře nic z toho nezmintí, a
-žádný skutečný secret (klíč, token) v gitu není — jen jméno bucketu, cesta ke
-klíči a e-mail účtu bez klíče.
-
-`install.sh` i tenhle dokument přesto dál míří na veřejný GCS bucket
+`install.sh` and this document both point at the public GCS bucket
 `gs://sencai-agent-downloads`
-(`https://storage.googleapis.com/sencai-agent-downloads`), který
-`release.yml` zrcadlí při každém tagovaném releasu — zůstává primární
-distribuční cestou, protože je to skutečně to, na co `install.sh`,
-self-updater i `release.yml` míří, a kde binárka, `checksums.txt`, `.sig`
-soubory a `cosign.pub` leží pohromadě pro jedno místo ověření. Layout:
-`/v<verze>/<artefakt>` plus kopie do `/latest/` (binárky, `checksums.txt`,
-`.sig` soubory, `cosign.pub`, `install.sh`).
+(`https://storage.googleapis.com/sencai-agent-downloads`), which
+`release.yml` mirrors on every tagged release — it's where the binaries,
+`checksums.txt`, `.sig` files, and `cosign.pub` all live together for a
+single place to verify from. Layout: `/v<version>/<artifact>` plus a
+copy in `/latest/` (binaries, `checksums.txt`, `.sig` files,
+`cosign.pub`, `install.sh`).
 
-Jednorázový GCP setup potřebný k tomu, aby `release.yml` vůbec mohl
-podepisovat (Workload Identity Federation pool/provider, servisní účet, IAM
-grant) je mimo tenhle veřejný repozitář — viz
-`orchestration/docs/sencai-agent-release-setup.md`.
+⚠️ **A handful of infrastructure identifiers are named outright in this
+document, in `install.sh`, and in the repo's own history** — the GCS
+bucket name above, the KMS key path and the release signer's
+service-account email below. That's deliberate: they're the trust
+anchors a customer verifies a downloaded binary against, not leaked
+secrets. Both the Workload Identity Federation binding and the
+`principalSet` on the signing service account are pinned to
+`assertion.repository == 'sencai-space/sencai-agent'`, and no actual
+secret (a key, a token) lives in this repo or its history — only a
+bucket name, a key path, and a service-account email with no key
+attached.
+
+The one-time GCP setup needed for `release.yml` to be able to sign at
+all (a Workload Identity Federation pool/provider, a service account,
+IAM grants) lives outside this repository, in internal documentation.
 
 ### CI/CD — cosign (KMS key-based) + SBOM
 
-`.github/workflows/release.yml` je spuštěn na push tagu `v*` nebo manuálně.
+`.github/workflows/release.yml` runs on a `v*` tag push, or manually.
 
-Postup:
+Steps:
 
-1. Cross-kompilace pro linux/amd64 a linux/arm64 (`CGO_ENABLED=0`), verze
-   injektována přes `-ldflags -X github.com/sencai/sencai-agent/cmd.AgentVersion=<tag>`.
+1. Cross-compile for linux/amd64 and linux/arm64 (`CGO_ENABLED=0`),
+   version injected via
+   `-ldflags -X github.com/sencai/sencai-agent/cmd.AgentVersion=<tag>`.
 2. `sha256sum` manifest `checksums.txt`.
-3. Autentizace ke GCP (`google-github-actions/auth`, Workload Identity
-   Federation nebo service-account-key secret — přesné secrets viz komentář
-   v `release.yml` hlavičce).
-4. `cosign sign-blob --yes --key gcpkms://...` (key-based, **ne** keyless) —
-   podepisovací klíč žije v GCP KMS:
+3. Authenticate to GCP (`google-github-actions/auth`, Workload Identity
+   Federation or a service-account-key secret — see the comment at the
+   top of `release.yml` for the exact secrets used).
+4. `cosign sign-blob --yes --key gcpkms://...` (key-based, **not**
+   keyless) — the signing key lives in GCP KMS:
    `projects/sencaispace/locations/europe-west3/keyRings/sencai-release/cryptoKeys/agent-signing/cryptoKeyVersions/1`
-   (EC_SIGN_P256_SHA256). Každý binární soubor i `checksums.txt` dostane
-   `.sig`; `cosign public-key` exportuje odpovídající veřejný klíč jako
-   `cosign.pub` (žádný `.pem` certifikát — key-based signing negeneruje
-   Fulcio cert). **Proč ne keyless, i po zveřejnění repa:** původní důvod
-   (repo je privátní, keyless by publikoval identitu repa/workflow do
-   veřejného Rekor transparency logu) od zveřejnění neplatí — key-based ale
-   zůstává, protože `cosign.pub` je stabilní kotva důvěry, kterou si
-   zákazník jednou stáhne a připne (`--key cosign.pub`), zatímco keyless
-   vyžaduje online dostupný Rekor a ověřování přes certifikátový řetězec při
-   každé jednotlivé verifikaci — horší vlastnost pro binárku ověřovanou
-   opakovaně na produkčních hostech.
-5. `anchore/sbom-action` generuje `sbom.spdx.json` (SPDX formát).
-6. Docker image pushnut na `ghcr.io/sencai-space/sencai-agent:<tag>` (dřívější
-   `ghcr.io/sencai/…` byl reálný rozpor s `dev-latest`, opraveno 2026-08-31).
-7. Artefakty (binárky, `checksums.txt`, `.sig`, `cosign.pub`, `install.sh`)
-   nahrány do `gs://sencai-agent-downloads/<verze>/` i `/latest/`.
+   (EC_SIGN_P256_SHA256). Every binary and `checksums.txt` gets a
+   `.sig`; `cosign public-key` exports the matching public key as
+   `cosign.pub` (no `.pem` certificate — key-based signing doesn't
+   generate a Fulcio cert). **Why key-based, not keyless:** two
+   independent reasons. First, this repo is private — keyless signing
+   would publish the repo/workflow identity to the public Rekor
+   transparency log, which a private repo's CI shouldn't do. Second,
+   independent of repo visibility, `cosign.pub` is a stable trust anchor
+   a customer downloads once and pins (`--key cosign.pub`), whereas
+   keyless verification needs an online Rekor and a certificate-chain
+   check on every single verification — a worse property for a binary
+   that gets verified repeatedly on production hosts.
+5. `anchore/sbom-action` generates `sbom.spdx.json` (SPDX format).
+6. The Docker image is pushed to `ghcr.io/sencai-space/sencai-agent:<tag>`.
+7. Artifacts (binaries, `checksums.txt`, `.sig`, `cosign.pub`,
+   `install.sh`) are uploaded to `gs://sencai-agent-downloads/<version>/`
+   and `/latest/`.
 
-Verifikace staženého binárního souboru (key-based — vyžaduje `cosign.pub`,
-ne `--certificate`):
+Verifying a downloaded binary (key-based — needs `cosign.pub`, not
+`--certificate`):
 
 ```bash
 cosign verify-blob \
@@ -423,60 +443,66 @@ cosign verify-blob \
   sencai-agent-linux-amd64
 ```
 
-`install.sh` provádí tohle ověření automaticky, pokud je `cosign`
-nainstalovaný — je to doplněk k povinné sha256 checksum kontrole, ne náhrada;
-bez `cosign` na hostu se krok jen přeskočí s hláškou.
+`install.sh` performs this verification automatically if `cosign` is
+installed — it's a supplement to the mandatory sha256 checksum check,
+not a replacement; without `cosign` on the host, the step is simply
+skipped with a message.
 
-### Self-update s ring rollout
+### Self-update with ring rollout
 
-`internal/update/updater.go` implementuje (od 2026-08-08 skutečně zapojené,
-dřív byl `CheckAndApply` trvalý stub — logoval verzi/ring a vždy vrátil
-`(false, currentVersion, nil)`, roky-starý komentář odkazoval na
-"WAVE-10"):
+`internal/update/updater.go` implements (actually wired up as of a
+later release — `CheckAndApply` used to be a permanent stub that logged
+the version/ring and always returned `(false, currentVersion, nil)`):
 
-- **`RingAssignment(agentID)`** — zařadí agenta do ring-skupiny (10 / 50 / 100 %)
-  na základě prvního bajtu `agent_id`. Ring 10 dostane aktualizaci jako první.
-- **`VerifyChecksum(path, expectedHex)`** — SHA-256 ověření staženého binárního
-  souboru před nasazením.
-- **`AtomicReplace(execPath, newBinaryPath)`** — atomické nahrazení binárního
-  souboru přes `os.Rename`; záloha v `<path>.bak` pro rollback.
-- **`Rollback(execPath)`** — obnoví zálohu pokud healthcheck selže.
-- **`CheckAndApply(ctx, targetVersion, ring)`** — skutečná implementace:
-  stáhne `sencai-agent-linux-<arch>` + `checksums.txt` ze stejného veřejného
-  GCS mirroru, který používá `install.sh` (`update.DownloadBaseURL`,
-  `var`, ne `const`, aby ho testy mohly přesměrovat), ověří SHA-256
-  (fail-closed — chybějící/neshodující se checksum = žádná výměna),
-  volitelně ověří cosign podpis (stejný best-effort vzor jako `install.sh`:
-  chybějící `cosign` binárka nebo nedostupný `.sig`/`cosign.pub` se
-  přeskočí s logem, ale PŘÍTOMNÝ `cosign` s NEÚSPĚŠNOU verifikací update
-  odmítne), healthcheckne staženou binárku (`<binary> --version` musí
-  obsahovat `targetVersion` — cobra's vestavěný `--version` flag to
-  splňuje automaticky, protože release build injektuje `AgentVersion` přes
-  ldflags), teprve pak `AtomicReplace`, a healthcheckne znovu už na místě —
-  při selhání `Rollback` a chyba se vrátí volajícímu (nikdy tichý částečný
-  úspěch). `targetVersion` se nikdy nezjišťuje samo — přichází buď ze
-  server-push `update_available` zprávy (`internal/ws/client.go`'s
-  `handleUpdateAvailable`, viz JSON formáty níže), nebo z `sencai-agent
-  update --version <verze>` pro ruční/offline použití. `ring` je jen
-  informativní/auditní (loguje se) — volající (gateway push, nebo operátor
-  přes CLI flag) už tuhle konkrétní instanci vybral, takže `CheckAndApply`
-  ring znovu neověřuje jako druhou bránu.
+- **`RingAssignment(agentID)`** — assigns the agent to a ring group (10
+  / 50 / 100%) based on the first byte of `agent_id`. Ring 10 gets the
+  update first.
+- **`VerifyChecksum(path, expectedHex)`** — SHA-256 verification of the
+  downloaded binary before it's deployed.
+- **`AtomicReplace(execPath, newBinaryPath)`** — atomically replaces the
+  binary via `os.Rename`; keeps a backup at `<path>.bak` for rollback.
+- **`Rollback(execPath)`** — restores the backup if the health check
+  fails.
+- **`CheckAndApply(ctx, targetVersion, ring)`** — the actual
+  implementation: downloads `sencai-agent-linux-<arch>` +
+  `checksums.txt` from the same public GCS mirror `install.sh` uses
+  (`update.DownloadBaseURL`, a `var`, not a `const`, so tests can
+  redirect it), verifies SHA-256 (fail-closed — a missing/mismatched
+  checksum means no swap), optionally verifies the cosign signature
+  (same best-effort pattern as `install.sh`: a missing `cosign` binary
+  or an unreachable `.sig`/`cosign.pub` is skipped with a log line, but
+  a PRESENT `cosign` with a FAILED verification aborts the update),
+  health-checks the downloaded binary (`<binary> --version` must
+  contain `targetVersion` — cobra's built-in `--version` flag satisfies
+  this automatically, because the release build injects `AgentVersion`
+  via ldflags), only then calls `AtomicReplace`, and health-checks again
+  in place — on failure it `Rollback`s and returns the error to the
+  caller (never a silent partial success). `targetVersion` is never
+  discovered on its own — it always comes from either a server-push
+  `update_available` message (`internal/ws/client.go`'s
+  `handleUpdateAvailable`, see the JSON formats below) or from
+  `sencai-agent update --version <version>` for manual/offline use.
+  `ring` is informational/audit-only (it gets logged) — the caller (a
+  gateway push, or an operator via the CLI flag) already selected this
+  specific instance, so `CheckAndApply` doesn't re-check the ring as a
+  second gate.
 
-Příkaz `sencai-agent update` vyžaduje lokálně grantovanou capability
-`agent:update` (deny-by-default, stejná disciplína jako `runbook:execute`/
-`exec`/`quarantine:*`) — bez ní odmítne spustit. Po úspěšné aplikaci
-server-push cestou (`update_available`) proces sám čistě skončí
-(`errUpdateApplied` sentinel, mirror `errRevoked`), aby ho systemd's
-`Restart=always` vrátil zpátky už s novou binárkou na disku.
+The `sencai-agent update` command requires a locally granted
+`agent:update` capability (deny-by-default, same discipline as
+`runbook:execute`/`exec`/`quarantine:*`) — without it, it refuses to
+run. After a successful server-push update (`update_available`), the
+process exits cleanly on its own (`errUpdateApplied` sentinel, a mirror
+of `errRevoked`), so systemd's `Restart=always` brings it back up
+already running the new binary from disk.
 
-### Whitelist schopností (deny-by-default)
+### Capability whitelist (deny-by-default)
 
-`internal/whitelist/whitelist.go` definuje pevný seznam povolených schopností.
-`ws/client.go` filtruje každou `capabilities_update` zprávu ze server-push
-přes `whitelist.CheckCapability()` — nepovolené schopnosti jsou zahozeny a
-zalogují se jako varování.
+`internal/whitelist/whitelist.go` defines a fixed list of allowed
+capabilities. `ws/client.go` filters every `capabilities_update`
+server-push message through `whitelist.CheckCapability()` — capabilities
+not on the list are dropped and logged as a warning.
 
-Povolené schopnosti (kompletní seznam):
+Allowed capabilities (complete list):
 
 ```text
 monitor, monitor:metrics, monitor:processes, monitor:services
@@ -491,68 +517,75 @@ quarantine:isolate, quarantine:release
 probe
 ```
 
-Vše ostatní je implicitně odmítnuto. Rozšíření whitelist vyžaduje security review.
+Everything else is implicitly denied. Extending the whitelist requires a
+security review.
 
-**`probe` je jiné než `patch_management:scan`/`inventory:scan`/`cis:scan` výše:**
-u těch se lokální scan spustí vždy, capability gatuje jen odeslání výsledku.
-U `probe` gatuje samotné SPUŠTĚNÍ — bez grantu `RunDueProbes`
-(`internal/ws/client.go`) nikdy nezavolá `probe.Execute`, ať je v
-`cfg.Probes` cokoliv nakonfigurováno (viz „Custom probes" níže). Zároveň je
-`probe` úmyslně jiná capability než `exec` — `exec` je zdokumentovaný jako
-hrubozrnný "root remote exec" bez druhotného whitelistu, zatímco probe smí
-spustit jen binárku z `internal/probe.AllowedBinaries` (pevná, compile-time
-množina — `docker`, `kubectl`, `systemctl`, `journalctl`, `cat` omezené na
-`/etc/os-release`, `dpkg-query`, `rpm`). Rozšíření té množiny vyžaduje nový
-release agenta, ne runtime/server-side změnu.
+**`probe` differs from `patch_management:scan`/`inventory:scan`/`cis:scan`
+above:** for those, the local scan always runs — the capability only
+gates whether the result gets sent. For `probe`, the capability gates
+the EXECUTION itself — without a granted `RunDueProbes`
+(`internal/ws/client.go`), it never calls `probe.Execute`, no matter
+what's in `cfg.Probes` (see "Custom probes" below). `probe` is also
+deliberately a separate capability from `exec` — `exec` is documented as
+a coarse-grained "root remote exec" with no secondary whitelist, while
+probe can only run a binary from `internal/probe.AllowedBinaries` (a
+fixed, compile-time set — `docker`, `kubectl`, `systemctl`,
+`journalctl`, `cat` restricted to `/etc/os-release`, `dpkg-query`,
+`rpm`). Extending that set requires a new agent release, not a
+runtime/server-side change.
 
-**`log_shipping:system`/`log_shipping:app` — od 2026-08-08 skutečně
-kontrolované, dřív ve whitelistu existovaly, ale nic je nekontrolovalo.**
-`internal/logshipper.RunShipper` (respektive `shipOnce`, vytčené kvůli
-testovatelnosti) na každém cyklu čte `cfg.Capabilities` znovu (živý
-ukazatel sdílený s `ws.Client`, takže se `capabilities_update` doručený za
-běhu projeví bez restartu) — `log_shipping:system` gatuje sběr z journald
-(`CollectJournal`), `log_shipping:app` nezávisle gatuje sběr ze souborů
-(`CollectFiles`), symetricky k tomu, jak `quarantine:isolate`/
-`quarantine:release` negrantují jedna druhou. **`config.LogShippingEnabled`
-(`log_shipping_enabled` v config.yaml) je od stejného data taky skutečně
-čtené** — AND s neprázdným `cfg.LokiURL` (dřív gatoval shipping jen
-`LokiURL != ""`, pole `LogShippingEnabled` nemělo žádný efekt).
+**`log_shipping:system`/`log_shipping:app` — actually enforced as of a
+later release; before that they existed in the whitelist but nothing
+checked them.** `internal/logshipper.RunShipper` (specifically
+`shipOnce`, split out for testability) re-reads `cfg.Capabilities` on
+every cycle (a live pointer shared with `ws.Client`, so a
+`capabilities_update` delivered at runtime takes effect without a
+restart) — `log_shipping:system` gates collection from journald
+(`CollectJournal`), `log_shipping:app` independently gates collection
+from files (`CollectFiles`), symmetric to how `quarantine:isolate`/
+`quarantine:release` don't grant each other. **`config.LogShippingEnabled`
+(`log_shipping_enabled` in config.yaml) is also actually read as of the
+same change** — ANDed with a non-empty `cfg.LokiURL` (previously,
+shipping was gated only by `LokiURL != ""`, and the
+`LogShippingEnabled` field had no effect at all).
 
-**`agent:update` — od 2026-08-08 skutečně kontrolované** (viz „Self-update
-s ring rollout" výše) — jak CLI `sencai-agent update`, tak server-push
-`update_available` cesta odmítnou pokračovat bez tohohle grantu.
+**`agent:update` — actually enforced as of a later release** (see
+"Self-update with ring rollout" above) — both the CLI `sencai-agent
+update` and the server-push `update_available` path refuse to proceed
+without this grant.
 
-**`agent:status` — vědomě zůstává NEkontrolované, rozhodnutí, ne
-přehlédnutí.** `sencai-agent status` je čistě lokální, read-only
-diagnostický příkaz (config, platnost certu, TCP dial dostupnosti gateway)
-spouštěný s právy, které už na hostu vyžadují root/shell přístup — negatuje
-tedy nic, co by šlo zneužít vzdáleně, a defaultní capability set po
-enrollmentu je `["monitor"]` (`agent:update`/`agent:status` se negrantují
-automaticky), takže by gatování téhle konkrétní CLI příkaz rozbilo pro
-úplně každého čerstvě enrollovaného agenta bez jakéhokoliv bezpečnostního
-přínosu (nic přes `status` neopouští host). Pokud v budoucnu vznikne
-skutečná vzdálená "status report" funkce (dnes žádná neexistuje — capability
-byla čistě aspirační), tahle capability je pro ni připravená; gatovat samotný
-lokální CLI výpis bez takového reálného cíle by byl regres, ne oprava.
+**`agent:status` — deliberately left UNGATED, a decision, not an
+oversight.** `sencai-agent status` is a purely local, read-only
+diagnostic command (config, cert validity, TCP-dial reachability of the
+gateway) run with privileges that already require root/shell access on
+the host — so gating it wouldn't deny anything exploitable remotely, and
+the default capability set after enrollment is `["monitor"]`
+(`agent:update`/`agent:status` aren't granted automatically), so gating
+this specific CLI command would break it for literally every freshly
+enrolled agent with no security benefit (nothing leaves the host via
+`status`). If a genuine remote "status report" feature is ever built
+(none exists today — the capability was purely aspirational), this
+capability is ready for it; gating the local CLI printout itself without
+such a real target would be a regression, not a fix.
 
 ---
 
 ## Tech stack
 
-| Vrstva | Technologie |
-|--------|------------|
-| Jazyk | Go 1.22 (`go.mod`: `go 1.22.0`, toolchain `go1.22.12`) |
-| CLI | spf13/cobra (jen host-fleet binárka — `cmd/k8sagent` cobru nepoužívá) |
-| WebSocket | gorilla/websocket (jen host-fleet) |
-| Telemetrie | shirou/gopsutil/v3 (cpu, mem, disk, host) — jen host-fleet |
-| Konfigurace | gopkg.in/yaml.v3 (host-fleet); `cmd/k8sagent` čte výhradně env proměnné, žádný config soubor |
-| TLS | stdlib `crypto/tls` (mTLS klientský cert) — jen host-fleet |
-| Kubernetes | `k8s.io/client-go` `v0.31.14` (poslední verze deklarující `go 1.22.0`, sedí s pinnutým toolchainem beze změny) — jen `cmd/k8sagent` |
-| Build targets | `Dockerfile` → `sencai-agent`; `Dockerfile.k8sagent` → `sencai-k8s-agent`; oba `FROM scratch` |
+| Layer | Technology |
+|-------|------------|
+| Language | Go 1.22 (`go.mod`: `go 1.22.0`, toolchain `go1.22.12`) |
+| CLI | spf13/cobra (host-fleet binary only — `cmd/k8sagent` doesn't use cobra) |
+| WebSocket | gorilla/websocket (host-fleet only) |
+| Telemetry | shirou/gopsutil/v3 (cpu, mem, disk, host) — host-fleet only |
+| Configuration | gopkg.in/yaml.v3 (host-fleet); `cmd/k8sagent` reads only env vars, no config file |
+| TLS | stdlib `crypto/tls` (mTLS client cert) — host-fleet only |
+| Kubernetes | `k8s.io/client-go` `v0.31.14` (the last version declaring `go 1.22.0`, matches the pinned toolchain with no change needed) — `cmd/k8sagent` only |
+| Build targets | `Dockerfile` → `sencai-agent`; `Dockerfile.k8sagent` → `sencai-k8s-agent`; both `FROM scratch` |
 
 ---
 
-## JSON formáty
+## JSON formats
 
 ### Heartbeat (agent → gateway)
 
@@ -569,14 +602,14 @@ lokální CLI výpis bez takového reálného cíle by byl regres, ne oprava.
 
 ### Server-push (gateway → agent)
 
-Aktualizace schopností:
+Capability update:
 
 ```json
 { "type": "capabilities_update", "capabilities": ["monitor", "patch_management:apply"] }
 ```
 
-Aktualizace custom probe definic (Modul B, FLEET.B.05 agent-side — mirror
-`capabilities_update` mechaniky 1:1, jen jiná struktura):
+Custom probe definition update (mirrors the `capabilities_update`
+mechanism 1:1, just a different payload shape):
 
 ```json
 { "type": "probes_update", "probes": [
@@ -586,141 +619,143 @@ Aktualizace custom probe definic (Modul B, FLEET.B.05 agent-side — mirror
 ] }
 ```
 
-Každá `binary` je znovu ověřena proti `internal/probe.AllowedBinaries` PŘED
-zápisem do `cfg.Probes` (`internal/ws/client.go` `handleProbesUpdate`) —
-definice s nepovolenou binárkou se ze seznamu tiše zahodí (zaloguje se jako
-varování), zbytek dávky se zpracuje normálně, stejná fail-closed disciplína
-jako u `capabilities_update`. Persistuje se do `config.yaml` stejným
-mechanismem jako `capabilities`. `agent-gateway`'s strana tohoto řetězce
-(kde `probes_update` vzniká — `bridge()` pollne sencai-backend `GET
-/probe-definitions/for-agent/{agentId}` a pushne při změně) byla dostavěna
-2026-08-08 (dřív tahle brána o probes neměla ani řádek kódu, i když obě
-strany — tenhle repo i sencai-backend — byly hotové); viz
-`agent-gateway/CLAUDE.md`.
+Every `binary` is re-validated against `internal/probe.AllowedBinaries`
+BEFORE it's written to `cfg.Probes` (`internal/ws/client.go`
+`handleProbesUpdate`) — a definition with a disallowed binary is
+silently dropped from the list (logged as a warning), the rest of the
+batch is processed normally, the same fail-closed discipline as
+`capabilities_update`. Persisted to `config.yaml` through the same
+mechanism as `capabilities`. The gateway side of this exchange (where
+`probes_update` originates — a bridge polls sencai-backend's `GET
+/probe-definitions/for-agent/{agentId}` and pushes on change) was, for a
+while, the missing half of this handshake: this repo and sencai-backend
+both had their side ready before agent-gateway actually relayed
+anything.
 
-Aktualizace dostupné verze (F6.FLEET.01, self-update — přidáno 2026-08-08,
-posílá `agent-gateway`'s `/bulk-action`'s `force_update` akce):
+Update-available notification (self-update, sent by the gateway's bulk
+force-update action):
 
 ```json
 { "type": "update_available", "version": "v0.5.0", "ring": 100 }
 ```
 
-Vyžaduje lokálně grantovanou capability `agent:update` — viz „Self-update
-s ring rollout" výše pro plný popis `handleUpdateAvailable`'s chování
-(stažení+ověření+výměna binárky, healthcheck, rollback při selhání,
-`update_result` zpět). `ring` je jen informativní — zpráva je adresovaná
-přímo tomuto spojení, agent proto ring znovu neověřuje jako druhou bránu.
+Requires a locally granted `agent:update` capability — see "Self-update
+with ring rollout" above for the full behavior of
+`handleUpdateAvailable` (download+verify+swap, health check, rollback
+on failure, `update_result` sent back). `ring` is informational only —
+the message is addressed to this specific connection, so the agent
+doesn't re-check the ring as a second gate.
 
-Odvolání:
+Revocation:
 
 ```json
 { "type": "revoke", "reason": "customer_requested" }
 ```
 
-Vzdálený příkaz (F2.FLEET.07, `POST /dispatch-exec` na agent-gateway — přesný
-tvar, viz `handleDispatchExec` v `agent-gateway/internal/server/server.go`):
+Remote command (`POST /dispatch-exec` on agent-gateway):
 
 ```json
 { "type": "exec", "command": "systemctl status nginx", "result_id": "...", "timeout_seconds": 30 }
 ```
 
-Vyžaduje lokálně grantovanou capability `exec` (deny-by-default, viz výše) —
-bez ní agent odpoví `exec_result` se `status: "blocked"` a příkaz vůbec
-nespustí. `command` se dělí čistě na whitespace a spouští jako argv
-(`exec.CommandContext`), **nikdy** přes shell — uvozovky/escapování v
-`command` se tedy nechovají jako v shellu, jen se doslova rozdělí na
-whitespace.
+Requires a locally granted `exec` capability (deny-by-default, see
+above) — without it, the agent replies with `exec_result` and
+`status: "blocked"` and never runs the command. `command` is split
+purely on whitespace and run as argv (`exec.CommandContext`), **never**
+through a shell — quoting/escaping in `command` doesn't behave like a
+shell would, it's just split literally on whitespace.
 
-Patch apply (F2.AGT.04, přidáno 2026-08-08 — `POST /dispatch-patch-apply`
-na agent-gateway, viz `handleDispatchPatchApply` v
-`agent-gateway/internal/server/server.go`). Dřív byla `patch_management:apply`
-capability grantovatelná z UI, ale agent na žádnou server-push zprávu
-tohoto typu nikdy nereagoval (`patch.Apply`/`patch.InMaintenanceWindow`
-neměly volajícího) — grant byl úplný no-op:
+Patch apply (`POST /dispatch-patch-apply` on agent-gateway). Before this
+was wired up, the `patch_management:apply` capability could be granted
+from the UI, but the agent never reacted to any server-push message of
+this type (`patch.Apply`/`patch.InMaintenanceWindow` had no caller) —
+the grant was a complete no-op:
 
 ```json
 { "type": "apply_patches", "result_id": "...", "maintenance_windows": ["* 2-4 * * *"] }
 ```
 
-Vyžaduje **dvě** nezávislé podmínky: lokálně grantovanou capability
-`patch_management:apply` A `patch.InMaintenanceWindow(maintenance_windows)`
-musí vrátit `true` pro aktuální čas — **prázdný/chybějící
-`maintenance_windows` znamená "žádné okno nakonfigurováno", ne "kdykoliv",
-takže se apply vždy odmítne jako `status: "skipped"`**, i s grantovanou
-capability. Package manager (apt/dnf/zypper) se zjišťuje čerstvým
-`patch.Scan` těsně před `patch.Apply`. Odpověď:
+Requires **two** independent conditions: a locally granted
+`patch_management:apply` capability AND
+`patch.InMaintenanceWindow(maintenance_windows)` returning `true` for
+the current time — **an empty/missing `maintenance_windows` means "no
+window configured", not "anytime"**, so apply always gets refused with
+`status: "skipped"`, even with the capability granted. The package
+manager (apt/dnf/zypper) is detected with a fresh `patch.Scan`
+immediately before `patch.Apply`. Response:
 
 ```json
 { "type": "patch_apply_result", "result_id": "...", "applied_count": 1, "package_mgr": "apt", "error": "", "status": "completed" }
 ```
 
-`status` je jedno z `completed`/`failed`/`blocked`/`skipped`. Gateway
-tuhle zprávu dnes jen loguje jako audit řádek — sencai-backend nemá
-vyhrazenou ingest routu pro apply výsledky (jen `POST
-/patch-runs/report-scan` pro skeny).
+`status` is one of `completed`/`failed`/`blocked`/`skipped`. The gateway
+today only logs this message as an audit line — sencai-backend has no
+dedicated ingest route for apply results (only a scan-report endpoint
+for scans).
 
-Síťová izolace (F2.FLEET.08) — **stav 2026-08-08: živé, ne jen kontrakt.**
-Dřívější tvrzení ("agent-gateway dnes tohle nikdy neodešle", platilo
-2026-07-31) je zastaralé — `sencai-backend`'s `quarantineevent.QuarantineHandler`/
-`ReleaseHandler` dnes reálně volá `/bulk-action`'s `quarantine`/
-`quarantine_release` akce (`internal/agentgatewayclient/bulkaction.go`),
-gateway strana kontroluje `quarantine:isolate`/`quarantine:release`
-capability PŘED dispatchem (SEC-192, doplněno 2026-08-08 — viz
-`agent-gateway/CLAUDE.md`). `reason` je u dnešního volajícího vždy prázdný
-řetězec (Payload se neposílá):
+Network isolation — **live, not just a defined contract.**
+sencai-backend's quarantine handlers call agent-gateway's bulk
+`quarantine`/`quarantine_release` actions, and the gateway checks the
+`quarantine:isolate`/`quarantine:release` capability before dispatching.
+`reason` is always an empty string from today's caller (no payload is
+sent):
 
 ```json
 { "type": "quarantine", "reason": "manual_trigger" }
 { "type": "quarantine_release", "reason": "operator_release" }
 ```
 
-Vyžadují capability `quarantine:isolate` resp. `quarantine:release`
-(nezávislé grant — jedna neautorizuje druhou). Mechanismus izolace
-(iptables OUTPUT DROP + comment tag) je v `internal/quarantine` — běží
-na hostitele TOHOTO agenta, ne na agent-gateway (viz balíček doc
-comment).
+These require the `quarantine:isolate` / `quarantine:release`
+capability respectively (independent grants — one doesn't authorize the
+other). The isolation mechanism (iptables OUTPUT DROP + a comment tag)
+lives in `internal/quarantine` — it runs on THIS agent's own host, not
+on agent-gateway (see that package's doc comment).
 
-**Výjimka pro bránu (F6.FLEET.01 B13).** `SetQuarantine` vždy nejdřív
-vloží `ACCEPT` pravidlo pro `config.Config.GatewayURL`'s hostname (přeloží
-ho na IP v Go, PŘED jakoukoliv úpravou `iptables` — DNS dotaz je taky
-odchozí provoz, který by blanket `-j DROP` sám zablokoval, kdyby už byl
-aktivní) a teprve pak `-j DROP` na explicitní pozici 2 (pod výjimkou).
-Pořadí vkládání je záměrně obrácené vůči finálnímu pořadí v řetězu —
-`iptables -I OUTPUT` bez čísla vkládá vždy na vrchol, takže poslední
-vložené pravidlo se vyhodnotí jako první. Bez týhle výjimky by karanténa
-odřízla i vlastní řídicí WS kanál a `quarantine_release` by se ke stroji
-nikdy nedostal (host natrvalo odříznutý). Self-heal: pokud `DROP` pravidlo
-už existuje bez výjimky (agent zakaranténovaný starší binárkou před B13),
-`SetQuarantine` doplní jen chybějící výjimku, `DROP` znovu nevkládá.
+**Gateway exception.** `SetQuarantine` always first inserts an `ACCEPT`
+rule for `config.Config.GatewayURL`'s hostname (resolved to an IP in Go,
+BEFORE any `iptables` change — a DNS lookup is also outbound traffic,
+which a blanket `-j DROP` would itself block if already active) and only
+then adds `-j DROP` at explicit position 2 (below the exception). The
+insertion order is deliberately reversed from the final order in the
+chain — `iptables -I OUTPUT` with no number always inserts at the top,
+so the most-recently-inserted rule is evaluated first. Without this
+exception, quarantine would also cut off the agent's own control WS
+channel, and `quarantine_release` would never reach the machine
+(permanently cut off). Self-heal: if a `DROP` rule already exists
+without the exception (an agent quarantined by an older binary that
+predates this fix), `SetQuarantine` only adds the missing exception, it
+doesn't re-insert `DROP`.
 
 ---
 
-### WS rámce (agent → gateway) — potvrzení/výsledky
+### WS frames (agent → gateway) — acknowledgements/results
 
 ```json
 { "type": "exec_result", "result_id": "...", "exit_code": 0, "stdout": "...", "stderr": "...", "duration_ms": 42, "status": "completed" }
 ```
 
-`status` je jedno z `completed` (proces doběhl, exit_code může být
-nenulový), `failed` (nepodařilo se spustit / timeout), `blocked`
-(zamítnuto lokálním capability gatem).
+`status` is one of `completed` (the process finished, exit_code may be
+non-zero), `failed` (couldn't be started / timed out), `blocked`
+(denied by the local capability gate).
 
 ```json
 { "type": "quarantine", "success": true }
 { "type": "quarantine_release", "success": false, "error": "quarantine: iptables -S OUTPUT failed: ..." }
 ```
 
-Potvrzení matchuje `Type` přijaté zprávy; `success`/`error` navíc oproti
-tomu, co agent-gateway's dnešní "quarantine echo" listener čte (jen `Type`)
-— forward-kompatibilní rozšíření, aby operátor nikdy nemohl zaměnit
-doručení zprávy za reálně provedenou izolaci.
+Acknowledgements match the `Type` of the message received;
+`success`/`error` are extra fields beyond what agent-gateway's current
+"quarantine echo" listener reads (just `Type`) — a forward-compatible
+extension so an operator can never mistake message delivery for actual
+isolation having happened.
 
-**Výsledky periodických scanů (F2.AGT.04/.05/.06, F6.FLEET.01 B15).**
-`cmd/start.go`'s tři goroutiny (patch scan, software inventory, CIS scan)
-odesílají výsledek přes stejné WS spojení, kterým jde `exec_result`/
-`runbook_result` — žádný druhý transport. Sběr dat lokálně proběhne vždy
-bez ohledu na capability; capability gatuje jen samotné odeslání
-(deny-by-default, stejný vzor jako `hasCapability` u exec/runbook výše).
+**Periodic scan results.** `cmd/start.go`'s three goroutines (patch
+scan, software inventory, CIS scan) send their results over the same WS
+connection used for `exec_result`/`runbook_result` — no second
+transport. Data collection always runs locally regardless of
+capability; the capability only gates whether the result gets sent
+(deny-by-default, the same pattern as `hasCapability` for exec/runbook
+above).
 
 ```json
 { "type": "patch_scan_result", "agent_id": "...", "scanned_at": "...", "packages": [...], "package_mgr": "apt", "error": "" }
@@ -728,66 +763,67 @@ bez ohledu na capability; capability gatuje jen samotné odeslání
 { "type": "cis_scan_result", "agent_id": "...", "hardening_score": 68, "total_tests": 208, "warning_count": 3, "suggestion_count": 12, "warnings": [...], "suggestions": [...], "error": "" }
 ```
 
-Vyžadují capability `patch_management:scan`, `inventory:scan` resp.
-`cis:scan` — bez grantu se zpráva vůbec neodešle (zaloguje se jen "not
-sent", žádné potvrzení zamítnutí navíc, na rozdíl od `exec_result`
-`status:"blocked"`, protože žádnou operaci na příkaz zvenčí nespouští,
-jen lokálně už proběhlý scan neuploaduje). Gateway je přeposílá na
-sencai-backend's `POST /patch-runs/report-scan`, `POST
-/software-inventories/report` resp. `POST /cis-scans/report`
-(accessServiceSecret) — zapojeno na gateway straně 2026-08-03
-(F6.FLEET.01 B15), viz `agent-gateway/CLAUDE.md`.
+Require the `patch_management:scan`, `inventory:scan`, and `cis:scan`
+capabilities respectively — without the grant, the message just isn't
+sent at all (only logged as "not sent", no explicit rejection ack,
+unlike `exec_result`'s `status:"blocked"`, because it isn't refusing an
+externally-triggered operation, just not uploading a scan that already
+ran locally). The gateway forwards these to sencai-backend's scan-report,
+inventory-report, and CIS-scan-report endpoints respectively — wired up
+on the gateway side in a later release.
 
-**`inventory_result`'s `docker`/`kubernetes_version` pole (Modul B,
-FLEET.B.02).** `docker` je `null`/chybí, pokud tenhle host nemá dosažitelný
-Docker Engine (chybějící/nedostupný `/var/run/docker.sock`, konfigurovatelné
-přes `docker_socket_path`) — to je normální, běžný stav, ne chyba. Pokud
-je Docker dosažitelný, `docker` je vždy neprázdný objekt, i když
-`containers` je prázdné pole — `null` vs. `{"containers": []}` musí
-zůstat rozlišitelné, aby "Docker tu není" nebylo nikdy k nerozeznání od
-"Docker tu je a nemá kontejnery" (stejná třída chyby, jaké se `internal/cis`
-scanner.go's hardening-score guard vyhýbá). `kubernetes_version` je prázdný
-řetězec na hostu bez `kubelet` node agenta (běžný stav pro VM/Compose
-hosty) — jde o node-level detekci (běží na TOMHLE hostu kubelet?), ne o
-cluster-wide workload inventář (to řeší samostatný `k8s-agent` proces,
-FLEET.B.08/B.09, mimo scope tohoto souboru).
+**`inventory_result`'s `docker`/`kubernetes_version` fields.** `docker`
+is `null`/absent if this host has no reachable Docker Engine (a
+missing/unreachable `/var/run/docker.sock`, configurable via
+`docker_socket_path`) — that's a normal, common state, not an error. If
+Docker is reachable, `docker` is always a non-empty object, even when
+`containers` is an empty array — `null` vs. `{"containers": []}` needs
+to stay distinguishable, so "Docker isn't here" is never
+indistinguishable from "Docker is here and has no containers" (the same
+class of bug `internal/cis` scanner.go's hardening-score guard avoids).
+`kubernetes_version` is an empty string on a host with no `kubelet` node
+agent (the common case for VM/Compose hosts) — it's node-level detection
+(does a kubelet run on THIS host?), not a cluster-wide workload
+inventory (that's a separate `k8s-agent` process, out of scope for this
+document).
 
-**Custom probe výsledek (Modul B, FLEET.B.07 agent-side).** `RunDueProbes`
-(`internal/ws/client.go`), volané z vlastní goroutiny v `cmd/start.go` na
-1-minutovém tikeru, spustí každou `cfg.Probes` definici, jejíž
-`interval_minutes` uplynul, a odešle výsledek:
+**Custom probe result.** `RunDueProbes` (`internal/ws/client.go`),
+called from its own goroutine in `cmd/start.go` on a 1-minute ticker,
+runs every `cfg.Probes` definition whose `interval_minutes` has elapsed,
+and sends the result:
 
 ```json
 { "type": "probe_result", "agent_id": "...", "probe_definition_id": "...", "output": "...", "exit_code": 0, "truncated": false, "error": "", "collected_at": "..." }
 ```
 
-Na rozdíl od patch/inventory/CIS scanů výše (kde lokální scan běží vždy a
-gatuje se jen odeslání) gatuje capability `probe` samotné SPUŠTĚNÍ — bez
-grantu `RunDueProbes` nikdy nezavolá `internal/probe.Execute`, ať je v
-`cfg.Probes` cokoliv. `internal/probe.Execute` navíc znovu ověří `binary`
-proti `AllowedBinaries` (defense in depth — stejná kontrola už proběhla při
-`probes_update` příjmu výše), vynutí rate limit 6 spuštění/hodinu na probe
-ID (in-memory, mirror `internal/runbook`'s per-action limiteru), a ořízne
-kombinovaný stdout+stderr na 64 KiB s `truncated: true`. Gateway relayuje
-na sencai-backend's `POST /probe-results/report` (accessServiceSecret) —
-zapojeno na gateway straně 2026-08-08, viz `agent-gateway/CLAUDE.md`.
+Unlike the patch/inventory/CIS scans above (where the local scan always
+runs and only the send is gated), the `probe` capability gates the
+EXECUTION itself — without the grant, `RunDueProbes` never calls
+`internal/probe.Execute`, no matter what's in `cfg.Probes`.
+`internal/probe.Execute` also re-validates `binary` against
+`AllowedBinaries` (defense in depth — the same check already happened
+when `probes_update` was received above), enforces a rate limit of 6
+runs/hour per probe ID (in-memory, mirroring `internal/runbook`'s
+per-action limiter), and truncates combined stdout+stderr to 64 KiB with
+`truncated: true`. The gateway relays this to sencai-backend's
+probe-results endpoint — wired up on the gateway side.
 
-**Výsledek self-update pokusu (F6.FLEET.01, self-update).**
-`handleUpdateAvailable` (`internal/ws/client.go`) odešle po dokončení
-(úspěšném i neúspěšném) pokusu:
+**Self-update attempt result.** `handleUpdateAvailable`
+(`internal/ws/client.go`) sends this after an attempt completes
+(whether it succeeded or failed):
 
 ```json
 { "type": "update_result", "agent_id": "...", "status": "applied", "from_version": "0.4.2", "to_version": "v0.5.0", "error": "" }
 ```
 
-`status` je jedno z `applied`/`failed`/`skipped`/`blocked` (viz „Self-update
-s ring rollout" výše pro plný popis). Gateway dnes tuhle zprávu jen loguje
-jako audit řádek — sencai-backend nemá vyhrazenou ingest routu pro
-update-result.
+`status` is one of `applied`/`failed`/`skipped`/`blocked` (see
+"Self-update with ring rollout" above for the full behavior). The
+gateway today only logs this message as an audit line — sencai-backend
+has no dedicated ingest route for update results.
 
 ---
 
-## Konfigurace
+## Configuration
 
 `/etc/sencai-agent/config.yaml`:
 
@@ -816,73 +852,82 @@ probes:
     interval_minutes: 60
 ```
 
-Certy v `/etc/sencai-agent/certs/` (adresář `0700`, `key.pem` `0600`).
+Certs in `/etc/sencai-agent/certs/` (directory `0700`, `key.pem`
+`0600`).
 
 ---
 
 ## Gotchas
 
-- **První `cpu.Percent` vrací 0** — gopsutil počítá vytížení od posledního
-  volání; první vzorek po startu procesu nemá s čím porovnat. Je to očekávané,
-  další heartbeaty už mají reálnou hodnotu.
-- **Trust-on-first-use jen pro enroll** — gateway při prvním kontaktu používá
-  self-signed server cert a teprve v odpovědi pošle CA. `enroll` proto nemůže
-  ověřit server proti systémovým CA, ale NESMÍ to řešit bezpodmínečným
-  `InsecureSkipVerify` (dřívější stav — MITM během enroll okna mohl ukrást
-  token i podstrčit vlastní CA, kterému by agent trvale důvěřoval) — vyžaduje
-  buď `--gateway-fingerprint <sha256>` (pinuje TOFU spojení proti MITM přes
-  `VerifyPeerCertificate`, preferováno) nebo explicitní `--insecure-tofu`
-  opt-in s hlasitým stderr varováním; bez jednoho z nich `enroll` selže
-  hned na startu (`cmd/enroll.go`). **Po enrollmentu** klient (`start`)
-  ověřuje server proti `ca.pem` (RootCAs) a `InsecureSkipVerify` nepoužívá
-  vůbec — selže-li načtení/parsování CA **nebo klientského certifikátu/klíče**,
-  spojení se fail-closed nevytvoří (SEC-193/SEC-194, `internal/ws/client.go
-  buildTLSConfig`) — dřívější stav u klientského certifikátu jen logoval
-  varování a pokračoval bez mTLS (tichý downgrade na neautentizované spojení).
-- **Běh jako root** — gopsutil potřebuje root pro systémové metriky; systemd
-  unit běží jako `root` s `CAP_NET_ADMIN` (pro budoucí síťové schopnosti) a
-  `ReadWritePaths=/etc/sencai-agent`.
-- **Revoke nemaže z knihovny procesně** — `internal/ws` nikdy nevolá
-  `os.Exit`; vrátí sentinel `errRevoked` až do `cmd/start`, který skončí s 0.
-- **Reconnect backoff** — start 1 s, strop 60 s, reset na 1 s po spojení, které
-  vydrželo alespoň 30 s. Zrušení kontextu (SIGINT/SIGTERM) má přednost před retry.
+- **The first `cpu.Percent` reads 0** — gopsutil computes load relative
+  to the previous call; the first sample after process start has
+  nothing to compare against. This is expected; later heartbeats carry
+  real values.
+- **Trust-on-first-use only for enroll** — the gateway presents a
+  self-signed server cert on first contact and only sends the CA in the
+  response. `enroll` therefore can't verify the server against system
+  CAs, but it MUST NOT handle that with unconditional
+  `InsecureSkipVerify` (the earlier behavior — a MITM during the enroll
+  window could steal the token or substitute its own CA, which the
+  agent would then trust for its entire lifetime) — it requires either
+  `--gateway-fingerprint <sha256>` (pins the TOFU connection against
+  MITM via `VerifyPeerCertificate`, preferred) or an explicit
+  `--insecure-tofu` opt-in with a loud stderr warning; without one of
+  the two, `enroll` fails immediately at startup (`cmd/enroll.go`).
+  **After enrollment**, the client (`start`) verifies the server
+  against `ca.pem` (RootCAs) and never uses `InsecureSkipVerify` — if
+  loading/parsing the CA **or the client certificate/key** fails, the
+  connection fails closed instead of being established
+  (`internal/ws/client.go buildTLSConfig`) — the earlier behavior for
+  the client certificate only logged a warning and continued without
+  mTLS (a silent downgrade to an unauthenticated connection).
+- **Runs as root** — gopsutil needs root for system metrics; the
+  systemd unit runs as `root` with `CAP_NET_ADMIN` (for future network
+  capabilities) and `ReadWritePaths=/etc/sencai-agent`.
+- **Revoke doesn't exit the process from inside the library** —
+  `internal/ws` never calls `os.Exit`; it returns the sentinel
+  `errRevoked` up to `cmd/start`, which then exits 0.
+- **Reconnect backoff** — starts at 1s, caps at 60s, resets to 1s after
+  a connection that stayed up for at least 30s. Context cancellation
+  (SIGINT/SIGTERM) always takes priority over a retry.
 
 ---
 
-## Build a běh
+## Building and running
 
-Go na vývojovém stroji **není** — `scripts/go-docker.sh` pouští `go` uvnitř
-`golang:1.22-alpine` s cache volumy (sourozenec `sencai-backend`'s
-stejnojmenného skriptu, pinnutý na toolchain z `go.mod`, ne na backendový).
+There's no Go toolchain assumed on your machine — `scripts/go-docker.sh`
+runs `go` inside `golang:1.22-alpine` with cache volumes, pinned to the
+toolchain declared in `go.mod`.
 
 ```bash
-# testy + vet přes helper (preferovaná cesta)
+# tests + vet via the helper (preferred path)
 ./scripts/go-docker.sh build ./...
 ./scripts/go-docker.sh vet ./...
 ./scripts/go-docker.sh test ./...
 
-# obě binárky
+# both binaries
 ./scripts/go-docker.sh build -o /tmp/sencai-agent .
 ./scripts/go-docker.sh build -o /tmp/sencai-k8s-agent ./cmd/k8sagent
 
-# images (dva Dockerfily, dva různé image)
+# images (two Dockerfiles, two different images)
 docker build -t sencai-agent .
 docker build -f Dockerfile.k8sagent -t sencai-k8s-agent .
 
-# lokální běh host-fleet agenta
+# running the host-fleet agent locally
 ./sencai-agent enroll --gateway https://agent-gateway:4400 --token <token>
 ./sencai-agent start
 ./sencai-agent status
 ```
 
-`cmd/k8sagent` **nejde smysluplně spustit mimo cluster** — skončí na
-`rest.InClusterConfig()` s hláškou, že je určený jen pro běh jako pod
-s namountovaným ServiceAccount tokenem. To je správné chování, ne chyba;
-testovat ho lokálně jde přes `internal/k8s/*_test.go` (`httptest.Server`
-pro HTTP kontrakt, `client-go/kubernetes/fake` pro Kubernetes stranu).
+`cmd/k8sagent` **can't meaningfully run outside a cluster** — it exits
+at `rest.InClusterConfig()` with a message saying it's only meant to run
+as a pod with a mounted ServiceAccount token. That's correct behavior,
+not a bug; test it locally via `internal/k8s/*_test.go`
+(`httptest.Server` for the HTTP contract, `client-go/kubernetes/fake`
+for the Kubernetes side).
 
-⚠️ **`go build ./...` nezkompiluje testovací soubory.** Balíček, jehož
-`_test.go` se nezkompiluje, projde buildem zeleně a jeho testy prostě
-**neběží** — zelený build a rozbitý test suite vypadají zvenčí stejně
-(stejná třída chyby, jakou zaznamenává monorepo root `CLAUDE.md` u smazání
-`dbsync`). Proto vždy `vet` **i** `test`, ne jen `build`.
+⚠️ **`go build ./...` does not compile test files.** A package whose
+`_test.go` file fails to compile passes the build cleanly and its tests
+simply **don't run** — a green build and a broken test suite look
+identical from the outside. Always run `vet` **and** `test`, not just
+`build`.
