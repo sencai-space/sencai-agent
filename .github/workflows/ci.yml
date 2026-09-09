@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
   pull_request:
 
 permissions:
@@ -49,9 +49,20 @@ jobs:
   # that tagged image to org "sencai" instead of "sencai-space", a real
   # long-standing discrepancy with every other image in this repo; that was
   # fixed directly in release.yml, not here.
+  # ⚠️ THE BRANCH IS `main`; THE IMAGE TAG IS STILL `dev-latest`. That is
+  # deliberate, not a leftover from the 2026-09-09 rename of the default
+  # branch (`dev` → `main`, done when this repository went public — an open
+  # source project whose default branch is `dev` reads as unfinished).
+  #
+  # The tag is a DEPLOYMENT CONTRACT, not a branch name: `k8s-agent`'s Helm
+  # chart and flat manifest, and the orchestration repo's Kubernetes
+  # manifests, all pull `ghcr.io/sencai-space/sencai-agent:dev-latest` and
+  # `…/sencai-k8s-agent:dev-latest` by that exact string. Renaming it to
+  # match the branch would break every one of them for a cosmetic gain, so
+  # the tag keeps its name and this comment explains the mismatch instead.
   publish-dev:
     name: Publish dev-latest & prod-latest images
-    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     permissions:
