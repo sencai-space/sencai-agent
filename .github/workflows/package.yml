@@ -42,7 +42,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version: '1.25'
 
       # The version symbol is cmd.AgentVersion, not main.Version. This workflow
       # previously passed -X main.Version=... -- the Go linker silently ignores
