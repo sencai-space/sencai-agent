@@ -11,5 +11,22 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w -X github.com/sencai/sencai-agent/cmd.AgentVersion=${AGENT_VERSION}" -o /sencai-agent .
 
 FROM scratch
+
+# CA certificate bundle. NOT optional, and the reason is measured rather than
+# theoretical: a `FROM scratch` image contains exactly the files copied into
+# it, so a Go binary doing HTTPS finds no root store and every TLS handshake
+# fails with `x509: certificate signed by unknown authority` — regardless of
+# how ordinary and publicly-valid the server's certificate is.
+#
+# Found 2026-09-11 by deploying this image for real: the k8s-agent manifest's
+# own documented default (`SENCAI_API_URL: "https://app.sencai.space"`) could
+# never have registered. The agent retried forever with a message that reads
+# like a server-side certificate problem, which is the worst part — it sends
+# whoever installs it to look at the wrong machine.
+#
+# In-cluster Kubernetes API calls were unaffected and therefore hid this:
+# client-go reads the ServiceAccount CA from its own mounted path and never
+# consults the system store.
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /sencai-agent /sencai-agent
 ENTRYPOINT ["/sencai-agent"]
