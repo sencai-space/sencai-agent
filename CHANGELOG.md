@@ -8,6 +8,54 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added
+
+- **[2026-09-11] The in-cluster Kubernetes agent can now be told to do something.** Until today
+  `cmd/k8sagent` had **no command handler of any kind** — it registered, it heartbeated, and
+  the platform had no way to ask it for anything. That is why Secret Injection with
+  `injection_method = 'k8s_secret'` has had nothing to execute it.
+
+  **Commands arrive on the heartbeat response.** This agent runs inside a *customer's* cluster:
+  there is no inbound path to it, no port we may open, and frequently egress-only network
+  policy. Anything the platform wants done has to be collected by the agent on a connection it
+  opened itself — and it already opens one every `SENCAI_HEARTBEAT_INTERVAL`. Deliberately
+  **not** the host-fleet shape (`agent-gateway`, WebSocket + mTLS, push): that agent enrolls
+  and holds certificates, this one does neither, and giving it them would be a far larger
+  surface for the same result at the cadence a reconcile loop actually needs.
+
+  **Every handler must be idempotent.** Delivery is at-least-once — the backend marks a command
+  dispatched when it hands it over, not when it succeeds, and re-offers anything it never got
+  a result for. A pod evicted between collecting and reporting therefore sees the same command
+  again, so running it twice must be indistinguishable from running it once.
+
+  **What is deliberate rather than incidental:**
+  - **A malformed command list never fails the heartbeat.** By the time the body is read,
+    liveness has already been reported; failing over a payload problem would mark a healthy
+    cluster unreachable. Commands are dropped for that tick and the backend re-offers them.
+  - **Commands run inline on the heartbeat goroutine**, not one goroutine each. That bounds
+    in-flight work to a single batch and makes "this agent is busy" visible as a late
+    heartbeat rather than an unbounded pile of goroutines nobody counts.
+  - **A panicking handler becomes a `failed` result**, because the alternative — taking the
+    heartbeat goroutine down — would stop the cluster reporting liveness entirely.
+  - **An unknown command type is reported as `failed`, naming the type.** Silence would leave
+    it `dispatched` until expiry and tell the operator nothing at all, rather than "your agent
+    is too old for this".
+  - **The result is reported on a context detached from the shutdown**, so an eviction
+    mid-command still has a chance to record an outcome instead of a silent redelivery.
+  - **Handlers never retry locally.** The agent cannot tell transient from permanent, and a
+    local retry loop turns one bad command into a tight loop against the Kubernetes API. The
+    backend owns that decision — it has the dispatch count and the operator.
+  - **A `409` from the result endpoint is success**, not an error: after an at-least-once
+    redelivery, reporting twice is the normal outcome of having done the right thing.
+
+  **`ping` is the only handler today and is not a placeholder.** It is the one command that
+  proves the whole channel — enqueue, collect, execute, report — without touching a single
+  cluster resource, which is exactly what an operator asking "is this agent actually
+  listening?" needs, and it is safe to run against production.
+
+  `BackendClient.Heartbeat` consequently returns `([]AgentCommand, error)` rather than `error`.
+
+
 ### Changed
 
 - **[2026-09-09] Repository is going public — documentation updated to match the state the moment visibility flips, not "eventually".** The owner decided `sencai-agent` should be public: a customer who installs this binary as root should be able to read what it does, not just trust a signed artifact (the same reasoning behind this repo's Apache 2.0 license — see `README.md`'s License section). Every place that told a reader "this repo is private" would go stale the instant visibility changes, so those are corrected here ahead of the switch rather than after.

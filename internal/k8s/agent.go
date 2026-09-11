@@ -206,7 +206,7 @@ func Run(ctx context.Context, d Deps) error {
 			return nil
 		case <-ticker.C:
 			m := Collect(ctx, d.Clientset, d.Logger)
-			hbErr := d.Backend.Heartbeat(ctx, agentID, connectionToken, m, d.AgentVersion)
+			commands, hbErr := d.Backend.Heartbeat(ctx, agentID, connectionToken, m, d.AgentVersion)
 			// Record the real outcome — including ErrHeartbeatTokenInvalid
 			// and any other failure — before the switch below decides what
 			// to do about it. Readiness must reflect "the backend accepted
@@ -218,6 +218,15 @@ func Run(ctx context.Context, d Deps) error {
 				reRegistrationAttempts = 0
 				d.Logger.Printf("heartbeat ok: nodes=%s pods=%s namespaces=%s kubernetes_version=%q",
 					fmtCount(m.NodeCount), fmtCount(m.PodCount), fmtCount(m.NamespaceCount), m.KubernetesVersion)
+				// Commands ride the heartbeat response (commands.go). Run
+				// them INLINE on the heartbeat goroutine rather than
+				// spawning per command: that bounds how much work one
+				// cluster can have in flight to a single batch, and makes
+				// "the agent is busy" visible as a late heartbeat instead of
+				// as an unbounded pile of goroutines nobody is counting.
+				if len(commands) > 0 {
+					d.runCommands(ctx, agentID, connectionToken, commands)
+				}
 
 			case errors.Is(hbErr, ErrHeartbeatTokenInvalid):
 				if !lastReRegistrationAt.IsZero() {

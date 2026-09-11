@@ -309,7 +309,18 @@ type heartbeatRequestBody struct {
 // request entirely, never coerced to a literal 0 (see collector.go —
 // "0 measured" and "failed to measure, omitted" must never be
 // indistinguishable on the wire).
-func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken string, m Metrics, agentVersion string) error {
+//
+// Returns any commands the backend wants this cluster to run (2026-09-11).
+// The heartbeat response is the command channel — the agent lives inside a
+// customer's cluster, so there is no inbound path to push to; see
+// commands.go and sencai-backend's internal/k8sagent/schema_commands.sql.
+//
+// A malformed or unreadable command list is NOT an error: the heartbeat's
+// own job (report liveness) already succeeded by the time the body is read,
+// and failing it would mark a healthy cluster unreachable over a payload
+// problem. Commands are dropped for this tick and the next tick retries,
+// because the backend re-offers anything it never got a result for.
+func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken string, m Metrics, agentVersion string) ([]AgentCommand, error) {
 	body := heartbeatRequestBody{
 		NodeCount:      m.NodeCount,
 		PodCount:       m.PodCount,
@@ -324,7 +335,7 @@ func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken 
 
 	payload, err := json.Marshal(body)
 	if err != nil {
-		return fmt.Errorf("marshal heartbeat request: %w", err)
+		return nil, fmt.Errorf("marshal heartbeat request: %w", err)
 	}
 
 	endpoint := c.baseURL + "/api/v1/k8s-agents/" + url.PathEscape(agentID) + "/heartbeat"
@@ -332,7 +343,7 @@ func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken 
 	if err != nil {
 		// See Register's twin of this branch — url.Parse's *url.Error
 		// carries the raw endpoint, and agent.go logs this every tick.
-		return fmt.Errorf("build heartbeat request: %w", redactURLError(err))
+		return nil, fmt.Errorf("build heartbeat request: %w", redactURLError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-K8s-Agent-Token", connectionToken)
@@ -340,7 +351,7 @@ func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken 
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("heartbeat request to %s failed: %w", redactedEndpoint(endpoint), redactURLError(err))
+		return nil, fmt.Errorf("heartbeat request to %s failed: %w", redactedEndpoint(endpoint), redactURLError(err))
 	}
 	defer resp.Body.Close()
 
@@ -349,7 +360,7 @@ func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken 
 		// content is irrelevant — ErrHeartbeatTokenInvalid is the whole
 		// signal a caller needs.
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBodyBytes))
-		return ErrHeartbeatTokenInvalid
+		return nil, ErrHeartbeatTokenInvalid
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -359,7 +370,84 @@ func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken 
 		// received (an error page from a proxy/WAF that quotes the
 		// offending header, say) would otherwise write this cluster's live
 		// credential into the pod log. See sanitizeErrorBody.
-		return fmt.Errorf("heartbeat failed: backend returned %d: %s", resp.StatusCode, sanitizeErrorBody(string(respBody), connectionToken))
+		return nil, fmt.Errorf("heartbeat failed: backend returned %d: %s", resp.StatusCode, sanitizeErrorBody(string(respBody), connectionToken))
 	}
+
+	// Read-and-decode is best-effort by design — see this function's doc
+	// comment. The body is length-limited like every other response this
+	// client reads: a compromised or misbehaving backend must not be able to
+	// make the agent allocate without bound.
+	respBody, rerr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
+	if rerr != nil || len(respBody) == 0 {
+		return nil, nil
+	}
+	var decoded heartbeatResponseBody
+	if jerr := json.Unmarshal(respBody, &decoded); jerr != nil {
+		return nil, nil
+	}
+	return decoded.Data.Commands, nil
+}
+
+// AgentCommand is one instruction handed down on a heartbeat response.
+//
+// Payload stays raw here: this type is the transport, and each handler knows
+// its own shape. Decoding centrally would mean this struct grows a field per
+// command type and every new command becomes a change to the transport.
+type AgentCommand struct {
+	ID      string          `json:"id"`
+	Type    string          `json:"type"`
+	Payload json.RawMessage `json:"payload,omitempty"`
+}
+
+type heartbeatResponseBody struct {
+	Data struct {
+		Status   string         `json:"status"`
+		Commands []AgentCommand `json:"commands"`
+	} `json:"data"`
+}
+
+// ReportCommandResult tells the backend how a command ended.
+//
+// Never returns ErrHeartbeatTokenInvalid-style sentinels: a failure to report
+// is not a reason to re-register. The backend re-offers any command it never
+// got a result for, so a lost report costs one redelivery, which is exactly
+// what the at-least-once contract already requires handlers to tolerate.
+func (c *BackendClient) ReportCommandResult(ctx context.Context, agentID, connectionToken, commandID, status, message string) error {
+	payload, err := json.Marshal(map[string]string{"status": status, "message": message})
+	if err != nil {
+		return fmt.Errorf("marshal command result: %w", err)
+	}
+
+	endpoint := c.baseURL + "/api/v1/k8s-agents/" + url.PathEscape(agentID) +
+		"/commands/" + url.PathEscape(commandID) + "/result"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("build command-result request: %w", redactURLError(err))
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-K8s-Agent-Token", connectionToken)
+	req.Header.Set("User-Agent", c.userAgent)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("command-result request to %s failed: %w", redactedEndpoint(endpoint), redactURLError(err))
+	}
+	defer resp.Body.Close()
+
+	// 409 means the backend already settled this command — the normal
+	// outcome of an at-least-once redelivery arriving after the first report
+	// landed. Treating it as success is not leniency: retrying would be
+	// pointless and logging it as a failure would train an operator to
+	// ignore real ones.
+	if resp.StatusCode == http.StatusConflict {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBodyBytes))
+		return nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
+		return fmt.Errorf("command result rejected: backend returned %d: %s",
+			resp.StatusCode, sanitizeErrorBody(string(respBody), connectionToken))
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBodyBytes))
 	return nil
 }
