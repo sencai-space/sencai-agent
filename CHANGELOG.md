@@ -8,6 +8,32 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed
+
+- **[2026-09-11] Both agent images shipped without a CA certificate bundle, so every HTTPS call
+  failed — including the k8s-agent manifest's own documented default.** `FROM scratch` contains
+  exactly the files copied into it, and neither Dockerfile copied a root store, so a Go binary
+  doing TLS found none and every handshake ended in
+  `x509: certificate signed by unknown authority` — regardless of how ordinary and publicly
+  valid the server's certificate was.
+
+  **This was a first-install blocker, not an edge case.** `k8s-agent`'s shipped manifest
+  defaults to `SENCAI_API_URL: "https://app.sencai.space"`; an agent installed exactly as
+  documented could never register. It retried forever with a message that reads like a
+  *server-side* certificate problem, which is the worst part — it sends whoever installed it
+  to inspect the wrong machine.
+
+  **Why it went unnoticed since the image was created on 2026-08-08:** in-cluster Kubernetes
+  API calls were unaffected, because `client-go` reads the ServiceAccount CA from its own
+  mounted path and never consults the system store. So the agent looked alive — health
+  endpoints up, Kubernetes reachable — while the one connection that matters could not be
+  made. Found by deploying the image for real rather than by reading it.
+
+  Both `Dockerfile` and `Dockerfile.k8sagent` now copy
+  `/etc/ssl/certs/ca-certificates.crt` from the builder stage. Verified by exporting the built
+  image and checking the file is present, then by watching a real agent register over `https://`
+  where the previous image had looped on TLS failure.
+
 ### Added
 
 - **[2026-09-11] The in-cluster Kubernetes agent can now be told to do something.** Until today
