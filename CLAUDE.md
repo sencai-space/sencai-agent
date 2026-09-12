@@ -407,9 +407,31 @@ type Opaque, fieldManager sencai-agent
 Ownership is decided from **metadata only** (`SecretMetadataReader`,
 client-go metadata client → `PartialObjectMetadata`) before any data is
 read — the RBAC `get` verb cannot be narrowed by label, so this is what
-keeps a customer's own Secrets out of the agent's memory. The full object
-is read only for a Secret already proven ours, ownership is re-checked on
-that exact object, and writes carry its `resourceVersion`. Writes use
+keeps a foreign Secret's `data` field from being requested at all. The full
+object is read only for a Secret already proven ours, ownership is
+re-checked on that exact object, and writes carry its `resourceVersion`.
+
+⚠️ **A metadata GET is not value-free — do not read the paragraph above as
+"a customer's own Secrets never enter the agent's memory". That claim was
+here, and it is false.** A `PartialObjectMetadata` transfers and decodes
+**every annotation**, and kubectl's client-side apply stores a complete
+copy of the object it applied — `data`/`stringData` included, in plaintext
+— in `kubectl.kubernetes.io/last-applied-configuration`. For a Secret
+created with `kubectl apply`, which is the common case, a foreign Secret's
+values therefore do pass through this process on the metadata read.
+`metadataSecretReader` narrows every read to `minimalSecretMeta` — name,
+namespace, UID, resourceVersion, deletionTimestamp, the two ownership
+labels, the three ownership annotations, and nothing else (last-applied
+and `managedFields` included) — so nothing downstream can **propagate**
+them: not a log line, not a result message, not the next piece of code.
+What narrowing cannot do is prevent the transient presence in client-go's
+response buffer and in the decoded object, and neither of those can be
+zeroed. `trackerMetadataReader` in the tests narrows identically, so no
+test can come to depend on a field production drops
+(`TestMinimalSecretMeta_DropsEverythingTheHandlersDoNotUse`,
+`TestSecretMetadataReader_ProductionClientNarrowsWhatItReturns`).
+
+Writes use
 **replace semantics**: data = keys listed in `injection-keys` + ours; a
 key a human added is dropped (the managed annotation says so), and
 kubectl's `last-applied-configuration` annotation is removed because it

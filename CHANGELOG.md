@@ -8,6 +8,39 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Changed — a false security claim about the metadata read, corrected in `CLAUDE.md`, and the narrowing pinned (2026-09-12)
+
+`CLAUDE.md` said the metadata-only ownership check "is what keeps a customer's own Secrets out
+of the agent's memory". **That is not true, and for the common case it is not close.** A
+`PartialObjectMetadata` transfers and decodes **every annotation**, and kubectl's client-side
+apply stores a complete copy of the object it applied — `data`/`stringData` included, in
+plaintext — in `kubectl.kubernetes.io/last-applied-configuration`. For any Secret created with
+`kubectl apply`, a metadata GET therefore does bring its values into this process.
+
+`metadataSecretReader` already narrows every read to `minimalSecretMeta`, so nothing downstream
+can propagate them; what was wrong was the claim, which promised absence rather than
+containment. The paragraph now states the mechanism, names the kubectl annotation explicitly,
+and says what narrowing does **not** buy: the transient presence in client-go's response buffer
+and in the decoded object, neither of which can be zeroed.
+
+Two things changed besides the wording:
+
+- **`trackerMetadataReader` (tests) now narrows identically.** It was handing tests the full
+  `ObjectMeta` via `DeepCopy`, so a test could quietly come to depend on a field production
+  drops — and the dropped fields are exactly the interesting ones.
+- **The narrowing is now asserted.** `minimalSecretMeta` had no test at all.
+  `TestMinimalSecretMeta_DropsEverythingTheHandlersDoNotUse` compares the whole struct with
+  `reflect.DeepEqual` (so a field added to the copy later has to fail rather than slip in),
+  checks a foreign Secret yields nil maps instead of invented ones, and mutates the returned
+  maps to prove they are copies rather than a view of the caller's object.
+  `TestSecretMetadataReader_ProductionClientNarrowsWhatItReturns` does the same through the real
+  reader against client-go's metadata fake, because the defect to guard against is a reader that
+  forwards `obj.ObjectMeta` whole.
+
+Verified by reintroducing each defect: forwarding the full `ObjectMeta`, copying all
+labels/annotations while sharing the maps, and letting `managedFields` through — every one of
+them failed the new tests, with a foreign Secret's password visible in the failure output.
+
 ### Added — the material route's proxy refusal is now asserted, transport by transport (2026-09-12)
 
 `FetchSecretMaterial` refuses a plain-`http://` material fetch that would travel through an

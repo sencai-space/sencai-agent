@@ -68,6 +68,12 @@ func newTestSecretInjectionState(namespaces ...string) *secretInjectionState {
 // Going through the tracker rather than the typed client keeps these reads
 // out of cs.Actions(), so a test can assert that no FULL read of a Secret
 // happened.
+//
+// It narrows through minimalSecretMeta exactly as production's
+// metadataSecretReader does. Handing tests the full ObjectMeta would let one
+// of them quietly come to depend on a field the real reader drops — and the
+// fields it drops are the interesting ones (kubectl's last-applied copy of
+// the data, managedFields, every foreign label and annotation).
 type trackerMetadataReader struct {
 	tracker k8stesting.ObjectTracker
 }
@@ -78,8 +84,8 @@ func (r trackerMetadataReader) GetSecretMetadata(_ context.Context, ns, name str
 		return nil, err
 	}
 	sec := obj.(*corev1.Secret)
-	meta := sec.ObjectMeta.DeepCopy()
-	zeroSecretData(sec.Data) // the tracker returned a copy; drop its values at once
+	meta := minimalSecretMeta(&sec.ObjectMeta) // copies what it keeps, shares nothing
+	zeroSecretData(sec.Data)                   // the tracker returned a copy; drop its values at once
 	return meta, nil
 }
 
@@ -1215,6 +1221,141 @@ func TestSecretMetadataReader_ProductionClientReturnsMetadataOnly(t *testing.T) 
 	if _, err := r.GetSecretMetadata(context.Background(), "app-a", "missing"); !apierrors.IsNotFound(err) {
 		t.Errorf("a missing Secret should be NotFound, got %v", err)
 	}
+}
+
+// TestSecretMetadataReader_ProductionClientNarrowsWhatItReturns — the real
+// reader must hand back minimalSecretMeta, not whatever the API server sent.
+// Asserted through the reader, not through minimalSecretMeta directly,
+// because the defect this guards against is a reader that forwards
+// obj.ObjectMeta whole.
+func TestSecretMetadataReader_ProductionClientNarrowsWhatItReturns(t *testing.T) {
+	const foreignValue = "another-teams-database-password"
+	scheme := metadatafake.NewTestScheme()
+	if err := metav1.AddMetaToScheme(scheme); err != nil {
+		t.Fatalf("scheme: %v", err)
+	}
+	obj := &metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "app-secret", Namespace: "app-a", UID: "u-2", ResourceVersion: "13",
+			Labels: map[string]string{"team": "payments"},
+			Annotations: map[string]string{
+				annotationLastApplied: `{"kind":"Secret","stringData":{"password":"` + foreignValue + `"}}`,
+			},
+		},
+	}
+	r := metadataSecretReader{client: metadatafake.NewSimpleMetadataClient(scheme, obj)}
+	meta, err := r.GetSecretMetadata(context.Background(), "app-a", "app-secret")
+	if err != nil {
+		t.Fatalf("GetSecretMetadata: %v", err)
+	}
+	if rendered := fmt.Sprintf("%+v", *meta); strings.Contains(rendered, foreignValue) {
+		t.Errorf("the reader forwarded kubectl's copy of a foreign Secret's data: %s", rendered)
+	}
+	if len(meta.Annotations) != 0 || len(meta.Labels) != 0 {
+		t.Errorf("no ownership label or annotation was set, so both maps must stay empty: %+v", *meta)
+	}
+}
+
+// TestMinimalSecretMeta_DropsEverythingTheHandlersDoNotUse.
+//
+// A metadata GET is NOT value-free, and the code used to claim it was.
+// `PartialObjectMetadata` carries every annotation, and kubectl's
+// client-side apply stores a complete copy of the object it applied —
+// `data`/`stringData` included, in plaintext — in
+// `kubectl.kubernetes.io/last-applied-configuration`. For a Secret created
+// with `kubectl apply`, which is the common case, a foreign Secret's values
+// therefore do reach this process on the metadata read.
+//
+// Narrowing at the boundary cannot undo that; what it buys is that nothing
+// downstream — a log line, a result message, the next person's code — can
+// PROPAGATE it. That is worth having, and worth pinning, as long as nobody
+// mistakes it for the stronger claim.
+func TestMinimalSecretMeta_DropsEverythingTheHandlersDoNotUse(t *testing.T) {
+	const foreignValue = "another-teams-database-password"
+	deleted := metav1.NewTime(time.Unix(1_700_000_000, 0).UTC())
+
+	t.Run("an owned Secret keeps exactly the ownership fields", func(t *testing.T) {
+		in := &metav1.ObjectMeta{
+			Name:              "app-secret",
+			Namespace:         "app-a",
+			UID:               "u-7",
+			ResourceVersion:   "12",
+			Generation:        4,
+			DeletionTimestamp: &deleted,
+			Finalizers:        []string{"example.com/keep-me"},
+			OwnerReferences:   []metav1.OwnerReference{{Kind: "Deployment", Name: "app"}},
+			ManagedFields:     []metav1.ManagedFieldsEntry{{Manager: "kubectl-client-side-apply"}},
+			Labels: map[string]string{
+				labelManagedBy: labelValueManagedBy,
+				labelComponent: labelValueComponent,
+				"team":         "payments",
+			},
+			Annotations: map[string]string{
+				annotationAgentID:       siAgentID,
+				annotationWriter:        siWriter,
+				annotationInjectionKeys: `{"API_KEY":{"i":"` + siInjection + `","g":1,"v":1}}`,
+				annotationLastApplied:   `{"kind":"Secret","stringData":{"password":"` + foreignValue + `"}}`,
+				annotationManaged:       "human notice",
+				"custom.example.com/x":  "whatever",
+			},
+		}
+
+		ts := deleted
+		want := &metav1.ObjectMeta{
+			Name:              "app-secret",
+			Namespace:         "app-a",
+			UID:               "u-7",
+			ResourceVersion:   "12",
+			DeletionTimestamp: &ts,
+			Labels: map[string]string{
+				labelManagedBy: labelValueManagedBy,
+				labelComponent: labelValueComponent,
+			},
+			Annotations: map[string]string{
+				annotationAgentID:       siAgentID,
+				annotationWriter:        siWriter,
+				annotationInjectionKeys: `{"API_KEY":{"i":"` + siInjection + `","g":1,"v":1}}`,
+			},
+		}
+
+		got := minimalSecretMeta(in)
+		// DeepEqual on the whole struct, not field by field: a field added
+		// to the copy later has to fail this test rather than slip in.
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("minimalSecretMeta returned\n %+v\nwant\n %+v", *got, *want)
+		}
+		if rendered := fmt.Sprintf("%+v", *got); strings.Contains(rendered, foreignValue) {
+			t.Errorf("kubectl's copy of the data survived: %s", rendered)
+		}
+
+		// The maps must be copies. Sharing them would let a handler's
+		// bookkeeping mutate the caller's object, and would make the
+		// narrowing a view rather than a boundary.
+		got.Labels["team"] = "injected"
+		got.Annotations[annotationLastApplied] = "injected"
+		if _, ok := in.Labels["injected"]; ok {
+			t.Error("labels map is shared with the input")
+		}
+		if in.Annotations[annotationLastApplied] != `{"kind":"Secret","stringData":{"password":"`+foreignValue+`"}}` {
+			t.Error("annotations map is shared with the input")
+		}
+	})
+
+	t.Run("a foreign Secret yields empty maps, not invented ones", func(t *testing.T) {
+		got := minimalSecretMeta(&metav1.ObjectMeta{
+			Name: "someone-elses", Namespace: "app-a",
+			Annotations: map[string]string{annotationLastApplied: foreignValue},
+		})
+		if got.Labels != nil || got.Annotations != nil {
+			t.Errorf("nothing ownership-related was present, so both maps must be nil: %+v", *got)
+		}
+		// classifySecretOwnership reads straight off those nil maps; a nil
+		// map read is the empty string, which is the correct verdict.
+		if verdict, _ := classifySecretOwnership(got, siAgentID, siWriter); verdict != notSencaiOwned {
+			t.Errorf("verdict = %v, want notSencaiOwned", verdict)
+		}
+	})
 }
 
 // TestRunCommandsMarksProgressBeforeEachCommand — a batch of slow commands
