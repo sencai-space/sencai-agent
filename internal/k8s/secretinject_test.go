@@ -996,6 +996,77 @@ func fieldTooLong(value string) field.ErrorList {
 	return field.ErrorList{field.TooLong(field.NewPath("data"), value, 1<<20)}
 }
 
+// TestSecretFailures_OnlyADeadlineIsATimeout.
+//
+// `timeout` is a claim about the cluster or the backend: it says the thing
+// we asked did not answer in time, and an operator reads it as "retry, it
+// may work". A CANCELLED context says something completely different —
+// this pod is shutting down and the command was very likely never even
+// attempted. Collapsing the two (which `ctx.Err() != nil` does) mislabels
+// a rollout as an infrastructure fault, and the label is what the backend
+// stores and the user sees.
+func TestSecretFailures_OnlyADeadlineIsATimeout(t *testing.T) {
+	gr := schema.GroupResource{Resource: "secrets"}
+	target := secretTarget{InjectionID: siInjection, Namespace: "app-a", SecretName: "app-secret", Key: "API_KEY", Generation: 7}
+
+	// expired is a context whose deadline has already passed; cancelled is
+	// one that was cancelled. Both have a non-nil Err().
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	cancelled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+
+	t.Run("kubeFailure", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			ctx      context.Context
+			err      error
+			wantCode string
+		}{
+			{"deadline already passed", expired, apierrors.NewInternalError(errors.New("whatever")), codeTimeout},
+			{"the error itself is a deadline", context.Background(), context.DeadlineExceeded, codeTimeout},
+			{"the API server says timeout", context.Background(), apierrors.NewTimeoutError("too slow", 1), codeTimeout},
+			{"cancelled, generic error", cancelled, apierrors.NewInternalError(errors.New("context canceled")), codeKubeError},
+			{"cancelled, forbidden is still forbidden", cancelled, apierrors.NewForbidden(gr, "app-secret", errors.New("nope")), codeKubeForbidden},
+			{"cancelled, conflict is still a conflict", cancelled, apierrors.NewConflict(gr, "app-secret", errors.New("changed")), codeKubeConflict},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := kubeFailure(tc.ctx, tc.err, "update", target)
+				if got.code != tc.wantCode {
+					t.Errorf("code = %q, want %q (text: %s)", got.code, tc.wantCode, got.text)
+				}
+			})
+		}
+	})
+
+	t.Run("fetchSecretValue", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			ctx      context.Context
+			wantCode string
+		}{
+			{"deadline already passed", expired, codeTimeout},
+			{"cancelled mid-shutdown", cancelled, codeMaterialError},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newSIHarness(t)
+				cmd := h.applyCommand("cmd-cancel", basicApplyPayload())
+				value, o := fetchSecretValue(tc.ctx, h.deps,
+					commandSession{AgentID: siAgentID, ConnectionToken: siToken}, cmd, 3, target)
+				if value != nil {
+					t.Fatalf("no value can come back from a dead context, got %d bytes", len(value))
+				}
+				if o == nil {
+					t.Fatal("a dead context must produce an outcome")
+				}
+				if o.code != tc.wantCode {
+					t.Errorf("code = %q, want %q (text: %s)", o.code, tc.wantCode, o.text)
+				}
+			})
+		}
+	})
+}
+
 // --- result contract ----------------------------------------------------------
 
 // backendResultCodes is the allow-list from the cross-repo contract. The

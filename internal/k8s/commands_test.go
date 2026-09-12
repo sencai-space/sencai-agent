@@ -1,12 +1,14 @@
 package k8s
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -153,6 +155,124 @@ func TestRunCommandsReportsEveryOutcomeIncludingUnknownTypes(t *testing.T) {
 	}
 	if !strings.Contains(byID["cmd-unknown"].message, "definitely-not-a-real-command") {
 		t.Errorf("the failure must name the type an operator has to look up, got %q", byID["cmd-unknown"].message)
+	}
+}
+
+// TestRunCommands_ShutdownLeavesUnfinishedWorkForRedelivery pins the other
+// half of the reporting contract: what must NOT be reported.
+//
+// A cancelled context means this pod is going away (SIGTERM during a
+// rollout, an eviction), not that the command was a bad one. Reporting a
+// command that never ran — or one whose only failure was the cancellation
+// itself — turns work the backend would have redelivered to the
+// replacement pod into a terminal `failed` the user has to retry by hand.
+// Worse, the failure text is "context canceled", which the mapping used to
+// render as `timeout`: a verdict about the cluster for something that was
+// never asked of it.
+//
+// Leaving them unreported is safe precisely because every handler is
+// idempotent, so it costs one redelivery and nothing else.
+func TestRunCommands_ShutdownLeavesUnfinishedWorkForRedelivery(t *testing.T) {
+	var mu sync.Mutex
+	var reported, started []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		mu.Lock()
+		reported = append(reported, parts[len(parts)-2])
+		mu.Unlock()
+		_, _ = io.WriteString(w, `{"data":{"status":"ok"}}`)
+	}))
+	defer srv.Close()
+
+	// cancel is rebound per subtest; the handlers below close over it so a
+	// command can cancel the batch it is itself running in — the only way
+	// to reach the "failed while shutting down" branch, which needs a
+	// context that was live when the command started.
+	var cancel context.CancelFunc
+	record := func(id string) {
+		mu.Lock()
+		started = append(started, id)
+		mu.Unlock()
+	}
+	handlers["shutdown-ok"] = func(_ context.Context, _ Deps, _ commandSession, cmd AgentCommand) (string, error) {
+		record(cmd.ID)
+		return "ok", nil
+	}
+	handlers["shutdown-cancel-then-fail"] = func(_ context.Context, _ Deps, _ commandSession, cmd AgentCommand) (string, error) {
+		record(cmd.ID)
+		cancel()
+		return "", context.Canceled
+	}
+	defer delete(handlers, "shutdown-ok")
+	defer delete(handlers, "shutdown-cancel-then-fail")
+
+	for _, tc := range []struct {
+		name         string
+		preCancelled bool
+		commands     []AgentCommand
+		wantStarted  []string
+		wantReported []string
+	}{
+		{
+			name:         "a batch collected before the pod started shutting down runs nothing at all",
+			preCancelled: true,
+			commands: []AgentCommand{
+				{ID: "cmd-a1", Type: "shutdown-ok"},
+				{ID: "cmd-a2", Type: "shutdown-ok"},
+			},
+			wantStarted:  nil,
+			wantReported: nil,
+		},
+		{
+			name: "only the command that really finished is reported",
+			commands: []AgentCommand{
+				{ID: "cmd-b1", Type: "shutdown-ok"},
+				{ID: "cmd-b2", Type: "shutdown-cancel-then-fail"},
+				{ID: "cmd-b3", Type: "shutdown-ok"},
+			},
+			wantStarted:  []string{"cmd-b1", "cmd-b2"},
+			wantReported: []string{"cmd-b1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			reported, started = nil, nil
+			mu.Unlock()
+
+			ctx, c := context.WithCancel(context.Background())
+			cancel = c
+			defer c()
+			if tc.preCancelled {
+				c()
+			}
+
+			var logBuf bytes.Buffer
+			d := Deps{
+				Backend:      NewBackendClient(srv.URL, srv.Client(), "0.1.0-test"),
+				AgentVersion: "0.1.0-test",
+				Logger:       log.New(&logBuf, "", 0),
+			}
+			d.runCommands(ctx, "agent-1", "tok", tc.commands)
+
+			mu.Lock()
+			gotStarted, gotReported := slices.Clone(started), slices.Clone(reported)
+			mu.Unlock()
+
+			if !slices.Equal(gotStarted, tc.wantStarted) {
+				t.Errorf("commands started = %v, want %v", gotStarted, tc.wantStarted)
+			}
+			if !slices.Equal(gotReported, tc.wantReported) {
+				t.Errorf("commands reported = %v, want %v — anything else is a redelivery turned into a hand-retry",
+					gotReported, tc.wantReported)
+			}
+			// The operator has to be able to tell "left for the next pod"
+			// from "vanished": leaving a command unreported is only
+			// acceptable because it is said out loud.
+			if !strings.Contains(logBuf.String(), "redeliver") {
+				t.Errorf("the log must say the skipped commands are left for redelivery, got:\n%s", logBuf.String())
+			}
+		})
 	}
 }
 

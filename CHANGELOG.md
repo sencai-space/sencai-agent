@@ -8,6 +8,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added — the shutdown-mid-batch contract is now asserted, not just described (2026-09-12)
+
+`runCommands` already refuses to start a command once its context is cancelled, and already
+withholds the report of a command that FAILED while the cancellation was in effect — but
+nothing tested either branch, so the only thing holding them in place was a comment. The same
+went for the "only a deadline is a timeout" rule in `fetchSecretValue` and `kubeFailure`.
+
+Two tests now pin it, both verified by reintroducing the defect and watching them fail:
+
+- `TestRunCommands_ShutdownLeavesUnfinishedWorkForRedelivery` — a batch collected just before
+  SIGTERM runs and reports **nothing**; a batch cancelled by its second command reports only
+  the first, and the log says out loud that the rest are left for redelivery. Both assertions
+  are on what the fake backend actually received, not on the code's shape. Dropping the
+  pre-loop guard made the first case run and report both commands and the second case report a
+  command the pod had no business finishing; dropping the failed-while-cancelled skip made the
+  second case report `cmd-b2` as a terminal failure.
+- `TestSecretFailures_OnlyADeadlineIsATimeout` — `timeout` is a claim about the cluster ("retry,
+  it may work"), and a cancelled context is a claim about this pod. Reverting either site to
+  `ctx.Err() != nil` relabels a rollout as an infrastructure fault: a Forbidden, a Conflict and
+  a plain material-fetch failure all came back as `timeout`, which is the label the backend
+  stores and the user reads.
+
+No production code changed; `vet`, `gofmt` and the full suite are clean.
+
 ### Fixed — a red Secret-delete test that was asserting a false premise (2026-09-12)
 
 `TestSecretDelete_LastKeyDeletesTheSecretWithPreconditions` failed from the moment the Secret
