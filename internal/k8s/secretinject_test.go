@@ -775,8 +775,27 @@ func TestSecretDelete_LastKeyDeletesTheSecretWithPreconditions(t *testing.T) {
 	if h.secretExists("app-a", "app-secret") {
 		t.Fatal("the Secret still exists")
 	}
-	if n := h.secretActions("get"); n != 0 {
-		t.Errorf("a full read happened (%d) although the metadata already said ours was the only key", n)
+	// Exactly one full read, and it is load-bearing.
+	//
+	// This assertion used to demand ZERO reads, "although the metadata already
+	// said ours was the only key" — a premise that is simply false about what
+	// metadata contains. The injection-keys annotation lists the keys THIS
+	// AGENT manages; a Secret's data keys are invisible in a
+	// PartialObjectMetadata, so "ours is the only managed key" never implies
+	// "ours is the only key". Deleting the whole Secret destroys any key a
+	// human added to it, and the read is what lets the result say so
+	// (TestSecretDelete_ReportsUnmanagedKeysItDestroys below is the test that
+	// earns it). It also re-checks ownership on the exact object the Delete is
+	// conditioned on, rather than on possibly-stale metadata.
+	//
+	// Reading is safe here in a way it is not before the gate: the Secret is
+	// already proven ours, the values are zeroed after use, and a failure's
+	// text is redacted of every value the Secret held. What the metadata-first
+	// rule protects is a Secret that is NOT ours — that one is never read at
+	// all, which TestSecretDelete_ForeignSecretIsLeftUntouched pins by
+	// asserting zero typed-client calls of any verb.
+	if n := h.secretActions("get"); n != 1 {
+		t.Errorf("full reads = %d, want exactly 1 (needed to report hand-added keys the delete destroys)", n)
 	}
 	var found bool
 	for _, a := range h.cs.Actions() {
@@ -790,6 +809,37 @@ func TestSecretDelete_LastKeyDeletesTheSecretWithPreconditions(t *testing.T) {
 	}
 	if !found {
 		t.Error("no delete call was recorded")
+	}
+}
+
+// The test that earns the full read above: deleting the Secret destroys keys a
+// human added to it, and the result has to say so. Without this the delete
+// reports a bare "deleted" and the operator finds out the hard way — which is
+// the same class of defect as reporting a credential removed while it is still
+// there, only pointing the other way.
+//
+// The `unmanaged > 0` branch of deleteManagedSecret had no test at all; only
+// the sibling key-removed (Update) path did.
+func TestSecretDelete_ReportsUnmanagedKeysItDestroys(t *testing.T) {
+	// One managed key (ours) plus a key a human added by hand — invisible in
+	// metadata, which is precisely why the count needs the full read.
+	existing := ownedSecret("app-a", "app-secret",
+		map[string]keyOwnership{"API_KEY": {I: siInjection, G: 7, V: 3}},
+		map[string]string{"API_KEY": siValue, "HAND_ADDED": "operator-put-this-here"})
+	h := newSIHarness(t, existing)
+
+	r := h.run(deleteCommand(t, "cmd-del-unmanaged", basicDeletePayload()))
+	assertOutcome(t, r, commandResultCompleted, codeDeleted)
+	if h.secretExists("app-a", "app-secret") {
+		t.Fatal("the Secret still exists")
+	}
+	if !strings.Contains(r.Message, "1 unmanaged key(s) were deleted with it") {
+		t.Errorf("the result does not report the hand-added key it destroyed: %q", r.Message)
+	}
+	// Reporting the count must never leak the value itself, nor its name's
+	// contents — the message carries a number, not the data.
+	if strings.Contains(r.Message, "operator-put-this-here") {
+		t.Errorf("the hand-added VALUE reached the result message: %q", r.Message)
 	}
 }
 

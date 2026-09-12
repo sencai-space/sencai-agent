@@ -8,6 +8,36 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed — a red Secret-delete test that was asserting a false premise (2026-09-12)
+
+`TestSecretDelete_LastKeyDeletesTheSecretWithPreconditions` failed from the moment the Secret
+Injection work landed: it demanded ZERO full reads on the delete path, "although the metadata
+already said ours was the only key". The test and the code it contradicts arrived in the same
+commit, so one of them had to be wrong rather than stale.
+
+The test was. The `sencai.space/injection-keys` annotation lists the keys **this agent
+manages**; a Secret's data keys are invisible in a `PartialObjectMetadata`, so "ours is the
+only managed key" never implies "ours is the only key". Deleting the whole Secret destroys any
+key a human added to it, and the full read is what lets the result say so — a bare "deleted"
+would let an operator find out the hard way, which is the same class of defect as reporting a
+credential removed while it is still there, only pointing the other way. The read also
+re-checks ownership on the exact object the Delete is conditioned on, instead of on
+possibly-stale metadata.
+
+Reading is safe at that point in a way it is not before the ownership gate: the Secret is
+already proven ours, values are zeroed after use, and a failure's text is redacted of every
+value the Secret held. The metadata-first rule protects a Secret that is **not** ours — that
+one is never read at all, which `TestSecretDelete_ForeignSecretIsLeftUntouched` pins by
+asserting zero typed-client calls of any verb.
+
+So the assertion now requires exactly one read and says why, and a new test earns it:
+`TestSecretDelete_ReportsUnmanagedKeysItDestroys` deletes a Secret holding one managed key
+plus one hand-added key, and asserts the result reports the hand-added key — and that its
+value does not appear in the message. That branch of `deleteManagedSecret` had no test at all;
+only the sibling key-removed (Update) path did.
+
+`vet`, `gofmt` and the full suite are clean; no production code changed.
+
 ### Fixed
 
 - **[2026-09-11] Both agent images shipped without a CA certificate bundle, so every HTTPS call
