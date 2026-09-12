@@ -8,6 +8,41 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Changed — "every Secret value read back is zeroed" was an overclaim; both write-path guarantees are now measured (2026-09-12)
+
+`CLAUDE.md` promised that "the decrypted value, the derived key, the shared secret and every
+Secret value read back are zeroed after use". Zeroing cannot be that absolute — client-go's
+request and response buffers, and anything the Go runtime copied along the way, are out of
+reach and never zeroed. The claim is now stated as what it is: **best-effort hygiene for the
+values this handler holds**, with the list of what is zeroed (including the Create/Update
+answer, which carries every value and used to be discarded unread) and the list of what is
+not, side by side.
+
+The redaction sentence was also too narrow. It said the value is stripped, singular; the values
+a failing write can leak are every value the Secret held, because an admission webhook's denial
+can quote anything from the request or from `oldObject`. Both write paths already redact
+against all of them, raw and in standard base64 — the documentation just did not say so.
+
+Two tests now measure the pair, each verified by reintroducing its defect:
+
+- `TestSecretWrites_RedactEveryValueTheSecretHeld` — a webhook denial quoting another
+  injection's value, a hand-added key's value and our own stored value, on three paths
+  (apply→update, delete→update, delete→DELETE). Dropping either path's redaction put all of
+  them in the result and the pod log verbatim; dropping the base64 half left every value's
+  wire form in place, which is the form a webhook actually echoes.
+- `TestSecretWrites_ZeroTheApiServersCopyOfTheValue` — a reactor hands back the object the
+  handler receives, so the test can read its bytes afterwards. All three write sites covered;
+  removing any one of the three `zeroSecretData(ret.Data)` calls leaves the plaintext value in
+  the heap, which the test prints.
+
+⚠️ **One thing in the review that prompted this turned out to be false and is recorded here so
+it is not "fixed" later:** a webhook denying the **DELETE** and echoing `oldObject` *is*
+redacted. `deleteManagedSecret` reads no data itself, but `removeOwnedKey`'s deferred redaction
+wraps that branch too, and `original` still holds the values at that point. Measured, not
+reasoned — it is the third subtest above. What would genuinely have nothing to redact against
+is a future "delete a Secret we never read" path; `CLAUDE.md` now names that shape instead of
+claiming a gap that does not exist.
+
 ### Changed — a false security claim about the metadata read, corrected in `CLAUDE.md`, and the narrowing pinned (2026-09-12)
 
 `CLAUDE.md` said the metadata-only ownership check "is what keeps a customer's own Secrets out

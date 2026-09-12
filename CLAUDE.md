@@ -463,10 +463,35 @@ Local-gate refusals (`refused_disabled`, `refused_namespace_not_allowed`,
 **Result messages** are always `"<code>: <text>"` (codes =
 the backend's allow-list, `TestSecretResultCodesAreOnTheBackendAllowList`),
 one line, ≤ ~560 bytes. The text never holds the value, its length or a
-hash; the value (raw + base64) and the connection token are stripped
-before the message is logged or reported. The decrypted value, the
-derived key, the shared secret and every Secret value read back are
-zeroed after use. A panic inside a secret handler is reported without its
+hash; the connection token is stripped, and so is **every value the
+handler holds**, raw and in standard base64 — not just this command's
+one. That matters because an admission webhook's denial can quote
+anything from the request or from `oldObject`: `updateOwnedSecret` and
+`removeOwnedKey` therefore redact a failure's text against every value the
+Secret held when they read it (another injection's keys, a key a human
+typed in, and on the delete path our own value, which that command never
+fetched), before the deferred zeroing runs
+(`TestSecretWrites_RedactEveryValueTheSecretHeld`). Short values
+over-redact ordinary words in the message; accepted.
+
+Zeroing is **best-effort hygiene for the values this handler holds**, not
+a guarantee — the earlier phrasing ("every Secret value read back are
+zeroed") promised more than the code can do. Zeroed: the decrypted value,
+the derived key, the shared secret, the `Get`'s data map, and the copy the
+API server returns from a Create/Update, which carries every value and was
+previously discarded unread (`TestSecretWrites_ZeroTheApiServersCopyOfTheValue`
+covers all three write sites). Not zeroable, and not claimed: client-go's
+request and response buffers, and anything the Go runtime copied on the
+way.
+
+`deleteManagedSecret` reads no data of its own, so a webhook that denies
+the **DELETE** and quotes `oldObject` is redacted only because
+`removeOwnedKey`'s deferred redaction wraps that branch too (measured, not
+assumed — `TestSecretWrites_RedactEveryValueTheSecretHeld`'s third case).
+A future "delete a Secret we never read" path would have nothing to redact
+against; that is the shape to watch for.
+
+A panic inside a secret handler is reported without its
 panic value. ⚠️ **Never wire klog's verbosity flags into `cmd/k8sagent`**:
 client-go logs full request bodies at `-v=8` and above, and a Secret
 create/update body is the value in base64. Today no klog flag is ever

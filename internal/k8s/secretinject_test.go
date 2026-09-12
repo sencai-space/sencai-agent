@@ -1002,6 +1002,203 @@ func fieldTooLong(value string) field.ErrorList {
 	return field.ErrorList{field.TooLong(field.NewPath("data"), value, 1<<20)}
 }
 
+// TestSecretWrites_RedactEveryValueTheSecretHeld.
+//
+// The sibling test above covers THIS command's value, which the apply
+// handler redacts itself. The values a write can leak are not only that
+// one: an admission webhook's denial message can quote anything from the
+// request or from `oldObject`, and a Secret this agent owns routinely holds
+// another injection's key, a key a human typed in by hand, and — on the
+// delete path — our own value, which the delete command never fetched and
+// therefore cannot redact from outside.
+//
+// The message is both logged and stored by the backend in an append-only
+// audit trail, so a value in it is a value that cannot be taken back. Both
+// write paths therefore redact using every value the Secret held when they
+// read it, raw and in standard base64 (the form `data` takes in JSON, and
+// therefore in anything a webhook echoes).
+func TestSecretWrites_RedactEveryValueTheSecretHeld(t *testing.T) {
+	const (
+		otherInjectionValue = "other-injection-secret-value"
+		handTypedValue      = "typed-in-by-a-human-do-not-log"
+		ourStoredValue      = "our-previous-value-still-in-the-secret"
+	)
+	gr := schema.GroupResource{Resource: "secrets"}
+
+	// webhookEcho is what a webhook that quotes request data looks like:
+	// every value, raw and base64, the way the API object carries it.
+	values := []string{otherInjectionValue, handTypedValue, ourStoredValue}
+	echo := "admission webhook \"policy.example.com\" denied the request:"
+	for _, v := range values {
+		echo += " " + v + " / " + base64.StdEncoding.EncodeToString([]byte(v))
+	}
+
+	// manyKeys: ours, another injection's, and one a human added. Removing
+	// ours leaves managed keys behind, so the delete path takes its Update
+	// branch. lastKey: ours is the only managed key, so the delete path
+	// deletes the whole Secret and the denial comes from the DELETE.
+	manyKeys := func() *corev1.Secret {
+		return ownedSecret("app-a", "app-secret",
+			map[string]keyOwnership{
+				"API_KEY":  {I: siInjection, G: 6, V: 2},
+				"DB_PASSW": {I: siOtherInjection, G: 1, V: 1},
+			},
+			map[string]string{
+				"API_KEY":     ourStoredValue,
+				"DB_PASSW":    otherInjectionValue,
+				"HUMAN_ADDED": handTypedValue,
+			})
+	}
+	lastKey := func() *corev1.Secret {
+		return ownedSecret("app-a", "app-secret",
+			map[string]keyOwnership{"API_KEY": {I: siInjection, G: 6, V: 2}},
+			map[string]string{"API_KEY": ourStoredValue, "HUMAN_ADDED": handTypedValue})
+	}
+
+	for _, tc := range []struct {
+		name       string
+		existing   func() *corev1.Secret
+		deniedVerb string
+		command    func(h *siHarness) AgentCommand
+		leaked     []string
+	}{
+		{
+			name:       "apply, denied on update",
+			existing:   manyKeys,
+			deniedVerb: "update",
+			command:    func(h *siHarness) AgentCommand { return h.applyCommand("cmd-echo-apply", basicApplyPayload()) },
+			leaked:     values,
+		},
+		{
+			// removeOwnedKey never fetches a value, so nothing outside it
+			// knows what to redact — it has to do it itself, including our
+			// own key's value.
+			name:       "delete one key of several, denied on update",
+			existing:   manyKeys,
+			deniedVerb: "update",
+			command:    func(*siHarness) AgentCommand { return deleteCommand(t, "cmd-echo-del-update", basicDeletePayload()) },
+			leaked:     values,
+		},
+		{
+			// deleteManagedSecret itself reads no data, so this is only
+			// redacted because removeOwnedKey's deferred redaction wraps
+			// the whole call, including this branch. A future "delete a
+			// Secret we never read" path would have nothing to redact
+			// against — that is the shape to watch for.
+			name:       "delete the last key, denied on the DELETE itself",
+			existing:   lastKey,
+			deniedVerb: "delete",
+			command:    func(*siHarness) AgentCommand { return deleteCommand(t, "cmd-echo-del-delete", basicDeletePayload()) },
+			leaked:     []string{ourStoredValue, handTypedValue},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSIHarness(t, tc.existing())
+			h.cs.PrependReactor(tc.deniedVerb, "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierrors.NewForbidden(gr, "app-secret", errors.New(echo))
+			})
+
+			r := h.run(tc.command(h))
+			assertOutcome(t, r, commandResultFailed, codeKubeForbidden)
+			// The denial still has to be usable: an operator who cannot see
+			// that a webhook refused has nothing to act on.
+			if !strings.Contains(r.Message, "policy.example.com") {
+				t.Errorf("the webhook's own identity was redacted away too: %q", r.Message)
+			}
+			for _, v := range tc.leaked {
+				for what, s := range map[string]string{"raw": v, "base64": base64.StdEncoding.EncodeToString([]byte(v))} {
+					if strings.Contains(r.Message, s) {
+						t.Errorf("the reported result carries the %s form of %q: %s", what, v, r.Message)
+					}
+					if strings.Contains(h.logBuf.String(), s) {
+						t.Errorf("the log carries the %s form of %q:\n%s", what, v, h.logBuf.String())
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestSecretWrites_ZeroTheApiServersCopyOfTheValue — Create and Update both
+// answer with the WHOLE object, values included, and that copy is discarded
+// without being read. Discarded is not the same as gone: it stays in the
+// heap until the GC gets to it, which is exactly the window a core dump or
+// a heap profile lands in. Zeroing it is cheap; the alternative is a second
+// plaintext copy of every applied value for no benefit at all.
+//
+// A reactor is used rather than the tracker so the test holds the very
+// object the handler is handed back, and can look at its bytes afterwards.
+func TestSecretWrites_ZeroTheApiServersCopyOfTheValue(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		existing *corev1.Secret
+		verb     string
+		command  func(h *siHarness) AgentCommand
+	}{
+		{
+			name: "apply creates",
+			verb: "create",
+			command: func(h *siHarness) AgentCommand {
+				return h.applyCommand("cmd-zero-create", basicApplyPayload())
+			},
+		},
+		{
+			name: "apply updates",
+			existing: ownedSecret("app-a", "app-secret",
+				map[string]keyOwnership{"API_KEY": {I: siInjection, G: 6, V: 2}},
+				map[string]string{"API_KEY": "old-value"}),
+			verb: "update",
+			command: func(h *siHarness) AgentCommand {
+				return h.applyCommand("cmd-zero-update", basicApplyPayload())
+			},
+		},
+		{
+			// The delete path's Update answer carries the keys that stay,
+			// i.e. another injection's values.
+			name: "delete removes one key of several",
+			existing: ownedSecret("app-a", "app-secret",
+				map[string]keyOwnership{
+					"API_KEY":  {I: siInjection, G: 8, V: 2},
+					"DB_PASSW": {I: siOtherInjection, G: 1, V: 1},
+				},
+				map[string]string{"API_KEY": "old-value", "DB_PASSW": "other-injection-value"}),
+			verb: "update",
+			command: func(*siHarness) AgentCommand {
+				return deleteCommand(t, "cmd-zero-delete", basicDeletePayload())
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var objs []runtime.Object
+			if tc.existing != nil {
+				objs = append(objs, tc.existing)
+			}
+			h := newSIHarness(t, objs...)
+
+			// The API server's answer: same shape, data populated.
+			answer := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "app-secret", Namespace: "app-a", ResourceVersion: "99"},
+				Type:       corev1.SecretTypeOpaque,
+				Data:       map[string][]byte{"API_KEY": []byte(siValue)},
+			}
+			held := answer.Data["API_KEY"] // the same backing array the handler receives
+			h.cs.PrependReactor(tc.verb, "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, answer, nil
+			})
+
+			r := h.run(tc.command(h))
+			if r.Status != commandResultCompleted {
+				t.Fatalf("result = %s %q", r.Status, r.Message)
+			}
+			for i, b := range held {
+				if b != 0 {
+					t.Fatalf("the API server's copy of the value was left in memory: byte %d = %d (%q)", i, b, held)
+				}
+			}
+		})
+	}
+}
+
 // TestSecretFailures_OnlyADeadlineIsATimeout.
 //
 // `timeout` is a claim about the cluster or the backend: it says the thing
