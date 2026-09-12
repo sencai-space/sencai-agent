@@ -1531,8 +1531,15 @@ func TestMinimalSecretMeta_DropsEverythingTheHandlersDoNotUse(t *testing.T) {
 		// narrowing a view rather than a boundary.
 		got.Labels["team"] = "injected"
 		got.Annotations[annotationLastApplied] = "injected"
-		if _, ok := in.Labels["injected"]; ok {
-			t.Error("labels map is shared with the input")
+		// Assert on the key that was actually written. Looking for a key
+		// named "injected" could never fire — the write above puts the
+		// value "injected" under the EXISTING key "team" — so a shared
+		// labels map passed this check silently. Content equality is
+		// already covered by the DeepEqual above; what this catches is a
+		// narrowing that returns the input's own map (copy-then-delete),
+		// which mutates the caller's object and leaves DeepEqual happy.
+		if in.Labels["team"] != "payments" {
+			t.Errorf("labels map is shared with the input: in.Labels[team] = %q, want \"payments\"", in.Labels["team"])
 		}
 		if in.Annotations[annotationLastApplied] != `{"kind":"Secret","stringData":{"password":"`+foreignValue+`"}}` {
 			t.Error("annotations map is shared with the input")

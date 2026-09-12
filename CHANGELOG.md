@@ -8,6 +8,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed — a map-sharing assertion that could never fail (2026-09-12)
+
+`TestMinimalSecretMeta_DropsEverythingTheHandlersDoNotUse`'s tripwire for a shared **labels**
+map asserted nothing. It writes the value `"injected"` under the already-present key `"team"`,
+then looked for a key *named* `"injected"` in the input — a key nothing ever creates, so the
+check passed under every possible implementation. It now asserts what the write actually
+targets: `in.Labels["team"]` must still be `"payments"`.
+
+This is not hypothetical. A `minimalSecretMeta` that returns the input's own labels map and
+deletes the non-ownership keys from it (copy-then-delete) mutates the caller's object while
+leaving the whole-struct `DeepEqual` perfectly happy — verified by making exactly that change:
+the whole `internal/k8s` package stayed green before the fix and fails on it after. The
+sibling annotations tripwire was already correct and did fire, which is what hid the gap.
+
 ### Changed — "every Secret value read back is zeroed" was an overclaim; both write-path guarantees are now measured (2026-09-12)
 
 `CLAUDE.md` promised that "the decrypted value, the derived key, the shared secret and every
