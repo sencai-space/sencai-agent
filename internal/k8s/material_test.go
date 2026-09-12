@@ -10,7 +10,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -140,6 +142,154 @@ type failingTransport struct{ t *testing.T }
 func (f failingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	f.t.Errorf("a request was sent to %s over an insecure transport", r.URL.Redacted())
 	return nil, errors.New("blocked by test")
+}
+
+// countingRoundTripper is a RoundTripper that is deliberately NOT an
+// *http.Transport, so its proxy configuration cannot be inspected.
+type countingRoundTripper struct{ calls atomic.Int64 }
+
+func (c *countingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	c.calls.Add(1)
+	return nil, errors.New("blocked by test")
+}
+
+// TestFetchSecretMaterial_RefusesAnEffectiveProxy.
+//
+// Plain http:// is permitted for material only because the host looks
+// cluster-internal — a hint, never a proof. A proxy voids that hint
+// completely: it receives the absolute URL, the X-K8s-Agent-Token, and the
+// sealed response, in plaintext, and sits exactly where an active
+// intermediary can substitute its own recipient key, open the value and
+// re-seal it to ours (the AAD binds the material to a command, not to an
+// honest path — see seal.go). The chart's own extraEnv example is
+// HTTP_PROXY, so this is a configuration a real operator reaches for.
+//
+// The decision must therefore be made from the EFFECTIVE proxy of the
+// transport that would carry this request, before a single byte is sent —
+// and anything it cannot inspect must fail closed.
+func TestFetchSecretMaterial_RefusesAnEffectiveProxy(t *testing.T) {
+	recipient, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+	pub := recipient.PublicKey().Bytes()
+
+	fetch := func(t *testing.T, baseURL string, client *http.Client) error {
+		t.Helper()
+		c := NewBackendClient(baseURL, client, "0.1.0-test")
+		_, err := c.FetchSecretMaterial(context.Background(), "agent-doc", siToken, "cmd-doc", pub)
+		return err
+	}
+
+	// backend and proxy both count hits: the refusal is only worth
+	// anything if NEITHER of them ever saw the request.
+	var backendHits, proxyHits atomic.Int64
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		backendHits.Add(1)
+		_, _ = io.WriteString(w, `{"data":{"alg":"`+materialAlgorithm+`","epk":"AA","nonce":"AA","ct":"AA","value_version":3}}`)
+	}))
+	defer backend.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxy.Close()
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatalf("proxy url: %v", err)
+	}
+	alwaysProxy := func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+	neverProxy := func(*http.Request) (*url.URL, error) { return nil, nil }
+
+	t.Run("plain http through a proxy is refused before anything is sent", func(t *testing.T) {
+		backendHits.Store(0)
+		proxyHits.Store(0)
+		err := fetch(t, backend.URL, &http.Client{Transport: &http.Transport{Proxy: alwaysProxy}})
+		if !errors.Is(err, errInsecureMaterialTransport) {
+			t.Fatalf("err = %v, want errInsecureMaterialTransport", err)
+		}
+		if got := proxyHits.Load(); got != 0 {
+			t.Errorf("the proxy was contacted %d time(s) — it saw the token and the sealed value", got)
+		}
+		if got := backendHits.Load(); got != 0 {
+			t.Errorf("the backend was contacted %d time(s) — the refusal came too late", got)
+		}
+		// Refusing without saying what to do about it strands the
+		// operator: the proxy is set in the chart's own extraEnv example,
+		// and NO_PROXY is the fix.
+		if !strings.Contains(err.Error(), "NO_PROXY") {
+			t.Errorf("the refusal must name the way out (NO_PROXY or https://), got: %v", err)
+		}
+	})
+
+	t.Run("plain http with the host excluded from the proxy is allowed", func(t *testing.T) {
+		backendHits.Store(0)
+		proxyHits.Store(0)
+		if err := fetch(t, backend.URL, &http.Client{Transport: &http.Transport{Proxy: neverProxy}}); err != nil {
+			t.Fatalf("a direct in-cluster hop must be allowed, got: %v", err)
+		}
+		if got := backendHits.Load(); got != 1 {
+			t.Errorf("the backend received %d request(s), want 1", got)
+		}
+		if got := proxyHits.Load(); got != 0 {
+			t.Errorf("the proxy received %d request(s), want 0", got)
+		}
+	})
+
+	t.Run("https through a proxy is not refused by this rule", func(t *testing.T) {
+		// The rule is about a PLAINTEXT hop. Over TLS the proxy only sees
+		// a CONNECT, so it is not the agent's business to block it. This
+		// fetch fails for an unrelated reason (the test proxy speaks no
+		// CONNECT) — what matters is which reason.
+		tlsBackend := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		defer tlsBackend.Close()
+		tr, ok := tlsBackend.Client().Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("httptest TLS client transport is %T, expected *http.Transport", tlsBackend.Client().Transport)
+		}
+		proxied := tr.Clone()
+		proxied.Proxy = alwaysProxy
+		err := fetch(t, tlsBackend.URL, &http.Client{Transport: proxied})
+		if errors.Is(err, errInsecureMaterialTransport) {
+			t.Errorf("https must not be refused for carrying a proxy: %v", err)
+		}
+	})
+
+	t.Run("a transport that cannot be inspected fails closed", func(t *testing.T) {
+		rt := &countingRoundTripper{}
+		err := fetch(t, backend.URL, &http.Client{Transport: rt})
+		if !errors.Is(err, errInsecureMaterialTransport) {
+			t.Fatalf("err = %v, want errInsecureMaterialTransport — an unknown RoundTripper may well be a proxy", err)
+		}
+		if got := rt.calls.Load(); got != 0 {
+			t.Errorf("the unknown transport was used %d time(s) despite the refusal", got)
+		}
+	})
+
+	t.Run("a nil transport means http.DefaultTransport, proxy included", func(t *testing.T) {
+		// This is the production shape: cmd/k8sagent passes a nil client,
+		// so NewBackendClient builds &http.Client{Timeout} with no
+		// Transport of its own and http.DefaultTransport (with
+		// ProxyFromEnvironment) is what actually carries the request.
+		// Treating "no transport" as "no proxy" would silently exempt
+		// exactly the deployment this check exists for.
+		//
+		// The environment cannot be used to drive this: net/http reads
+		// HTTP_PROXY once per process and caches it, so t.Setenv would
+		// only work if this test happened to run first.
+		original := http.DefaultTransport
+		t.Cleanup(func() { http.DefaultTransport = original })
+		http.DefaultTransport = &http.Transport{Proxy: alwaysProxy}
+
+		proxyHits.Store(0)
+		err := fetch(t, backend.URL, nil)
+		if !errors.Is(err, errInsecureMaterialTransport) {
+			t.Fatalf("err = %v, want errInsecureMaterialTransport", err)
+		}
+		if got := proxyHits.Load(); got != 0 {
+			t.Errorf("the proxy was contacted %d time(s)", got)
+		}
+	})
 }
 
 // TestSecretApply_MaterialRefusalsAreRefused — a 4xx is the backend saying

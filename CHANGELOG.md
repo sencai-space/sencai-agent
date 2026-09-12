@@ -8,6 +8,37 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added — the material route's proxy refusal is now asserted, transport by transport (2026-09-12)
+
+`FetchSecretMaterial` refuses a plain-`http://` material fetch that would travel through an
+HTTP proxy, and refuses any transport it cannot inspect — but the only test for the transport
+rule was `TestMaterialTransportAllowed`, which reasons about the **URL** and can say nothing
+about the proxy. The security property was therefore unpinned in exactly the configuration it
+exists for: the `k8s-agent` chart's own `extraEnv` example is `HTTP_PROXY`.
+
+`TestFetchSecretMaterial_RefusesAnEffectiveProxy` covers five transports, and counts hits on
+both a fake proxy and the fake backend, because the refusal is worth nothing unless **neither**
+ever saw the request:
+
+- plain http through a proxy — refused, proxy 0 hits, backend 0 hits, and the message names
+  `NO_PROXY`, since refusing without saying how to fix it just strands the operator;
+- plain http with the host excluded from the proxy — allowed, and the backend really answers;
+- **https** through a proxy — not refused: over TLS the proxy only sees a `CONNECT`, and the
+  rule is about a plaintext hop;
+- a `RoundTripper` that is not an `*http.Transport` — refused, and never called;
+- a **nil** transport — refused, because nil means `http.DefaultTransport` and therefore
+  `ProxyFromEnvironment`. This is the production shape (`cmd/k8sagent` passes a nil client), so
+  reading "no transport" as "no proxy" would silently exempt the only deployment that matters.
+  The environment cannot drive this test — `net/http` reads `HTTP_PROXY` once per process and
+  caches it, so `t.Setenv` would only work if this test happened to run first — so it swaps
+  `http.DefaultTransport` and restores it in `t.Cleanup`.
+
+Each case was verified by reintroducing a specific defect: deleting the check (the fake proxy
+then received the token and the sealed response), treating a nil transport as proxy-free,
+letting an uninspectable transport through, and applying the rule to https as well.
+
+No production code changed; `vet`, `gofmt` and the full suite are clean.
+
 ### Added — the shutdown-mid-batch contract is now asserted, not just described (2026-09-12)
 
 `runCommands` already refuses to start a command once its context is cancelled, and already
