@@ -65,6 +65,15 @@ func main() {
 	if err != nil {
 		logger.Fatalf("fatal: build Kubernetes clientset: %v", err)
 	}
+	// Metadata-only Secret reads for Secret Injection's ownership checks
+	// (internal/k8s/secretmeta.go). Not fatal on failure: monitoring does
+	// not need it, and a nil reader makes every secret command fail loudly
+	// with kube_error instead of taking the whole agent down.
+	secretMetadata, err := k8s.NewSecretMetadataReader(restConfig)
+	if err != nil {
+		logger.Printf("ERROR: %v — k8s_secret.* commands will fail until this is fixed (monitoring continues)", err)
+		secretMetadata = nil
+	}
 
 	// SIGTERM/SIGINT — Kubernetes sends SIGTERM on pod termination
 	// (rollout, node drain, scale-down); cancelling ctx lets Run finish
@@ -114,12 +123,13 @@ func main() {
 	logger.Print(cfg.StartupLogLine(AgentVersion))
 
 	if err := k8s.Run(ctx, k8s.Deps{
-		Config:       cfg,
-		Backend:      backend,
-		Clientset:    clientset,
-		AgentVersion: AgentVersion,
-		Logger:       logger,
-		Health:       health,
+		Config:         cfg,
+		Backend:        backend,
+		Clientset:      clientset,
+		AgentVersion:   AgentVersion,
+		Logger:         logger,
+		Health:         health,
+		SecretMetadata: secretMetadata,
 	}); err != nil {
 		logger.Fatalf("fatal: %v", err)
 	}

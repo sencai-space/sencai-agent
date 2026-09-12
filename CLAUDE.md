@@ -94,7 +94,9 @@ systemd/sencai-agent.service  # systemd unit (root, CAP_NET_ADMIN)
 install.sh                    # root installer (curl|bash)
 Dockerfile                    # multi-stage → scratch — host-fleet sencai-agent binary
 cmd/k8sagent/main.go          # entrypoint — separate binary, see section below
-internal/k8s/                 # config, register/heartbeat HTTP client, client-go collector, Run loop
+internal/k8s/                 # config, register/heartbeat HTTP client, client-go collector, Run loop,
+                              # command channel (commands.go) and Secret Injection
+                              # (secretinject.go, material.go, seal.go, secretmeta.go, capability.go)
 Dockerfile.k8sagent           # multi-stage → scratch — cmd/k8sagent binary (sencai-k8s-agent image)
 ```
 
@@ -342,6 +344,131 @@ the heartbeat body (`omitempty` on a `nil` pointer). The server version
 needs no extra RBAC (`/version` is bound to `system:discovery` for every
 authenticated caller by default).
 
+### Secret Injection — `k8s_secret.apply` / `k8s_secret.delete`
+
+Commands ride the heartbeat response (`commands.go`; delivery is
+at-least-once, every handler is idempotent, nothing is retried locally).
+The two Secret Injection handlers write or remove **one key of one
+Kubernetes Secret**. They are **off by default** and gated locally on every
+command, whatever the backend asks:
+
+```text
+SENCAI_SECRET_INJECTION_ENABLED     "true"|"false" (default false)
+SENCAI_SECRET_INJECTION_NAMESPACES  "a,b"  — DNS labels, ≤ 50, no duplicates;
+                                    kube-* and the agent's own namespace refused
+```
+
+An invalid value is **never fatal**: the feature stays off, `configError`
+is logged once and sent on every heartbeat, monitoring keeps running
+(`parseSecretInjectionConfig`). Enabled-with-no-namespaces and
+namespaces-without-enabled are both errors, not guesses.
+
+**Writer identity.** The agent reads the `sub` claim of its mounted
+ServiceAccount token (`serviceAccountTokenPath`, a package var for tests)
+and requires `system:serviceaccount:<SENCAI_NAMESPACE>:<sa>`; otherwise
+the feature is disabled with a config error. The token is never logged
+and its bytes are zeroed after parsing.
+
+**The value never travels in a command.** Payloads are ids plus the pinned
+`value_version` (strict decode, `v == 1`, unknown fields refused):
+
+```text
+apply  {"v":1,"secret_injection_id","namespace","secret_name","key","value_version","generation"}
+delete {"v":1,"secret_injection_id","namespace","secret_name","key","generation"}
+```
+
+At execution the agent generates an X25519 key for that one command and
+calls `POST /api/v1/k8s-agents/{agentId}/commands/{commandId}/secret-material`
+(`X-K8s-Agent-Token`, body `{"recipient_public_key":<unpadded base64url>}`).
+The answer is sealed: `HKDF-SHA256(X25519(epk, recipient), salt =
+epk‖recipient_pub, info = "sencai.k8s-secret-material.v1")` → AES-256-GCM
+with AAD
+`v1|agentId|commandId|injectionId|namespace|secretName|key|valueVersion|generation`,
+**rebuilt from the agent's own view of the command** — material for any
+other command/target/version fails authentication. `TestSealGoldenVector`
+pins the bytes (computed with an independent implementation); the backend
+has the same test with the same constant. 4xx from that route →
+`material_refused`, anything else → `material_error`. Plain `http://` is
+allowed for material only to loopback or `*.svc` / `*.svc.cluster.local`
+(`refused_insecure_transport`, checked before any request).
+
+**Ownership contract** (shared with the `k8s-agent` chart's
+ValidatingAdmissionPolicy — do not rename):
+
+```text
+labels      app.kubernetes.io/managed-by=sencai-agent, app.kubernetes.io/component=secret-injection
+annotations sencai.space/agent-id=<agentId>
+            sencai.space/writer=system:serviceaccount:<ns>:<sa>
+            sencai.space/injection-keys={"<key>":{"i":"<injectionId>","g":<generation>,"v":<valueVersion>}}
+            sencai.space/managed=<human notice>
+type Opaque, fieldManager sencai-agent
+```
+
+Ownership is decided from **metadata only** (`SecretMetadataReader`,
+client-go metadata client → `PartialObjectMetadata`) before any data is
+read — the RBAC `get` verb cannot be narrowed by label, so this is what
+keeps a customer's own Secrets out of the agent's memory. The full object
+is read only for a Secret already proven ours, ownership is re-checked on
+that exact object, and writes carry its `resourceVersion`. Writes use
+**replace semantics**: data = keys listed in `injection-keys` + ours; a
+key a human added is dropped (the managed annotation says so), and
+kubectl's `last-applied-configuration` annotation is removed because it
+can hold a plaintext copy.
+
+| Command | Situation | Action | Code (status) |
+|---|---|---|---|
+| apply | Secret absent | create | `applied_created` (completed) |
+| apply | owned, key ours or free | update (RV-conditioned) | `applied_updated` (completed) |
+| apply | same i/g/v and equal bytes | nothing written | `already_current` (completed) |
+| apply | stored generation > command's | no fetch, no write | `superseded_noop` (completed) |
+| apply | not Sencai-labelled / other writer | untouched | `refused_not_owned` (failed) |
+| apply | other agent registration | untouched | `refused_foreign_agent` (failed) |
+| apply | key held by another injection | untouched | `refused_owned_by_other_injection` (failed) |
+| apply | ownership map unparseable/missing | untouched | `refused_corrupt_ownership` (failed) |
+| apply | Secret terminating | untouched | `refused_terminating` (failed) |
+| delete | Secret absent, or no entry for the key | — | `already_absent` (completed) |
+| delete | foreign Secret | untouched | `not_owned_left_untouched` (completed) |
+| delete | key held by another injection / newer generation | untouched | `key_not_owned_left_untouched` (completed) |
+| delete | ours is the only key | Delete with UID+RV preconditions | `deleted` (completed) |
+| delete | other managed keys remain | remove key, update | `key_removed` (completed) |
+
+Local-gate refusals (`refused_disabled`, `refused_namespace_not_allowed`,
+`refused_protected_namespace`, `refused_invalid_payload`) touch nothing
+— no API call, no material fetch. Kubernetes errors map to
+`kube_forbidden`, `kube_too_large`, `kube_namespace_missing`,
+`kube_conflict`, `kube_error`, `timeout`.
+
+**Result messages** are always `"<code>: <text>"` (codes =
+the backend's allow-list, `TestSecretResultCodesAreOnTheBackendAllowList`),
+one line, ≤ ~560 bytes. The text never holds the value, its length or a
+hash; the value (raw + base64) and the connection token are stripped
+before the message is logged or reported. The decrypted value, the
+derived key, the shared secret and every Secret value read back are
+zeroed after use. A panic inside a secret handler is reported without its
+panic value. ⚠️ **Never wire klog's verbosity flags into `cmd/k8sagent`**:
+client-go logs full request bodies at `-v=8` and above, and a Secret
+create/update body is the value in base64. Today no klog flag is ever
+registered or parsed, so verbosity is fixed at 0 — keep it that way. `TestSecretCommands_NeverLogTheValue` and
+`TestRun_DeliversASecretEndToEnd` assert on captured log bytes and every
+reported result.
+
+**Capability report.** Every heartbeat carries
+`"secretInjection":{"protocol":1,"enabled","namespaces":[{"name","ready","reason"}],"rbacSelfCheck":"ok"|"partial"|"unavailable","configError"}`
+— always present from this binary (an agent that omits it is "not
+supported" to the backend). Per namespace: `Namespaces().Get` plus one
+SelfSubjectAccessReview for each of get/create/update/delete on secrets;
+refreshed every 5 minutes inside a 10 s budget, resuming where a budget
+ran out. A cluster that forbids SelfSubjectAccessReview reports
+`rbacSelfCheck:"unavailable"` and its namespaces `ready:true` with a reason
+starting `unverified` (fail-open but visible); a namespace the API says is
+missing is never ready. The report is advisory — the local allow-list and
+the Kubernetes API's own RBAC are the gates.
+
+**RBAC it needs** (the `k8s-agent` chart creates it per opted-in
+namespace): a Role with `get, create, update, delete` on `secrets`. Never a
+ClusterRole, never `patch/list/watch`. SelfSubjectAccessReview needs no
+grant.
+
 ### Testing
 
 `internal/k8s/*_test.go` — HTTP contract via `httptest.Server` (exact
@@ -359,6 +486,21 @@ causes an infinite loop (bounded attempts, verified by the number of
 `/register` calls, not just a timeout); `connectionToken` never shows up
 in captured log output (asserted against buffer contents, not just that
 the code "doesn't log it").
+
+Secret Injection: `secretinject_test.go` (every row of the table above,
+redelivery, local gates, invalid payloads, Kubernetes error mapping,
+the leak test over captured log + reported results), `material_test.go`
+(material route wire shape, redirect refusal, transport rule, AAD
+mismatch, refusals, sanitized errors, fresh key per delivery),
+`seal_test.go` (`TestSealGoldenVector`, every AAD field bound, malformed
+inputs), `capability_test.go` (SelfSubjectAccessReview ok / partial /
+unavailable, missing namespace, cache, budget resume, SA-token parsing,
+config error keeps heartbeating, one full `Run()` delivering a Secret end
+to end). The fakes: an `httptest` backend that seals with the real
+construction (`sealMaterialForTest`), the fake clientset, and
+`trackerMetadataReader`, which reads through the fake's object tracker
+so a test can assert that no full Secret read happened. The production
+`metadataSecretReader` is exercised against client-go's metadata fake.
 
 ---
 

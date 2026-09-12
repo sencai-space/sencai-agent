@@ -332,9 +332,21 @@ from the `k8s-agent` repo:
 | `SENCAI_IDENTITY_SECRET_NAME` | no | Secret the identity is persisted into after registration |
 | `SENCAI_ORGANISATION_ID` | no | Optional consistency check; a wrong value only breaks registration |
 | `SENCAI_HEALTH_ADDR` | no | Probe listener address, default `:8081`; **an explicitly empty value disables it** |
+| `SENCAI_SECRET_INJECTION_ENABLED` | no | `true`/`false`, default `false` — lets the agent execute Secret Injection commands (`k8s_secret.apply`/`k8s_secret.delete`) |
+| `SENCAI_SECRET_INJECTION_NAMESPACES` | no | Comma-separated namespaces Secret Injection may write to (at most 50; `kube-*` and the agent's own namespace are refused). Must be non-empty when enabled |
 
 A missing required variable (or an unparsable interval) is fail-closed:
 the process exits non-zero and never starts the loop.
+
+The two Secret Injection variables are the exception: an invalid value
+never stops the agent. The feature stays off, the error is logged once and
+reported in every heartbeat (the platform shows it as a configuration
+error), and monitoring keeps running. Secret Injection writes only Secrets
+it can prove it created (labels, `sencai.space/agent-id` and
+`sencai.space/writer` annotations), reads a Secret's metadata before ever
+reading its data, and fetches each value sealed to a per-command X25519 key
+— see `internal/k8s/secretinject.go` and the `k8s-agent` chart's
+`secretInjection` values for the RBAC it needs.
 
 ---
 

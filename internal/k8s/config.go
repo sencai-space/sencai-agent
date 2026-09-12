@@ -5,9 +5,12 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // defaultHeartbeatIntervalSeconds matches k8s-agent's own Helm
@@ -69,6 +72,128 @@ type Config struct {
 	// "set to empty" mean something different from "not set"), which is
 	// only sensible for a deployment that also removes the probes.
 	HealthAddr string
+	// SecretInjection is the opt-in for writing Kubernetes Secrets on the
+	// platform's behalf (SENCAI_SECRET_INJECTION_ENABLED and
+	// SENCAI_SECRET_INJECTION_NAMESPACES). Unlike every field above, a bad
+	// value here is NEVER a LoadConfig error — see
+	// parseSecretInjectionConfig for why.
+	SecretInjection SecretInjectionConfig
+}
+
+// SecretInjectionConfig is the parsed Secret Injection opt-in.
+//
+// The namespace list is the agent's own, local gate: every k8s_secret.*
+// command is checked against it before anything else happens, whatever the
+// backend believes the scope to be. The Helm chart grants RBAC for exactly
+// these namespaces, so the two are meant to agree, but the agent never
+// relies on that — a Role applied by hand to one more namespace does not
+// widen what this binary will touch.
+type SecretInjectionConfig struct {
+	// Enabled is true only when SENCAI_SECRET_INJECTION_ENABLED parsed as
+	// true AND the namespace list was valid. Any ConfigError forces false.
+	Enabled bool
+	// Namespaces is the validated, sorted allow-list. Empty whenever
+	// Enabled is false.
+	Namespaces []string
+	// ConfigError explains why the feature is off when the operator
+	// evidently meant to configure it. Reported in the heartbeat, so the
+	// platform UI can say "config error" instead of "disabled".
+	ConfigError string
+}
+
+// maxSecretInjectionNamespaces matches the Helm chart's own render-time
+// limit. A list longer than this is almost certainly a mistake (a whole
+// cluster pasted in), and each entry costs five API calls per capability
+// refresh.
+const maxSecretInjectionNamespaces = 50
+
+// maxConfigErrorLen bounds the configError string carried on every
+// heartbeat. The text names the offending entry, and an entry is operator
+// input of any length.
+const maxConfigErrorLen = 255
+
+// isProtectedNamespace reports whether ns may never hold an injected
+// Secret. kube-* (kube-system, kube-public, kube-node-lease and anything a
+// distribution adds under that prefix) belongs to the cluster itself; the
+// agent's own namespace holds its identity Secret, and letting injected
+// Secrets live next to it would put the agent's credential one bad command
+// away from being overwritten. The chart and the backend refuse the same
+// set, but this check is the one that runs where the write happens.
+func isProtectedNamespace(ns, ownNamespace string) bool {
+	return strings.HasPrefix(ns, "kube-") || ns == ownNamespace
+}
+
+// parseSecretInjectionConfig validates the two Secret Injection variables.
+//
+// It never returns an error, on purpose: an invalid value turns the FEATURE
+// off and records why, while monitoring keeps running. A typo in an opt-in
+// feature must not become a CrashLoopBackOff of the whole agent — that
+// would take the cluster's heartbeat down over something the operator can
+// see and fix in the platform UI, where the ConfigError is shown.
+//
+// Rules (the Helm chart enforces the same ones at render time):
+//   - SENCAI_SECRET_INJECTION_ENABLED is a boolean; unset or empty is false;
+//   - namespaces are comma-separated DNS-1123 labels, at most 50, no
+//     duplicates, none of them protected (see isProtectedNamespace);
+//   - enabled with no namespaces, or namespaces without enabled, is an
+//     error rather than a silent guess at which half the operator meant.
+func parseSecretInjectionConfig(enabledRaw, namespacesRaw, ownNamespace string) SecretInjectionConfig {
+	fail := func(format string, args ...any) SecretInjectionConfig {
+		return SecretInjectionConfig{ConfigError: truncateText(fmt.Sprintf(format, args...), maxConfigErrorLen)}
+	}
+
+	enabled := false
+	if v := strings.TrimSpace(enabledRaw); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fail("SENCAI_SECRET_INJECTION_ENABLED=%q is not a boolean (use \"true\" or \"false\")", v)
+		}
+		enabled = b
+	}
+
+	var namespaces []string
+	seen := map[string]bool{}
+	for _, raw := range strings.Split(namespacesRaw, ",") {
+		ns := strings.TrimSpace(raw)
+		if ns == "" {
+			// Tolerated: a trailing comma or ", ," carries no intent.
+			continue
+		}
+		if errs := validation.IsDNS1123Label(ns); len(errs) > 0 {
+			return fail("SENCAI_SECRET_INJECTION_NAMESPACES entry %q is not a valid namespace name: %s", ns, strings.Join(errs, "; "))
+		}
+		if isProtectedNamespace(ns, ownNamespace) {
+			return fail("SENCAI_SECRET_INJECTION_NAMESPACES entry %q is refused: kube-* namespaces and the agent's own namespace (%s) never receive injected Secrets", ns, ownNamespace)
+		}
+		if seen[ns] {
+			return fail("SENCAI_SECRET_INJECTION_NAMESPACES lists %q more than once", ns)
+		}
+		seen[ns] = true
+		namespaces = append(namespaces, ns)
+		if len(namespaces) > maxSecretInjectionNamespaces {
+			return fail("SENCAI_SECRET_INJECTION_NAMESPACES lists more than %d namespaces", maxSecretInjectionNamespaces)
+		}
+	}
+
+	switch {
+	case enabled && len(namespaces) == 0:
+		return fail("SENCAI_SECRET_INJECTION_ENABLED is true but SENCAI_SECRET_INJECTION_NAMESPACES names no namespace — nothing could ever be injected")
+	case !enabled && len(namespaces) > 0:
+		return fail("SENCAI_SECRET_INJECTION_NAMESPACES is set but SENCAI_SECRET_INJECTION_ENABLED is not true — secret injection stays off")
+	case !enabled:
+		return SecretInjectionConfig{}
+	}
+
+	sort.Strings(namespaces)
+	return SecretInjectionConfig{Enabled: true, Namespaces: namespaces}
+}
+
+// truncateText cuts s to at most max bytes without leaving a partial rune.
+func truncateText(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return strings.ToValidUTF8(s[:max], "") + "…"
 }
 
 // LoadConfig reads Config from the environment and validates it
@@ -165,15 +290,22 @@ func LoadConfig() (*Config, error) {
 		}
 	}
 
+	namespace := os.Getenv("SENCAI_NAMESPACE")
+
 	return &Config{
 		APIURL:             apiURL,
 		ClusterName:        clusterName,
 		OrganisationID:     os.Getenv("SENCAI_ORGANISATION_ID"),
 		RegistrationToken:  registrationToken,
-		Namespace:          os.Getenv("SENCAI_NAMESPACE"),
+		Namespace:          namespace,
 		HeartbeatInterval:  time.Duration(interval) * time.Second,
 		IdentitySecretName: identitySecretName,
 		HealthAddr:         healthAddr,
+		SecretInjection: parseSecretInjectionConfig(
+			os.Getenv("SENCAI_SECRET_INJECTION_ENABLED"),
+			os.Getenv("SENCAI_SECRET_INJECTION_NAMESPACES"),
+			namespaceOrDefault(namespace),
+		),
 	}, nil
 }
 

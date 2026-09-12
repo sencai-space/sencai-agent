@@ -46,22 +46,38 @@ const (
 	commandResultFailed    = "failed"
 )
 
+// commandSession is the identity a batch of commands runs under: the agent
+// id and connection token the heartbeat that delivered them used. Handlers
+// that call back to the backend (k8s_secret.apply fetches its value) need
+// both; the token is a live credential and must never appear in a result
+// message or a log line.
+type commandSession struct {
+	AgentID         string
+	ConnectionToken string
+}
+
 // commandHandler executes one command type. The returned string is the
 // human-facing result message; it is written to an append-only audit trail,
 // so it must never contain secret material.
-type commandHandler func(ctx context.Context, d Deps, cmd AgentCommand) (string, error)
+type commandHandler func(ctx context.Context, d Deps, s commandSession, cmd AgentCommand) (string, error)
 
 // handlers is the dispatch table.
 //
-// `ping` is deliberately the only entry today and is deliberately not a
-// placeholder: it is the one command that proves the whole channel — enqueue,
-// collect, execute, report — without touching a single cluster resource. An
-// operator debugging "is this agent actually listening?" needs exactly that,
-// and needs it to be safe to run against production.
+// `ping` is deliberately not a placeholder: it is the one command that
+// proves the whole channel — enqueue, collect, execute, report — without
+// touching a single cluster resource. An operator debugging "is this agent
+// actually listening?" needs exactly that, and needs it to be safe to run
+// against production.
+//
+// The k8s_secret.* handlers are secretinject.go. They run only when the
+// operator opted in (SENCAI_SECRET_INJECTION_ENABLED plus a namespace
+// list); otherwise they answer refused_disabled without touching anything.
 var handlers = map[string]commandHandler{
-	"ping": func(_ context.Context, d Deps, _ AgentCommand) (string, error) {
+	"ping": func(_ context.Context, d Deps, _ commandSession, _ AgentCommand) (string, error) {
 		return fmt.Sprintf("pong from agent %s", d.AgentVersion), nil
 	},
+	commandTypeK8sSecretApply:  secretCommand(handleK8sSecretApply),
+	commandTypeK8sSecretDelete: secretCommand(handleK8sSecretDelete),
 }
 
 // runCommands executes a batch and reports each outcome.
@@ -70,14 +86,45 @@ var handlers = map[string]commandHandler{
 // an unknown type is a `failed` result naming the type, not silence. Silence
 // would leave the command in `dispatched` until it expired, and the operator
 // would be told nothing at all rather than "your agent is too old for this".
+//
+// Progress is marked before each command. A full batch (up to ten commands,
+// each bounded by its own timeout plus a 15s report) can legitimately take
+// longer than the liveness window, and a busy agent must never read as a
+// wedged one to the kubelet.
+//
+// # Shutdown mid-batch
+//
+// When ctx is cancelled (SIGTERM during a rollout or an eviction), the
+// commands this pod has not started, and a command that FAILED while the
+// cancellation was in effect, are deliberately left unreported. Such a
+// failure is almost always the cancellation itself ("context canceled" on
+// the first network call), not a verdict on the command, and reporting it
+// would turn a command the backend would have redelivered to the
+// replacement pod into a terminal failure the user has to retry by hand.
+// Leaving it is safe because every handler is idempotent (see above): a
+// write that was in flight is simply seen again, and settled, on
+// redelivery. A command that COMPLETED is still reported, on a context
+// detached from the shutdown, so work that really happened is recorded.
 func (d Deps) runCommands(ctx context.Context, agentID, connectionToken string, commands []AgentCommand) {
-	for _, cmd := range commands {
-		status, message := d.runOneCommand(ctx, cmd)
+	session := commandSession{AgentID: agentID, ConnectionToken: connectionToken}
+	for i, cmd := range commands {
+		if ctx.Err() != nil {
+			d.Logger.Printf("shutting down: %d command(s) of this batch not started; not reported, so the backend redelivers them",
+				len(commands)-i)
+			return
+		}
+		d.Health.MarkProgress()
+		status, message := d.runOneCommand(ctx, session, cmd)
+
+		if status == commandResultFailed && ctx.Err() != nil {
+			d.Logger.Printf("command %s (%s) failed while the agent was shutting down (%s); not reported, left for redelivery",
+				cmd.ID, cmd.Type, message)
+			continue
+		}
 
 		// A separate, short-lived context for the report: if ctx is already
-		// cancelled (the pod is shutting down) the result still has a chance
-		// to land, which turns an eviction mid-command into a recorded
-		// outcome instead of a silent redelivery.
+		// cancelled (the pod is shutting down), a command that completed
+		// still has a chance to be recorded instead of being redone.
 		reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		err := d.Backend.ReportCommandResult(reportCtx, agentID, connectionToken, cmd.ID, status, message)
 		cancel()
@@ -97,7 +144,7 @@ func (d Deps) runCommands(ctx context.Context, agentID, connectionToken string, 
 // (status, message) pair the backend expects. Never panics out: a handler
 // that panics would take the heartbeat goroutine with it and the cluster
 // would stop reporting liveness entirely.
-func (d Deps) runOneCommand(ctx context.Context, cmd AgentCommand) (status, message string) {
+func (d Deps) runOneCommand(ctx context.Context, s commandSession, cmd AgentCommand) (status, message string) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			status = commandResultFailed
@@ -116,7 +163,7 @@ func (d Deps) runOneCommand(ctx context.Context, cmd AgentCommand) (status, mess
 	runCtx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 
-	msg, err := handler(runCtx, d, cmd)
+	msg, err := handler(runCtx, d, s, cmd)
 	if err != nil {
 		return commandResultFailed, err.Error()
 	}

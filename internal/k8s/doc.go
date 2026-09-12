@@ -72,4 +72,18 @@
 // bounded (see agent.go's own maxReRegistrationAttempts/
 // ReRegistrationCooldown) rather than able to retry once per
 // HeartbeatInterval forever.
+//
+// # Secret Injection (k8s_secret.apply / k8s_secret.delete)
+//
+// Opt-in (SENCAI_SECRET_INJECTION_ENABLED plus a namespace list, config.go).
+// The agent writes one key of one Kubernetes Secret on the platform's
+// behalf, or removes it again. The command carries identifiers only; the
+// value is pulled at execution time from the backend's material route,
+// sealed to an X25519 key generated for that one command (material.go,
+// seal.go). Ownership is decided from metadata alone before any Secret data
+// is read (secretmeta.go), and only Secrets carrying this agent's ownership
+// contract are ever modified (secretinject.go). The heartbeat carries a
+// capability report — enabled, namespaces, RBAC verified by
+// SelfSubjectAccessReview (capability.go) — so the platform knows what this
+// agent will actually do.
 package k8s

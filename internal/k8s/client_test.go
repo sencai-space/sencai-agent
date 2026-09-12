@@ -170,7 +170,7 @@ func TestHeartbeat_TokenHeaderNeverRegistrationToken(t *testing.T) {
 
 	c := NewBackendClient(srv.URL, nil, "0.1.0-test")
 	nodeCount := int32(5)
-	_, err := c.Heartbeat(context.Background(), "agent-doc-id", "the-connection-token", Metrics{NodeCount: &nodeCount}, "0.1.0-test")
+	_, err := c.Heartbeat(context.Background(), "agent-doc-id", "the-connection-token", Metrics{NodeCount: &nodeCount}, "0.1.0-test", nil)
 	if err != nil {
 		t.Fatalf("Heartbeat() unexpected error: %v", err)
 	}
@@ -204,7 +204,7 @@ func TestHeartbeat_OnlyMeasuredFieldsSent(t *testing.T) {
 	// NodeCount/NamespaceCount deliberately nil — simulating a partial
 	// collection failure (see collector.go) — must NOT appear as 0 on
 	// the wire, must be entirely absent.
-	_, err := c.Heartbeat(context.Background(), "agent-doc-id", "tok", Metrics{PodCount: &podCount}, "")
+	_, err := c.Heartbeat(context.Background(), "agent-doc-id", "tok", Metrics{PodCount: &podCount}, "", nil)
 	if err != nil {
 		t.Fatalf("Heartbeat() unexpected error: %v", err)
 	}
@@ -243,7 +243,7 @@ func TestHeartbeat_404_401_403_AllMapToTokenInvalid(t *testing.T) {
 			defer srv.Close()
 
 			c := NewBackendClient(srv.URL, nil, "0.1.0-test")
-			_, err := c.Heartbeat(context.Background(), "agent-doc-id", "stale-token", Metrics{}, "")
+			_, err := c.Heartbeat(context.Background(), "agent-doc-id", "stale-token", Metrics{}, "", nil)
 			if !errors.Is(err, ErrHeartbeatTokenInvalid) {
 				t.Errorf("Heartbeat() error = %v, want ErrHeartbeatTokenInvalid for status %d", err, status)
 			}
@@ -260,7 +260,7 @@ func TestHeartbeat_OtherErrorsAreNotTokenInvalid(t *testing.T) {
 			defer srv.Close()
 
 			c := NewBackendClient(srv.URL, nil, "0.1.0-test")
-			_, err := c.Heartbeat(context.Background(), "agent-doc-id", "tok", Metrics{}, "")
+			_, err := c.Heartbeat(context.Background(), "agent-doc-id", "tok", Metrics{}, "", nil)
 			if err == nil {
 				t.Fatalf("Heartbeat() error = nil, want error for status %d", status)
 			}
@@ -405,7 +405,7 @@ func TestHeartbeat_RefusesCrossHostRedirectAndNeverForwardsToken(t *testing.T) {
 	})}
 	c := NewBackendClient("http://origin.example", caller, "0.1.0-test")
 
-	_, err := c.Heartbeat(context.Background(), "agent-1", connectionToken, Metrics{}, "")
+	_, err := c.Heartbeat(context.Background(), "agent-1", connectionToken, Metrics{}, "", nil)
 	if err == nil {
 		t.Fatal("Heartbeat() error = nil, want a refused-redirect error")
 	}
@@ -497,7 +497,7 @@ func TestNewBackendClient_RefusesRedirectOnDefaultClientToo(t *testing.T) {
 	defer srv.Close()
 
 	c := NewBackendClient(srv.URL, nil, "0.1.0-test")
-	_, err := c.Heartbeat(context.Background(), "agent-1", "tok", Metrics{}, "")
+	_, err := c.Heartbeat(context.Background(), "agent-1", "tok", Metrics{}, "", nil)
 	if !errors.Is(err, ErrRedirectRefused) {
 		t.Errorf("Heartbeat() error = %v, want ErrRedirectRefused", err)
 	}
@@ -524,7 +524,7 @@ func TestHeartbeat_ErrorBodyRedactsReflectedToken(t *testing.T) {
 	defer srv.Close()
 
 	c := NewBackendClient(srv.URL, nil, "0.1.0-test")
-	_, err := c.Heartbeat(context.Background(), "agent-1", connectionToken, Metrics{}, "")
+	_, err := c.Heartbeat(context.Background(), "agent-1", connectionToken, Metrics{}, "", nil)
 	if err == nil {
 		t.Fatal("Heartbeat() error = nil, want an error for 502")
 	}
@@ -595,7 +595,7 @@ func TestErrorText_NeverContainsBaseURLPassword(t *testing.T) {
 	})
 
 	t.Run("heartbeat", func(t *testing.T) {
-		_, err := c.Heartbeat(ctx, "agent-1", "tok", Metrics{}, "")
+		_, err := c.Heartbeat(ctx, "agent-1", "tok", Metrics{}, "", nil)
 		if err == nil {
 			t.Fatal("Heartbeat() error = nil, want a dial failure")
 		}
@@ -660,7 +660,7 @@ func TestHeartbeat_AgentIDIsPathEscaped(t *testing.T) {
 	// raw, un-decoded request target as sent by the client (net/http
 	// decodes "%2F" back into "/" in r.URL.Path itself, which would make
 	// an assertion against that field pass regardless of escaping).
-	_, _ = c.Heartbeat(context.Background(), "a/b", "tok", Metrics{}, "")
+	_, _ = c.Heartbeat(context.Background(), "a/b", "tok", Metrics{}, "", nil)
 	const wantEscaped = "/api/v1/k8s-agents/a%2Fb/heartbeat"
 	if capturedRequestURI != wantEscaped {
 		t.Errorf("request URI = %q, want %q (agentID %q must be percent-escaped)", capturedRequestURI, wantEscaped, "a/b")

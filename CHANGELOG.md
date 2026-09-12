@@ -36,6 +36,51 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ### Added
 
+- **[2026-09-11] Secret Injection `k8s_secret`: the in-cluster agent writes Kubernetes Secrets
+  (`k8s_secret.apply` / `k8s_secret.delete`).** Until now an injection with
+  `injection_method = 'k8s_secret'` had nothing that could execute it. **Off by default**:
+  it runs only with `SENCAI_SECRET_INJECTION_ENABLED=true` and a
+  `SENCAI_SECRET_INJECTION_NAMESPACES` list, and every command is checked against that list
+  here, whatever the backend asks. `kube-*` and the agent's own namespace are always refused.
+  An invalid value **never stops the agent** — the feature stays off, the error is logged once
+  and reported on every heartbeat, and monitoring keeps running.
+
+  **The value never travels in the command.** The payload holds identifiers and the pinned
+  value version only. When the agent executes an apply it generates an X25519 key pair for that
+  one command and asks `POST /api/v1/k8s-agents/{id}/commands/{commandId}/secret-material` for
+  the value, which comes back sealed to that key (HKDF-SHA256, AES-256-GCM). The associated
+  data — agent, command, injection, namespace, Secret name, key, version, generation — is
+  rebuilt from the agent's own view of the command, so material sealed for anything else fails
+  authentication instead of being written. `TestSealGoldenVector` pins the construction to a
+  vector computed with an independent implementation, and sencai-backend asserts the same
+  ciphertext. Material is never fetched over plain `http://` except to loopback or an
+  in-cluster `*.svc` address (`refused_insecure_transport`).
+
+  **Only Secrets the agent can prove it created are ever touched.** Ownership is labels
+  (`app.kubernetes.io/managed-by=sencai-agent`, `app.kubernetes.io/component=secret-injection`)
+  plus the `sencai.space/agent-id` and `sencai.space/writer` annotations, and it is decided from
+  **metadata only** (client-go metadata client) — a foreign Secret's data never enters the
+  process, because the RBAC `get` verb cannot be narrowed by label. A customer's own Secret
+  with the same name is refused (`refused_not_owned`), never overwritten. Keys are owned
+  individually (`sencai.space/injection-keys`), so several injections can share one Secret;
+  writes rebuild the data from that map (replace semantics), are conditioned on the
+  `resourceVersion` that was read, and a delete of the last key uses `UID`+`resourceVersion`
+  preconditions.
+
+  **Idempotent under at-least-once delivery:** a redelivered apply is `already_current`, an
+  older generation is `superseded_noop` without fetching anything, a redelivered delete is
+  `already_absent`. Every result is `"<code>: <text>"` from the backend's allow-list, with the
+  value (raw and base64) and the connection token stripped from the text before it is logged
+  or reported — asserted by tests that search the captured log and every reported result.
+
+  **The heartbeat now carries a capability report** (`secretInjection`: protocol, enabled,
+  namespaces with readiness, `rbacSelfCheck`, `configError`). Readiness is verified per
+  namespace with a namespace lookup and one SelfSubjectAccessReview per verb (get, create,
+  update, delete), refreshed every 5 minutes inside a 10-second budget; a cluster that forbids
+  SelfSubjectAccessReview is reported `unavailable` and its namespaces `unverified` rather than
+  silently unusable. The agent writes as the ServiceAccount named in its token's `sub` claim,
+  which must live in `SENCAI_NAMESPACE`, otherwise the feature is disabled with a config error.
+
 - **[2026-09-11] The in-cluster Kubernetes agent can now be told to do something.** Until today
   `cmd/k8sagent` had **no command handler of any kind** — it registered, it heartbeated, and
   the platform had no way to ask it for anything. That is why Secret Injection with
@@ -83,6 +128,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 
 ### Changed
+
+- **[2026-09-11] Liveness progress is marked before every command.** A full batch of commands
+  could outlast the liveness window and get a busy agent restarted as if it were wedged.
+  Command handlers now also receive the session (agent id and connection token) the batch
+  arrived on.
 
 - **[2026-09-09] Repository is going public — documentation updated to match the state the moment visibility flips, not "eventually".** The owner decided `sencai-agent` should be public: a customer who installs this binary as root should be able to read what it does, not just trust a signed artifact (the same reasoning behind this repo's Apache 2.0 license — see `README.md`'s License section). Every place that told a reader "this repo is private" would go stale the instant visibility changes, so those are corrected here ahead of the switch rather than after.
 

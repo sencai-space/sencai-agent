@@ -21,13 +21,13 @@ func TestHeartbeatReturnsCommandsFromTheResponse(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"data":{"status":"connected","commands":[
 			{"id":"cmd-1","type":"ping"},
-			{"id":"cmd-2","type":"k8s-secret-apply","payload":{"namespace":"default"}}
+			{"id":"cmd-2","type":"k8s_secret.apply","payload":{"namespace":"default"}}
 		]}}`)
 	}))
 	defer srv.Close()
 
 	c := NewBackendClient(srv.URL, srv.Client(), "0.1.0-test")
-	got, err := c.Heartbeat(context.Background(), "agent-1", "tok", Metrics{}, "0.1.0-test")
+	got, err := c.Heartbeat(context.Background(), "agent-1", "tok", Metrics{}, "0.1.0-test", nil)
 	if err != nil {
 		t.Fatalf("heartbeat: %v", err)
 	}
@@ -55,7 +55,7 @@ func TestHeartbeatSurvivesAnUndecodableBody(t *testing.T) {
 			_, _ = io.WriteString(w, body)
 		}))
 		c := NewBackendClient(srv.URL, srv.Client(), "0.1.0-test")
-		got, err := c.Heartbeat(context.Background(), "agent-1", "tok", Metrics{}, "")
+		got, err := c.Heartbeat(context.Background(), "agent-1", "tok", Metrics{}, "", nil)
 		srv.Close()
 		if err != nil {
 			t.Errorf("body %q must not fail the heartbeat, got: %v", body, err)
@@ -160,13 +160,13 @@ func TestRunCommandsReportsEveryOutcomeIncludingUnknownTypes(t *testing.T) {
 // goroutine, so a panicking handler would stop the cluster reporting liveness
 // entirely. It must become a `failed` result instead.
 func TestRunOneCommandContainsAPanic(t *testing.T) {
-	handlers["panic-for-test"] = func(context.Context, Deps, AgentCommand) (string, error) {
+	handlers["panic-for-test"] = func(context.Context, Deps, commandSession, AgentCommand) (string, error) {
 		panic("boom")
 	}
 	defer delete(handlers, "panic-for-test")
 
 	d := Deps{AgentVersion: "0.1.0-test", Logger: quietLogger()}
-	status, message := d.runOneCommand(context.Background(), AgentCommand{ID: "c", Type: "panic-for-test"})
+	status, message := d.runOneCommand(context.Background(), commandSession{AgentID: "a", ConnectionToken: "t"}, AgentCommand{ID: "c", Type: "panic-for-test"})
 	if status != commandResultFailed {
 		t.Fatalf("a panicking handler must report failed, got %q", status)
 	}

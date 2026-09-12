@@ -112,6 +112,17 @@ type Deps struct {
 	// state (see health.go). May be nil — every Mark* call is a no-op on
 	// a nil receiver, so a caller that serves no probes needs no changes.
 	Health *Health
+	// SecretMetadata reads Secret metadata without data, for the
+	// k8s_secret.* ownership checks (secretmeta.go). cmd/k8sagent builds
+	// it from the in-cluster config. May be nil, in which case every
+	// secret command fails with kube_error rather than falling back to a
+	// full read of a Secret that may not be ours.
+	SecretMetadata SecretMetadataReader
+
+	// secretInjection is the Secret Injection state and capability cache
+	// (capability.go). Run builds it from Config when nil; tests set it
+	// directly.
+	secretInjection *secretInjectionState
 }
 
 // Run performs the full register→heartbeat lifecycle described in this
@@ -127,6 +138,14 @@ type Deps struct {
 func Run(ctx context.Context, d Deps) error {
 	kubernetesVersion := ServerVersion(ctx, d.Clientset, d.Logger)
 	ns := namespaceOrDefault(d.Config.Namespace)
+
+	// Built once per process: it logs the Secret Injection configuration
+	// outcome (loudly when it was refused) and caches the capability
+	// report the heartbeat carries. Never fatal — see
+	// parseSecretInjectionConfig.
+	if d.secretInjection == nil {
+		d.secretInjection = newSecretInjectionState(d.Config, d.Logger)
+	}
 
 	registerParams := RegisterParams{
 		RegistrationToken: d.Config.RegistrationToken,
@@ -206,7 +225,11 @@ func Run(ctx context.Context, d Deps) error {
 			return nil
 		case <-ticker.C:
 			m := Collect(ctx, d.Clientset, d.Logger)
-			commands, hbErr := d.Backend.Heartbeat(ctx, agentID, connectionToken, m, d.AgentVersion)
+			// Refreshed at most every few minutes and bounded to a 10s
+			// budget (capability.go), so it cannot hold the heartbeat back
+			// for longer than that.
+			report := d.secretInjection.Report(ctx, d.Clientset)
+			commands, hbErr := d.Backend.Heartbeat(ctx, agentID, connectionToken, m, d.AgentVersion, report)
 			// Record the real outcome — including ErrHeartbeatTokenInvalid
 			// and any other failure — before the switch below decides what
 			// to do about it. Readiness must reflect "the backend accepted

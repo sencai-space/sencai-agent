@@ -118,7 +118,7 @@ func TestAPIURLPasswordNeverReachesLog(t *testing.T) {
 		} else {
 			t.Fatal("Register() error = nil, want a request-build failure")
 		}
-		if _, err := c.Heartbeat(context.Background(), "agent-1", "conn-tok", Metrics{}, "0.1.0-test"); err != nil {
+		if _, err := c.Heartbeat(context.Background(), "agent-1", "conn-tok", Metrics{}, "0.1.0-test", nil); err != nil {
 			logger.Printf("heartbeat failed: %v", err)
 		} else {
 			t.Fatal("Heartbeat() error = nil, want a request-build failure")

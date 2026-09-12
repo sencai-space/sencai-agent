@@ -1,8 +1,11 @@
 package k8s
 
 import (
+	"fmt"
 	"net"
 	"os"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -165,7 +168,8 @@ func TestLoadConfig_OptionalFieldsPassThrough(t *testing.T) {
 // listener at all" (see LoadConfig's LookupEnv call).
 func setRequiredEnv(t *testing.T) {
 	t.Helper()
-	for _, k := range []string{"SENCAI_ORGANISATION_ID", "SENCAI_NAMESPACE", "SENCAI_HEARTBEAT_INTERVAL", "SENCAI_IDENTITY_SECRET_NAME"} {
+	for _, k := range []string{"SENCAI_ORGANISATION_ID", "SENCAI_NAMESPACE", "SENCAI_HEARTBEAT_INTERVAL", "SENCAI_IDENTITY_SECRET_NAME",
+		"SENCAI_SECRET_INJECTION_ENABLED", "SENCAI_SECRET_INJECTION_NAMESPACES"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("SENCAI_HEALTH_ADDR", "")
@@ -277,4 +281,105 @@ func TestHealthAddrZeroPortWouldBindSomewhereElse(t *testing.T) {
 			"revisit the reasoning above", port)
 	}
 	t.Logf(":0 bound successfully on port %s — a listener up on a port no probe targets", port)
+}
+
+func TestParseSecretInjectionConfig(t *testing.T) {
+	fifty := make([]string, 0, 51)
+	for i := 0; i < 51; i++ {
+		fifty = append(fifty, fmt.Sprintf("ns-%02d", i))
+	}
+
+	for _, tc := range []struct {
+		name           string
+		enabled, list  string
+		wantEnabled    bool
+		wantNamespaces []string
+		wantErr        string // substring of ConfigError; "" means no error
+	}{
+		{name: "unset is off, no error", enabled: "", list: ""},
+		{name: "explicitly off", enabled: "false", list: ""},
+		{name: "on with two namespaces, sorted", enabled: "true", list: "app-b, app-a", wantEnabled: true, wantNamespaces: []string{"app-a", "app-b"}},
+		{name: "trailing comma tolerated", enabled: "true", list: "app-a,", wantEnabled: true, wantNamespaces: []string{"app-a"}},
+		{name: "not a boolean", enabled: "yes please", list: "app-a", wantErr: "not a boolean"},
+		{name: "on with no namespaces", enabled: "true", list: "", wantErr: "names no namespace"},
+		{name: "namespaces without on", enabled: "false", list: "app-a", wantErr: "not true"},
+		{name: "kube-system", enabled: "true", list: "app-a,kube-system", wantErr: "kube-system"},
+		{name: "kube-public", enabled: "true", list: "kube-public", wantErr: "refused"},
+		{name: "kube-node-lease", enabled: "true", list: "kube-node-lease", wantErr: "refused"},
+		{name: "any kube- prefix", enabled: "true", list: "kube-flannel", wantErr: "refused"},
+		{name: "own namespace", enabled: "true", list: "sencai-system", wantErr: "own namespace"},
+		{name: "uppercase", enabled: "true", list: "App-A", wantErr: "not a valid namespace name"},
+		{name: "too long", enabled: "true", list: strings.Repeat("a", 64), wantErr: "not a valid namespace name"},
+		{name: "duplicate", enabled: "true", list: "app-a,app-a", wantErr: "more than once"},
+		{name: "51 namespaces", enabled: "true", list: strings.Join(fifty, ","), wantErr: "more than 50"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseSecretInjectionConfig(tc.enabled, tc.list, "sencai-system")
+			if tc.wantErr != "" {
+				if !strings.Contains(got.ConfigError, tc.wantErr) {
+					t.Fatalf("ConfigError = %q, want it to contain %q", got.ConfigError, tc.wantErr)
+				}
+				if got.Enabled || len(got.Namespaces) != 0 {
+					t.Errorf("a config error must leave the feature off with no namespaces, got %+v", got)
+				}
+				if len(got.ConfigError) > maxConfigErrorLen+len("…") {
+					t.Errorf("ConfigError is %d bytes, over the cap", len(got.ConfigError))
+				}
+				return
+			}
+			if got.ConfigError != "" {
+				t.Fatalf("unexpected ConfigError %q", got.ConfigError)
+			}
+			if got.Enabled != tc.wantEnabled || !reflect.DeepEqual(got.Namespaces, tc.wantNamespaces) {
+				t.Errorf("got %+v, want enabled=%v namespaces=%v", got, tc.wantEnabled, tc.wantNamespaces)
+			}
+		})
+	}
+}
+
+// TestLoadConfig_SecretInjectionErrorIsNeverFatal — an invalid Secret
+// Injection value must not stop the agent from starting: monitoring keeps
+// running and the error travels in the heartbeat instead.
+func TestLoadConfig_SecretInjectionErrorIsNeverFatal(t *testing.T) {
+	setRequiredEnv(t)
+	t.Setenv("SENCAI_NAMESPACE", "sencai-system")
+	t.Setenv("SENCAI_SECRET_INJECTION_ENABLED", "true")
+	t.Setenv("SENCAI_SECRET_INJECTION_NAMESPACES", "kube-system")
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig() error = %v — a Secret Injection typo must not stop the agent", err)
+	}
+	if cfg.SecretInjection.Enabled || cfg.SecretInjection.ConfigError == "" {
+		t.Errorf("SecretInjection = %+v, want disabled with a ConfigError", cfg.SecretInjection)
+	}
+}
+
+func TestLoadConfig_SecretInjectionOwnNamespaceDefault(t *testing.T) {
+	// With SENCAI_NAMESPACE unset the agent's own namespace defaults to
+	// sencai-system, and that namespace is refused like any other own one.
+	setRequiredEnv(t)
+	t.Setenv("SENCAI_SECRET_INJECTION_ENABLED", "true")
+	t.Setenv("SENCAI_SECRET_INJECTION_NAMESPACES", "sencai-system")
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.SecretInjection.ConfigError == "" {
+		t.Error("the default own namespace was accepted as an injection target")
+	}
+}
+
+func TestLoadConfig_SecretInjectionValid(t *testing.T) {
+	setRequiredEnv(t)
+	t.Setenv("SENCAI_NAMESPACE", "sencai-system")
+	t.Setenv("SENCAI_SECRET_INJECTION_ENABLED", "true")
+	t.Setenv("SENCAI_SECRET_INJECTION_NAMESPACES", "app-a,app-b")
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if !cfg.SecretInjection.Enabled || !reflect.DeepEqual(cfg.SecretInjection.Namespaces, []string{"app-a", "app-b"}) {
+		t.Errorf("SecretInjection = %+v", cfg.SecretInjection)
+	}
 }

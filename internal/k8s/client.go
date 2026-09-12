@@ -300,6 +300,11 @@ type heartbeatRequestBody struct {
 	NamespaceCount    *int32  `json:"namespaceCount,omitempty"`
 	AgentVersion      *string `json:"agentVersion,omitempty"`
 	KubernetesVersion *string `json:"kubernetesVersion,omitempty"`
+	// SecretInjection is the capability report (capability.go). Run always
+	// sends it; an agent that omits it is "not supported" to the backend,
+	// which is exactly how older agents are told apart. An older backend
+	// decodes the heartbeat leniently and ignores the field.
+	SecretInjection *SecretInjectionReport `json:"secretInjection,omitempty"`
 }
 
 // Heartbeat calls POST /api/v1/k8s-agents/{agentID}/heartbeat with
@@ -320,11 +325,15 @@ type heartbeatRequestBody struct {
 // and failing it would mark a healthy cluster unreachable over a payload
 // problem. Commands are dropped for this tick and the next tick retries,
 // because the backend re-offers anything it never got a result for.
-func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken string, m Metrics, agentVersion string) ([]AgentCommand, error) {
+//
+// secretInjection is the Secret Injection capability report; nil omits the
+// field (which the backend reads as "this agent does not support it").
+func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken string, m Metrics, agentVersion string, secretInjection *SecretInjectionReport) ([]AgentCommand, error) {
 	body := heartbeatRequestBody{
-		NodeCount:      m.NodeCount,
-		PodCount:       m.PodCount,
-		NamespaceCount: m.NamespaceCount,
+		NodeCount:       m.NodeCount,
+		PodCount:        m.PodCount,
+		NamespaceCount:  m.NamespaceCount,
+		SecretInjection: secretInjection,
 	}
 	if agentVersion != "" {
 		body.AgentVersion = &agentVersion
