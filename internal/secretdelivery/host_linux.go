@@ -144,13 +144,6 @@ func (h *Host) ManifestError() string {
 
 func (h *Host) stamp() string { return h.now().UTC().Format(manifestTimestamp) }
 
-func disabledOutcome(snap PolicySnapshot, held ...[]byte) Outcome {
-	if snap.ConfigError != "" {
-		return outcome(CodeRefusedDisabled, "secret delivery is disabled on this host: "+snap.ConfigError, held...)
-	}
-	return outcome(CodeRefusedDisabled, "secret delivery is not enabled in "+PolicyPath+" on this host", held...)
-}
-
 // PrepareApply runs everything of an apply that needs no value (§5.4 steps 2
 // and 3): the policy, the payload's shape, the local gates of §5.7/§5.8
 // (including a non-creating walk to the target), and the manifest decision.

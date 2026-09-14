@@ -23,6 +23,16 @@ func outcome(code Code, text string, held ...[]byte) Outcome {
 	return Outcome{Code: code, Message: FormatResultMessage(code, text, held...)}
 }
 
+// disabledOutcome is refused_disabled for a policy snapshot that does not
+// allow delivery: the config error when there is one, otherwise the hint that
+// the policy file does not enable it.
+func disabledOutcome(snap PolicySnapshot, held ...[]byte) Outcome {
+	if snap.ConfigError != "" {
+		return outcome(CodeRefusedDisabled, "secret delivery is disabled on this host: "+snap.ConfigError, held...)
+	}
+	return outcome(CodeRefusedDisabled, "secret delivery is not enabled in "+PolicyPath+" on this host", held...)
+}
+
 // opError is a refusal or failure raised deep inside a writer. It carries the
 // result code and a text that never contains a value; the operation that
 // catches it turns it into an Outcome.
