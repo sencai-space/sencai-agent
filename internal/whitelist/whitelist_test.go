@@ -23,6 +23,11 @@ func TestCheck(t *testing.T) {
 		{"log_shipping:system", true},
 		{"", false},
 		{"  monitor  ", true}, // whitespace trimmed
+		{"secret:deliver", true},
+		{"SECRET:DELIVER", true},
+		{"secret:write", false},
+		{"secret", false},
+		{"network:scan", false},
 	}
 	for _, tc := range cases {
 		err := whitelist.Check(tc.cmd)
@@ -31,6 +36,18 @@ func TestCheck(t *testing.T) {
 		}
 		if !tc.allowed && err == nil {
 			t.Errorf("Check(%q) allowed but expected denied", tc.cmd)
+		}
+	}
+}
+
+// TestExplicitDenialsNeverBecomeKeys — "secret:deliver" was added as a
+// narrow capability precisely so that the broad names stay banned. If one of
+// them ever appears in the map, the narrowing argument for secret:deliver
+// no longer holds.
+func TestExplicitDenialsNeverBecomeKeys(t *testing.T) {
+	for _, banned := range []string{"fs:write", "exec:arbitrary", "network:scan"} {
+		if _, present := whitelist.AllowedCommands[banned]; present {
+			t.Errorf("AllowedCommands contains %q, which must never be allowed", banned)
 		}
 	}
 }

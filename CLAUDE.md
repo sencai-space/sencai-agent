@@ -80,6 +80,8 @@ internal/
   pushgateway/                # Prometheus Pushgateway push client
   quarantine/                 # network isolation for THIS host — iptables OUTPUT DROP
   runbook/                     # alert-triggered runbook executor
+  secretdelivery/             # host secret delivery (file / env_var) — foundations only, not wired yet:
+                              # §3.3 validation + list hashes, target hash, seal open, proof signing, result codes
   update/updater.go           # self-update: CheckAndApply, VerifyChecksum, AtomicReplace, Rollback, RingAssignment
   whitelist/whitelist.go      # deny-by-default capability whitelist
   ws/client.go                # WSS+mTLS client, heartbeat, reconnect, revoke, whitelist-gated capabilities
@@ -704,6 +706,7 @@ runbook:execute
 exec
 quarantine:isolate, quarantine:release
 probe
+secret:deliver
 ```
 
 Everything else is implicitly denied. Extending the whitelist requires a
@@ -756,6 +759,63 @@ enrolled agent with no security benefit (nothing leaves the host via
 (none exists today — the capability was purely aspirational), this
 capability is ready for it; gating the local CLI printout itself without
 such a real target would be a regression, not a fix.
+
+**`secret:deliver` — host secret delivery, in the whitelist since
+2026-09-14, NOT wired to anything yet.** It is the capability for writing a
+Secret Injection value of type `file` or `env_var` onto this host (host
+secret delivery contract v2, §5). It is deliberately narrow and is **not**
+`fs:write`, which stays banned: it may write only (a) files strictly under
+path prefixes that the host's own policy file
+`/etc/sencai-agent/secret-delivery.yaml` allows (a file the agent only ever
+reads — never `config.yaml`, which the agent rewrites on every
+`capabilities_update`), minus a compiled-in denylist, and (b) Sencai-owned
+EnvironmentFiles plus a runtime drop-in for systemd units that same local
+policy allows. Treat it as equivalent in sensitivity to `exec`.
+
+What exists today is `internal/secretdelivery`'s foundations only, each
+pinned by tests against bytes an independent implementation produced:
+
+- `validate.go` — the shared §3.3 rules (document ids, file paths and the
+  42-entry hard denylist, modes, owner/group, units and their denylists,
+  env var names and their denylists, restart policies) and
+  `CanonicalListHash`; `TestHostListHashes` pins all five lists to the
+  hashes sencai-backend and the frontend pin.
+- `target.go` — `TargetSHA256` and `SerialKey` (§3.4,
+  `TestHostTargetSHA256Golden`).
+- `seal.go` — `OpenHostMaterial` (§5.5): checks `alg` and `value_version`,
+  rebuilds the AAD from the agent's own id, the command id and the decoded
+  target (the target hash is computed, never taken from a frame), zeroes
+  the shared secret and derived key. `TestHostSealGoldenVector`,
+  `TestHostAndK8sMaterialCannotBeSwapped`. It does not import `internal/k8s`
+  (client-go must stay out of the host binary); the k8s constants the
+  domain separation test needs are copied.
+- `proof.go` — `SignProof` (§5.6): RSA-PSS, SHA-256, salt length exactly 32,
+  with the agent's mTLS key (`ProofSigner` accepts what
+  `tls.LoadX509KeyPair` loads). `TestHostProofGoldenVector` verifies the
+  contract's Appendix A fixture signature and a fresh signature of ours with
+  the fixture certificate. The fixture key is TEST ONLY and lives only in
+  `internal/secretdelivery/testdata/`; `TestPoPFixtureOnlyInTestFiles`
+  fails if any other non-test file in the repo contains its modulus.
+- `result.go` — the 36-code allow-list with each agent code's status and
+  `FormatResultMessage` (redacts a held value raw, base64 and hex before
+  sanitising and cutting to 500 bytes). `TestHostResultCodeSetHash`;
+  `TestEveryDeclaredCodeIsInTheContractSet` parses the package source so a
+  code a later handler invents fails before the backend stores it as
+  `unknown`.
+
+What does **not** exist yet: the `secret_delivery` frame handler, the local
+policy file loader, the file and environment writers, the manifest, the
+capability report, and revoke cleanup. Until they land, a granted
+`secret:deliver` is kept in the capability set but does nothing: the read
+loop ignores the unknown frame type, and an agent that sends no report is
+refused as a delivery target by the backend.
+
+⚠️ **What the proof does not protect, stated here so nobody claims it
+later:** agent-gateway generates each agent's RSA key at enrolment and
+returns it in the `/enroll` response. The proof stops a gateway (or a leaked
+gateway service secret) compromised AFTER this agent enrolled from asking
+for material sealed to a key of its own; it does NOT stop a gateway that was
+compromised WHILE this agent enrolled, which can have kept the key.
 
 ---
 

@@ -8,6 +8,52 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added — host secret delivery foundations and the `secret:deliver` capability (2026-09-14)
+
+First stage of delivering Secret Injection values of type `file` and `env_var`
+to the host this agent runs on (host secret delivery contract v2). This stage
+is foundations only: **nothing in the agent calls the new package yet**, so no
+behaviour of a running agent changes except that a granted `secret:deliver`
+capability is now kept instead of dropped.
+
+- `internal/whitelist`: `secret:deliver` is allowed, with a comment on why it
+  is narrow and not `fs:write` (files only under prefixes the host's own
+  read-only policy file allows, minus a compiled-in denylist; Sencai-owned
+  EnvironmentFiles only for units that policy allows) and why it is as
+  sensitive as `exec`. `fs:write`, `exec:arbitrary` and `network:scan` stay
+  banned, now pinned by `TestExplicitDenialsNeverBecomeKeys`.
+- New `internal/secretdelivery` (no `internal/k8s` import):
+  - §3.3 shared validation rules with the five list hashes pinned to the
+    values sencai-backend and the frontend pin (`TestHostListHashes`);
+  - §3.4 target hash and serial key (`TestHostTargetSHA256Golden`; the serial
+    key has no contract vector, so its expected values were computed with
+    coreutils `sha256sum`);
+  - §5.5 opening sealed material, with the AAD rebuilt from the agent's own
+    view and the target hash computed rather than accepted
+    (`TestHostSealGoldenVector`, `TestHostAndK8sMaterialCannotBeSwapped`,
+    every AAD field bound);
+  - §5.6 proof-of-possession signing with the mTLS key, RSA-PSS salt length
+    exactly 32 (`TestHostProofGoldenVector` verifies the contract's
+    Appendix A signature and a fresh one of ours, and proves a
+    maximum-salt signature would be refused by the backend's options);
+  - §5.12 result codes and `FormatResultMessage`, which redacts a held value
+    raw, in four base64 forms and in both hex cases before sanitising and
+    truncating (`TestHostResultCodeSetHash`,
+    `TestEveryDeclaredCodeIsInTheContractSet`).
+- The Appendix A fixture key is TEST ONLY, lives only in
+  `internal/secretdelivery/testdata/`, and `TestPoPFixtureOnlyInTestFiles`
+  walks the repository to fail if any other non-test file contains its
+  modulus (raw, hex, base64) or a chunk of its PEM/certificate encoding.
+
+Not in this stage: the `secret_delivery` frame handler, the local policy file
+`/etc/sencai-agent/secret-delivery.yaml`, the file and environment writers,
+the manifest, the capability report and revoke cleanup.
+
+The proof does not protect against an agent-gateway compromised while this
+agent enrolled: the gateway generates the agent's key and returns it in the
+`/enroll` response. That limit is recorded in the package and in `CLAUDE.md`
+so no later text claims otherwise.
+
 ### Fixed — a map-sharing assertion that could never fail (2026-09-12)
 
 `TestMinimalSecretMeta_DropsEverythingTheHandlersDoNotUse`'s tripwire for a shared **labels**

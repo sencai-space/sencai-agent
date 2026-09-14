@@ -71,6 +71,24 @@ var AllowedCommands = map[string]bool{
 	// doc for why this isn't just a reuse of "exec".
 	"probe": true,
 
+	// Host secret delivery (host secret delivery contract v2, §5.1) — writes
+	// a Secret Injection value of type file or env_var onto this host.
+	// Deliberately narrow, NOT "fs:write": it writes only (a) files strictly
+	// under path prefixes that the host's OWN policy file
+	// (/etc/sencai-agent/secret-delivery.yaml, which neither the agent nor
+	// any server frame ever writes) allows, minus a compiled-in denylist
+	// (internal/secretdelivery), and (b) Sencai-owned EnvironmentFiles plus
+	// a runtime drop-in for systemd units that same local policy allows.
+	// Treat it as equivalent in sensitivity to "exec": a value placed in a
+	// file or in a service's environment can change what that service does,
+	// which is why only an admin of the host's organisation can grant it.
+	// The grant alone does nothing: the local policy must say enabled: true,
+	// and the backend releases a value only to a host an admin of its
+	// organisation explicitly trusted. Security-reviewed 2026-09-14 (host
+	// secret delivery contract v2, revised against three independent
+	// critiques). "fs:write" stays banned below.
+	"secret:deliver": true,
+
 	// Explicit denials (listed for documentation — the deny is implicit for
 	// anything not in AllowedCommands):
 	//   "exec:arbitrary" — NEVER allowed
