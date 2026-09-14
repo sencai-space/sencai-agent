@@ -219,6 +219,7 @@ the given capability, otherwise the scan/action does not run.
 | Prometheus Pushgateway export (opt-in) | `internal/pushgateway` | on every heartbeat | 30 s | — (opt-in via `SENCAI_PUSHGATEWAY_URL`) |
 | Alert-triggered runbook executor | `internal/runbook` | reactive (server-push) | — | `runbook:execute` |
 | Self-update | `internal/update` | reactive (server-push) | — | `agent:update` |
+| Host secret delivery (Secret Injection `file` / `env_var`, see below) | `internal/secretdelivery` | reactive (server-push); capability report 5 s after connecting | 5 min (report) | `secret:deliver` + `enabled: true` in `/etc/sencai-agent/secret-delivery.yaml` |
 
 ### Patch management
 
@@ -275,6 +276,68 @@ A rate limiter caps it at 5 executions/hour per action (in-memory, reset on
 agent restart). `run_approved_script` may only run scripts under
 `/etc/sencai-agent/scripts/`. The result is returned as a `runbook_result` message
 with a per-action result and an overall success flag.
+
+### Host secret delivery
+
+`internal/secretdelivery` writes a Secret Injection value of type `file` or
+`env_var` onto this host when the platform sends a `secret_delivery` command. It
+does nothing unless **both** of these hold:
+
+1. the platform granted the `secret:deliver` capability (treat it as sensitive as
+   `exec`), and
+2. the host's owner created `/etc/sencai-agent/secret-delivery.yaml` with
+   `enabled: true`. The agent only ever reads this file; it is separate from
+   `config.yaml`, which the agent rewrites on every capability push.
+
+```yaml
+enabled: true
+file_path_prefixes:          # omitted → ["/run/sencai-secrets/"]; [] → no file delivery
+  - /run/sencai-secrets/
+env_units: [app.service]     # units that may receive variables; default: none
+try_restart_units: []        # units the agent may try-restart after a change
+cleanup_on_revoke: true      # omitted → true
+```
+
+The file must be a regular file owned by root, not writable by group or others,
+and at most 16 KiB. Anything wrong disables delivery and is reported to the
+platform as a configuration error. The agent looks at the file again before each
+command and each report (at most once every 10 s), so a change needs no restart.
+
+A prefix under `/etc` can never be allowed. The unit's `ProtectSystem=full` keeps
+`/etc`, `/usr` and `/boot` read-only for the agent, so use a location like
+`/var/lib/myapp/` or `/srv/myapp/`.
+
+How a value travels:
+
+- The command carries only ids.
+- The agent generates a one-off X25519 key and asks for the value with a request
+  signed by its mTLS key. The value comes back sealed to that key, so the gateway
+  only relays ciphertext.
+- Files are written atomically, without following symlinks. An existing file is
+  overwritten only when the agent's own manifest
+  (`/etc/sencai-agent/secret-deliveries.json`) shows it wrote that file.
+- Variables go into a Sencai-owned EnvironmentFile under `/run/sencai-agent/env/`
+  plus a runtime drop-in, followed by `systemctl daemon-reload`. It runs
+  `try-restart` only when both the command and `try_restart_units` allow it.
+- The value never appears in a log line, a command line, a result or the manifest.
+
+The agent sends the platform a signed report of its policy and of whether each
+delivered target is still present:
+
+- 5 s after connecting,
+- every 5 minutes,
+- after each delivery.
+
+On revoke, with `cleanup_on_revoke: true`, the agent removes what it delivered
+before it wipes `/etc/sencai-agent`. It can only do that if it is connected when
+it is revoked: an agent that is offline then never receives the revoke. Deleting
+an agent in the platform sends nothing to the host at all.
+
+The signed request protects against a gateway compromised after this agent
+enrolled. It does not protect against one compromised while it enrolled: today the
+gateway generates the agent's private key.
+
+Details are in [`CLAUDE.md`](./CLAUDE.md).
 
 ---
 
@@ -416,8 +479,13 @@ systemctl status sencai-agent
 ```
 
 The service runs as `root` (required for host-level metrics) with
-`CAP_NET_ADMIN`, `NoNewPrivileges`, and `ProtectSystem=full`; only
-`/etc/sencai-agent` is writable.
+`CAP_NET_ADMIN`, `NoNewPrivileges`, and `ProtectSystem=full`. That makes `/usr`,
+`/boot` and `/etc` read-only for the agent, except `/etc/sencai-agent`
+(`ReadWritePaths`). `/run` and `/var` stay writable, and host secret delivery
+relies on that: the default prefix is `/run/sencai-secrets/`, env files live
+under `/run/sencai-agent/env/`, and drop-ins under `/run/systemd/system/`. (This
+paragraph used to say only `/etc/sencai-agent` was writable, which is not what
+`ProtectSystem=full` does.)
 
 ---
 
@@ -441,11 +509,15 @@ The service runs as `root` (required for host-level metrics) with
 - **Background scans** (patch, inventory, CIS, log shipping — see
   [What the agent does in the background](#background-features)) run staggered goroutines
   alongside the heartbeat loop, each gated by the capability whitelist.
-- **Server pushes**: `capabilities_update` persists a new capability set
-  (filtered through the whitelist — unlisted capabilities are dropped and
-  logged); `revoke` removes `/etc/sencai-agent` and stops the service;
-  `execute_runbook` dispatches an approved runbook action and replies with
-  `runbook_result`.
+- **Server pushes**:
+  - `capabilities_update` persists a new capability set, filtered through the
+    whitelist (unlisted capabilities are dropped and logged).
+  - `revoke` first removes what host secret delivery wrote (when the local
+    policy allows it), then removes `/etc/sencai-agent` and stops the service.
+  - `execute_runbook` dispatches an approved runbook action and replies with
+    `runbook_result`.
+  - `secret_delivery` writes a Secret Injection value to a file or to a systemd
+    unit's environment (see [Host secret delivery](#host-secret-delivery)).
 - **Reconnect** uses exponential backoff (1s → 60s), resetting after a
   connection that stays up for at least 30s.
 

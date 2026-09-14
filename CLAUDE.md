@@ -54,6 +54,8 @@ start:
 
 revoke:
   server sends {type:"revoke", reason}
+  → host secret delivery: stop running deliveries, remove delivered files and variables
+    (only with secret:deliver granted and cleanup_on_revoke: true in the local policy)
   → os.RemoveAll(/etc/sencai-agent)
   → best-effort `systemctl stop sencai-agent`
   → process exits 0
@@ -80,12 +82,13 @@ internal/
   pushgateway/                # Prometheus Pushgateway push client
   quarantine/                 # network isolation for THIS host — iptables OUTPUT DROP
   runbook/                     # alert-triggered runbook executor
-  secretdelivery/             # host secret delivery (file / env_var) — NOT wired to internal/ws yet:
-                              # §3.3 validation + list hashes, target hash, seal open, proof signing, result codes,
-                              # payload decoding, read-only policy file, file + env writers, manifest, revoke cleanup
+  secretdelivery/             # host secret delivery (file / env_var): §3.3 validation + list hashes, target hash,
+                              # seal open, proof signing, result codes, payload decoding, read-only policy file,
+                              # file + env writers, manifest, revoke cleanup, frame Handler (handler.go), report (report.go)
   update/updater.go           # self-update: CheckAndApply, VerifyChecksum, AtomicReplace, Rollback, RingAssignment
   whitelist/whitelist.go      # deny-by-default capability whitelist
   ws/client.go                # WSS+mTLS client, heartbeat, reconnect, revoke, whitelist-gated capabilities
+  ws/secretdelivery.go        # glue: routes secret_delivery / secret_material(_refused) to secretdelivery.Handler
 .github/
   workflows/ci.yml            # PR build: go build + vet + test
   workflows/release.yml       # release: cross-compile + cosign KMS (key-based) signing + SBOM + GHCR push + GCS mirror
@@ -762,7 +765,8 @@ capability is ready for it; gating the local CLI printout itself without
 such a real target would be a regression, not a fix.
 
 **`secret:deliver` — host secret delivery, in the whitelist since
-2026-09-14; the writers exist, but NOTHING calls them yet.** It is the capability for writing a
+2026-09-14 and wired to the WebSocket the same day; never yet run against a
+real agent-gateway, sencai-backend or systemd host.** It is the capability for writing a
 Secret Injection value of type `file` or `env_var` onto this host (host
 secret delivery contract v2, §5). It is deliberately narrow and is **not**
 `fs:write`, which stays banned: it may write only (a) files strictly under
@@ -892,14 +896,86 @@ policy, same-generation `already_current`, fingerprint without ctime, `root`
 looked up, value in a result text, `$` accepted unescaped, manifest ownership
 unchecked, value not zeroed, …) each made its test fail.
 
-What does **not** exist yet: the `secret_delivery` / `secret_material` /
-`secret_material_refused` handling in `internal/ws` (in-flight de-dup, 4
-concurrent, per-serial-key mutex, 90 s budget), the material request with its
-retry mapping (§5.4), the capability report builder and sender (§5.9), and the
-revoke frame calling `RevokeCleanup` before `RemoveAll`. Until they land, a
-granted `secret:deliver` is kept in the capability set but does nothing: the read
-loop ignores the unknown frame type, and an agent that sends no report is refused
-as a delivery target by the backend.
+Then the protocol that makes it run — `handler.go` and `report.go` in
+`internal/secretdelivery`, glue in `internal/ws/secretdelivery.go`:
+
+- **Routing.** `readLoop` hands `secret_delivery` to `Handler.Handle` and
+  `secret_material` / `secret_material_refused` to `Handler.DeliverMaterial`; both
+  return at once. The command runs in its own goroutine; a material answer is a
+  non-blocking send to that command's buffered-1 channel, and one nobody waits for
+  is logged `ws: secret_material for unknown command, dropped command_id=<id>`. A
+  frame that fails to decode and may be a secret delivery frame is logged with a
+  fixed text, never its decode error (a JSON error can quote input).
+- **One command.** Gate (§5.1: `secret:deliver` granted AND the policy usable, else
+  `refused_disabled` before the payload is even decoded) → strict decode →
+  per-target lock keyed by the §3.4 serial key (per unit for env vars) → one of 4
+  slots → gate again (waiting can take long) → `PrepareApply` → material →
+  capability checked once more → `Apply`. A delete skips material. Everything runs
+  inside a 90 s budget, waiting for the lock or a slot included. A frame for a
+  command id still in flight is ignored; the same id arriving later runs again.
+- **Material (§5.4).** One X25519 key per command, reused by every attempt; each
+  attempt signs a fresh proof. Status 0/429/502/503/504 or 20 s of silence →
+  retry after 1 s, then 2 s, at most 3 attempts, then `material_error`. Other 4xx
+  and 501 → `material_refused`. Any other status → `material_error`. Wrong
+  `alg`/`value_version`, or an AAD that does not authenticate (material for another
+  host, command, target or generation) → `material_error`, no retry. A request
+  frame that could not be written counts as status 0.
+- **Results.** `secret_delivery_result` with a `result` proof over
+  `status "\n" message`. If the frame cannot be written it is tried twice more,
+  2 s apart, then dropped: the backend offers a dispatched command again after
+  10 min, and the manifest turns the repeat into `already_current`. A panic below
+  the handler becomes `fs_error` without the panic value.
+- **Report (§5.9).** Built from the policy re-read at that moment, the host's
+  targets/systemd/manifest state and `capability_granted_locally`; `config_error` is
+  the policy's error, else the manifest's; every list is an array. A loop per
+  connection sends it 5 s after connecting, every 5 min, after every command and
+  after `secret:deliver` flips in a `capabilities_update` — never twice within 60 s,
+  which is also the gateway's per-connection limit. ⚠️ The contract sizes a full
+  report at about 50 KiB, but with every list at its maximum length (20 × 255-byte
+  prefixes, 50 × 240-byte units in both unit lists) 500 targets make about 80 KiB.
+  The builder therefore drops targets until the report fits 64 KiB, present ones
+  first; a dropped target keeps its last state on the platform
+  (`TestMaxSizeReportAccepted`).
+- **Capabilities.** `handleCapabilitiesUpdate` now replaces `cfg.Capabilities`
+  under `capsMu`, and handler goroutines read it through `capabilityGranted`. The
+  older readers on other goroutines (log shipper, probes) still read it without
+  that lock — not changed here.
+- **Revoke.** `handleRevoke` calls `Handler.Revoke` first: new frames are dropped,
+  running commands are cancelled (they report `timeout: … being revoked`), the
+  handler waits up to 10 s for them, and — only with `secret:deliver` granted —
+  runs `RevokeCleanup`, which itself needs a usable policy with
+  `cleanup_on_revoke: true`. Only then is `/etc/sencai-agent` removed, because that
+  removes the manifest. `removeDataDir`/`stopService` are fields, so a test never
+  touches the real directory or systemd.
+- **Signer.** `Run` keeps the private key `buildTLSConfig` loaded;
+  `secretdelivery.ProofSigner` accepts only RSA of at least 2048 bits. Without a
+  usable key, secret delivery frames are dropped with a log line (the platform
+  refuses a result without a proof) and no report is sent.
+
+Tests:
+
+- `handler_test.go` — a fake host and a fake gateway that verifies every proof with
+  the Appendix A certificate and seals with the real construction. Covers the gate,
+  payloads, the full status table, material bound to something else, budget,
+  de-dup and redispatch, the 4-slot cap, per-unit serialisation, revoke, result
+  resend, no signer, panic, and the report's signature and cadence.
+- `report_test.go` — key set, precedence, bounds, the largest report.
+- `handler_linux_test.go` — the real writers on a temporary root, and a leak search
+  over frames, logs, messages, the manifest and systemctl argv/env.
+- `internal/ws/secretdelivery_test.go` — a real WebSocket pair: the read loop does
+  not block, unknown and malformed material is dropped quietly, revoke ordering,
+  the capability push reaching the report, and a leak test over the captured `log`
+  output and every frame of a delivery that includes a 503 retry.
+
+Seventeen targeted mutations each made their test fail.
+
+What is **not** established: none of this has run against a real agent-gateway,
+sencai-backend or systemd host. Under the shipped unit (`ProtectSystem=full`,
+`ReadWritePaths=/etc/sencai-agent`), `/run` and `/var` stay writable; the default
+prefix, `/run/sencai-agent/env` and `/run/systemd/system` rely on that. This is
+reasoned from systemd's documented semantics, not measured on a host. The
+whitelist comment still carries the contract's design-review date; no security
+review of this agent code has happened.
 
 ⚠️ **What the proof does not protect, stated here so nobody claims it
 later:** agent-gateway generates each agent's RSA key at enrolment and
@@ -1160,6 +1236,32 @@ probe-results endpoint — wired up on the gateway side.
 "Self-update with ring rollout" above for the full behavior). The
 gateway today only logs this message as an audit line — sencai-backend
 has no dedicated ingest route for update results.
+
+### Host secret delivery frames (contract §4.2)
+
+Gateway → agent (routed by `readLoop`, handled by `secretdelivery.Handler`):
+
+```json
+{ "type": "secret_delivery", "command_id": "<doc>", "command_type": "secret_delivery.apply", "payload": { "v": 1, "secret_injection_id": "<doc>", "method": "file", "path": "/run/sencai-secrets/app/db-password", "mode": "0600", "owner": "root", "group": "root", "value_version": 3, "generation": 7 } }
+{ "type": "secret_material", "command_id": "<doc>", "alg": "X25519-HKDF-SHA256-AES256GCM-host-v1", "epk": "…", "nonce": "…", "ct": "…", "value_version": 3 }
+{ "type": "secret_material_refused", "command_id": "<doc>", "status": 503 }
+```
+
+Agent → gateway. Every one carries a proof signed with the agent's mTLS key; the
+gateway adds the certificate of the TLS session and relays it to sencai-backend:
+
+```json
+{ "type": "secret_material_request", "command_id": "<doc>", "recipient_public_key": "<b64url X25519, no padding>", "proof_ts": 1789000000, "proof_sig": "<b64url RSA-PSS>" }
+{ "type": "secret_delivery_result", "command_id": "<doc>", "status": "completed", "message": "applied_created: wrote /run/sencai-secrets/app/db-password (mode 0600, owner root:root)", "proof_ts": 1789000000, "proof_sig": "…" }
+{ "type": "secret_delivery_report", "report_b64": "<b64url of the §5.9 report JSON, ≤ 64 KiB decoded>", "proof_ts": 1789000000, "proof_sig": "…" }
+```
+
+In `secret_material_refused`, `status` is the backend's HTTP status: `0` means
+the backend could not be reached, and `429` means this connection already has 4
+material relays in flight. No agent frame carries `payload`, `epk`, `nonce` or
+`ct`. Only `secret_material_request` carries key material, and that is a public
+key. For what the agent does with each frame, see the `secret:deliver` section
+above.
 
 ---
 

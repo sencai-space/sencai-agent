@@ -8,6 +8,72 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added — host secret delivery wired to the WebSocket: commands, material, results, report, revoke cleanup (2026-09-14)
+
+Third and last agent stage of host secret delivery (contract v2, §5.1, §5.3,
+§5.4, §5.9, §5.10). **A running agent now handles `secret_delivery` frames.** It
+still does nothing on a host whose owner has not created
+`/etc/sencai-agent/secret-delivery.yaml` with `enabled: true`, or while
+`secret:deliver` is not granted: every such frame is answered
+`refused_disabled`, with no material request and no filesystem access. Not yet run
+against a real agent-gateway, sencai-backend or systemd host.
+
+- `internal/secretdelivery/handler.go` — `Handler`, the command logic:
+  - the §5.1 gate;
+  - strict payload decoding;
+  - a per-target lock keyed by the §3.4 serial key (per unit for env vars);
+  - at most 4 commands at once and a 90 s budget per command;
+  - in-flight de-duplication (a redispatch of the same id later runs again);
+  - signed results, tried again twice if the frame cannot be written;
+  - a panic in the host code becomes an `fs_error` result without its value.
+- Material flow (§5.4): one X25519 key per command, a fresh RSA-PSS proof on
+  every attempt, at most 3 attempts.
+  - Retried after 1 s and 2 s: status 0, 429, 502, 503, 504, and no answer
+    within 20 s.
+  - Other 4xx and 501: `material_refused`, no retry.
+  - Anything else: `material_error`.
+  - Wrong `alg` or `value_version`, or material sealed for another host,
+    command, target or generation (AAD rebuilt locally): `material_error`,
+    nothing written.
+  - The capability is checked again after material arrives.
+- `internal/secretdelivery/report.go` — the §5.9 capability report, including
+  `capability_granted_locally`.
+  - `config_error` is the policy's error, or else the manifest's.
+  - Lists are always arrays and fields are bounded.
+  - The report never exceeds 64 KiB: with every list at its longest, 500 targets
+    do not fit, so targets are trimmed, present ones first.
+  - Sent 5 s after each connect, every 5 min, and after each command and each
+    change of the `secret:deliver` grant, never twice within 60 s.
+- `internal/ws`:
+  - `serverMsg` gains the §4.2 fields;
+  - the read loop routes `secret_delivery`, `secret_material` and
+    `secret_material_refused` without blocking;
+  - a malformed secret delivery frame is logged with a fixed text, never with
+    its decode error;
+  - the mTLS private key kept by `Run` is the proof signer;
+  - a report loop runs per connection;
+  - `cfg.Capabilities` is guarded by a lock;
+  - `sendResult` now writes through the new `writeFrame`.
+- `revoke` stops running deliveries, waits for them (at most 10 s) and runs
+  `RevokeCleanup` (when `secret:deliver` is granted and the policy allows it)
+  before `/etc/sencai-agent` is removed. The two destructive revoke steps are
+  replaceable in tests.
+- Tests:
+  - handler state machine and the whole material status table;
+  - material not bound to the command;
+  - budget, de-dup, concurrency cap, per-target serialisation;
+  - revoke ordering and result resend;
+  - report shape, precedence, bounds, the largest possible report, report
+    cadence;
+  - ws routing, unknown material, capability push reaching the report;
+  - two leak tests: one over every frame and the captured `log` output of a
+    delivery run through the real read loop, one over frames, logs, result
+    messages, manifest and systemctl argv/env with the real writers.
+  - 17 targeted mutations (for example: 429 not retried, capability gate
+    removed, de-dup removed, a fifth slot, no per-target lock, a new recipient
+    key per attempt, revoke hook removed, a malformed frame logged) each made
+    its test fail.
+
 ### Added — host secret delivery writers, local policy file, manifest and revoke cleanup (2026-09-14)
 
 Second stage of host secret delivery (contract v2, §3.2, §5.2, §5.7, §5.8,
