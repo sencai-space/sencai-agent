@@ -80,8 +80,9 @@ internal/
   pushgateway/                # Prometheus Pushgateway push client
   quarantine/                 # network isolation for THIS host — iptables OUTPUT DROP
   runbook/                     # alert-triggered runbook executor
-  secretdelivery/             # host secret delivery (file / env_var) — foundations only, not wired yet:
-                              # §3.3 validation + list hashes, target hash, seal open, proof signing, result codes
+  secretdelivery/             # host secret delivery (file / env_var) — NOT wired to internal/ws yet:
+                              # §3.3 validation + list hashes, target hash, seal open, proof signing, result codes,
+                              # payload decoding, read-only policy file, file + env writers, manifest, revoke cleanup
   update/updater.go           # self-update: CheckAndApply, VerifyChecksum, AtomicReplace, Rollback, RingAssignment
   whitelist/whitelist.go      # deny-by-default capability whitelist
   ws/client.go                # WSS+mTLS client, heartbeat, reconnect, revoke, whitelist-gated capabilities
@@ -761,7 +762,7 @@ capability is ready for it; gating the local CLI printout itself without
 such a real target would be a regression, not a fix.
 
 **`secret:deliver` — host secret delivery, in the whitelist since
-2026-09-14, NOT wired to anything yet.** It is the capability for writing a
+2026-09-14; the writers exist, but NOTHING calls them yet.** It is the capability for writing a
 Secret Injection value of type `file` or `env_var` onto this host (host
 secret delivery contract v2, §5). It is deliberately narrow and is **not**
 `fs:write`, which stays banned: it may write only (a) files strictly under
@@ -772,7 +773,7 @@ reads — never `config.yaml`, which the agent rewrites on every
 EnvironmentFiles plus a runtime drop-in for systemd units that same local
 policy allows. Treat it as equivalent in sensitivity to `exec`.
 
-What exists today is `internal/secretdelivery`'s foundations only, each
+What exists today in `internal/secretdelivery` — first the foundations, each
 pinned by tests against bytes an independent implementation produced:
 
 - `validate.go` — the shared §3.3 rules (document ids, file paths and the
@@ -803,12 +804,102 @@ pinned by tests against bytes an independent implementation produced:
   code a later handler invents fails before the backend stores it as
   `unknown`.
 
-What does **not** exist yet: the `secret_delivery` frame handler, the local
-policy file loader, the file and environment writers, the manifest, the
-capability report, and revoke cleanup. Until they land, a granted
-`secret:deliver` is kept in the capability set but does nothing: the read
-loop ignores the unknown frame type, and an agent that sends no report is
-refused as a delivery target by the backend.
+Then the writers and their state (Linux-only files carry `_linux`; on any
+other GOOS `unsupported_other.go` refuses every operation so the binary still
+builds). `Host` in `host_linux.go` is the API the frame handler will call:
+`PrepareApply` (everything that needs no value — policy, payload shape, local
+gates, a non-creating walk, the manifest decision), `Apply` (takes ownership of
+the value and zeroes it), `Delete`, `ReportTargets`, `SystemdAvailable`,
+`ManifestError`, `RevokeCleanup`.
+
+- `payload.go` — strict §3.2 decoding, the same shapes and field set as
+  sencai-backend (`TestHostPayloadFieldSet`). Deliberate difference: `Validate`
+  checks shape only; the denylists are local gates, so a reserved path or a
+  denied unit/name is answered with its own code, not `refused_invalid_payload`.
+- `policy.go` / `policy_linux.go` — `/etc/sencai-agent/secret-delivery.yaml`,
+  read-only for the agent. Absent = disabled with no `config_error`. Otherwise it
+  must be a regular file (lstat first, then `O_NOFOLLOW|O_NONBLOCK`, so a FIFO
+  never blocks), owned by root, not group/world writable, ≤ 16 KiB, strict YAML
+  (unknown keys, duplicate keys and a second document refused). The first error
+  becomes `config_error` (≤ 255 bytes); nothing panics (fuzzed). Prefixes get the
+  §3.3 rules plus count/duplicate/nesting and a `statfs` `ST_RDONLY` check on the
+  deepest existing ancestor, done last. The loader re-reads at most once per
+  10 s, only when the fingerprint changed — and the fingerprint deliberately adds
+  **ctime, mode and owner** to the contract's (inode, size, mtime), because a
+  `chmod 666` changes none of those three and must still disable delivery.
+  ⚠️ yaml.v3 decodes `enabled: yes`/`no` into a bool (measured: `yes` → true).
+- `fs_linux.go` — the walk and the atomic write. Every component is opened
+  relative to its parent's fd with `openat2(RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)`,
+  falling back to `openat(O_NOFOLLOW|O_DIRECTORY)` only on ENOSYS. Two measured
+  gotchas: directories are opened `O_RDONLY`, not `O_PATH`, because `fsync` on an
+  `O_PATH` fd is EBADF; and the fallback reports a symlink as **ENOTDIR**, not
+  ELOOP, so a failed open is classified with `fstatat(AT_SYMLINK_NOFOLLOW)` —
+  without that a symlink would read as "not a directory". A directory swapped for
+  a symlink after it was opened changes nothing (the write stays in the directory
+  that was opened and checked); one swapped before is refused
+  (`TestFileApplySymlinkSwapBetweenWalkSteps`). Writes: `O_EXCL|O_NOFOLLOW` temp
+  file, `fchown`, `fchmod`, `fsync`, `renameat2(RENAME_NOREPLACE)` for a new name
+  (link+unlink where the filesystem lacks the flag), `fsync` of the directory.
+- `file_linux.go` — §5.7. Longest prefix wins; the prefix's last component is
+  created 0711 when missing (its parent must exist), and the prefix and every
+  directory below it must be root-owned and not group/world writable. An existing
+  name is overwritten only when the manifest records it for THIS injection; a
+  symlink, non-regular file or hardlinked file is refused; a recorded file whose
+  dev/ino/ctime changed is replaced and the text says so. Owner `root` is 0 with
+  no lookup (the image has no `/etc/passwd`); an all-digit owner is an id and is
+  never looked up as a name. Created directories are never removed.
+- `envfile.go` / `env_linux.go` — §5.8, exact env file and drop-in bytes
+  (golden tests). The env file is shared by every variable of a unit, so a
+  rewrite moves `env_file_ino`/`dropin_ino` on **every** entry of that unit —
+  otherwise the other injections turn "modified". On the last removal the
+  drop-in goes **before** `daemon-reload` and the env file after it: the drop-in's
+  `EnvironmentFile=` has no `-`, so a drop-in pointing at a missing file makes the
+  unit fail to start. A removal's try-restart re-checks the CURRENT
+  `try_restart_units`. systemctl runs with a fixed two-variable environment; a
+  value never reaches its argv or env.
+- `manifest.go` / `manifeststore_linux.go` — §5.11, `/etc/sencai-agent/secret-deliveries.json`.
+  Strictly parsed; anything this agent could not have written (symlink, not
+  root-owned, group/world writable, bad JSON or entry) disables delivery and the
+  file is never reset. Every update re-reads under one mutex and writes
+  atomically; tombstones pruned at 30 days / 1000. `already_current` uses
+  `entry.generation ≤ payload.generation` (v2), raising the stored generation.
+  A local third state, `incomplete`, marks a target written by a command whose
+  later step failed (daemon-reload, directory sync): it keeps ownership, is never
+  `already_current` and is never reported, so the next delivery repeats every step.
+- `cleanup_linux.go` — §5.10 `RevokeCleanup`: only when the snapshot is usable
+  and `cleanup_on_revoke` is true (the capability check is the caller's), 30 s
+  budget, files one by one, a unit's variables in one pass (one reload, one
+  restart), logs `injection id: code` only.
+
+Choices a later reader could trip over: a delete is decided (superseded /
+already_absent) BEFORE the local gates, so a delete with nothing to do completes
+even if the prefix list changed; a file delete of a recorded file under a prefix
+the policy no longer lists is `refused_path_not_allowed`; an env delete does not
+require the unit to still be in `env_units`. A manifest write that fails right
+after a NEW file was created removes that file again, but one that fails after an
+EXISTING env file was replaced cannot be undone — deliveries to that unit are then
+`refused_not_owned` until an operator removes the env file and drop-in. Redaction
+is literal, so a very short value also removes letters from a result text.
+
+Tests run on a temporary root with the test process's uid as "root"; subtests
+that chown to another uid run only as root, which `./scripts/go-docker.sh` is.
+`TestHostSecretValuesNeverLeak` searches result messages, the manifest after every
+step, logs, systemctl argv/env and the report for canaries (raw, four base64
+forms, hex) and fails on `[redacted]` in a message. Eighteen targeted mutations
+(dropped owner/mode check, plain rename instead of NOREPLACE, no hardlink or
+symlink refusal, env file removed before reload, restart ignoring the current
+policy, same-generation `already_current`, fingerprint without ctime, `root`
+looked up, value in a result text, `$` accepted unescaped, manifest ownership
+unchecked, value not zeroed, …) each made its test fail.
+
+What does **not** exist yet: the `secret_delivery` / `secret_material` /
+`secret_material_refused` handling in `internal/ws` (in-flight de-dup, 4
+concurrent, per-serial-key mutex, 90 s budget), the material request with its
+retry mapping (§5.4), the capability report builder and sender (§5.9), and the
+revoke frame calling `RevokeCleanup` before `RemoveAll`. Until they land, a
+granted `secret:deliver` is kept in the capability set but does nothing: the read
+loop ignores the unknown frame type, and an agent that sends no report is refused
+as a delivery target by the backend.
 
 ⚠️ **What the proof does not protect, stated here so nobody claims it
 later:** agent-gateway generates each agent's RSA key at enrolment and

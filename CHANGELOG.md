@@ -8,6 +8,54 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added — host secret delivery writers, local policy file, manifest and revoke cleanup (2026-09-14)
+
+Second stage of host secret delivery (contract v2, §3.2, §5.2, §5.7, §5.8,
+§5.10, §5.11). **Still nothing in the running agent calls this code**: the
+WebSocket handling, the material request and the capability report are the next
+stage, so a running agent behaves exactly as before.
+
+- `internal/secretdelivery/payload.go`: strict decoding of the apply/delete
+  payloads, same field set as sencai-backend (`TestHostPayloadFieldSet`). Shape
+  only — the denylists are local gates, so a denied target gets its own code.
+- Local policy file `/etc/sencai-agent/secret-delivery.yaml`, which the agent
+  only reads: regular file, root-owned, not group/world writable, ≤ 16 KiB,
+  strict YAML, every §5.2 validation rule including the `statfs` read-only mount
+  check; an invalid policy disables delivery with a bounded `config_error` and
+  never crashes. Re-read at most every 10 s when its fingerprint changed; the
+  fingerprint also covers ctime, mode and owner so a `chmod` is noticed.
+- File writer (§5.7): symlink-free walk with `openat2` (or `openat`+`O_NOFOLLOW`
+  on kernels without it), root-owned non-writable parents, `O_EXCL` temporary
+  file, `fchown`/`fchmod`/`fsync`, `RENAME_NOREPLACE` for new names, directory
+  `fsync`; refuses symlinks, non-regular and hardlinked targets and files it did
+  not record; `root` maps to uid/gid 0 without any account lookup.
+- Environment writer (§5.8): exact EnvironmentFile and drop-in bytes, value
+  checks, replace semantics across a unit's injections, `daemon-reload`,
+  `try-restart` only when asked and allowed; removal takes the drop-in away
+  before reloading and re-checks the current `try_restart_units`.
+- Manifest (§5.11) with the v2 decision table (`superseded_noop`,
+  `already_current` for a lower recorded generation, `already_absent`),
+  tombstone bounds, and a local `incomplete` state so a failed daemon-reload is
+  retried by the next delivery. A corrupt manifest disables delivery and is
+  never reset.
+- `RevokeCleanup` (§5.10): removes every delivered file and variable when the
+  policy allows it, one reload/restart per unit, logging ids and codes only.
+- `Host` is the API the next stage's frame handler will call; on non-Linux
+  builds every operation refuses.
+- Tests on a temporary root: symlink swaps between walk steps, the
+  `RENAME_NOREPLACE` race, hardlinks, insecure parents, foreign files, every
+  mode, owner mapping (root-only subtests), idempotency and superseded commands,
+  the delete table, env file/drop-in goldens, delete ordering, restart gating,
+  policy loader hot reload, and a leak test over messages, manifest, logs and
+  systemctl argv/env. `internal/ws/policyfile_test.go` proves a
+  `capabilities_update` and a `probes_update` leave the policy file
+  byte-identical and add no policy key to `config.yaml`.
+
+### Changed
+
+- `golang.org/x/sys` is now a direct dependency (it was already required
+  indirectly at the same version, v0.45.0); go.sum is unchanged.
+
 ### Added — host secret delivery foundations and the `secret:deliver` capability (2026-09-14)
 
 First stage of delivering Secret Injection values of type `file` and `env_var`
