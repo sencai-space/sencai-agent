@@ -4,7 +4,7 @@
 // shared constant and rule used here is the host secret delivery contract
 // (v2); section numbers in comments (§3.3, §5.5, …) refer to it.
 //
-// # What exists in this package today
+// # What exists in this package
 //
 // Foundations, each pinned by a test against bytes an independent
 // implementation produced:
@@ -38,31 +38,52 @@
 //   - manifest.go, manifeststore_linux.go — the manifest of §5.11 (never a
 //     value, a length or a hash), its decision table (superseded_noop,
 //     already_current, already_absent) and tombstone bounds.
-//   - host_linux.go — Host, the API the frame handler calls: PrepareApply
-//     (everything that needs no value), Apply, Delete, ReportTargets,
-//     SystemdAvailable, ManifestError.
+//   - host_linux.go — Host: PrepareApply (everything that needs no value),
+//     Apply, Delete, ReportTargets, SystemdAvailable, ManifestError.
 //   - cleanup_linux.go — RevokeCleanup (§5.10).
 //   - unsupported_other.go — on any other GOOS every operation refuses.
 //
-// # What does NOT exist yet
+// The protocol on top of them:
 //
-// Nothing in the agent calls this package yet. There is no handler for the
-// secret_delivery, secret_material and secret_material_refused frames in
-// internal/ws, no material request with its retry mapping (§5.4), no
-// capability report builder or sender (§5.9), and the revoke frame does not
-// call RevokeCleanup. Until those land, a granted secret:deliver capability
-// is kept in the agent's capability set but has no effect.
+//   - handler.go — Handler, which internal/ws feeds with decoded frames: the
+//     §5.1 gate (secret:deliver AND a usable policy), strict payload
+//     decoding, a per-target lock keyed by the serial key, at most four
+//     commands at once, a 90 s budget per command, in-flight de-duplication,
+//     the §5.4 material request with its retry mapping (0, 429, 502, 503,
+//     504 and a silent 20 s are retried with a fresh proof and the same
+//     recipient key, at most three attempts; other 4xx and 501 are
+//     material_refused; anything else is material_error), signed results,
+//     the report loop, and Revoke (stop, wait, then RevokeCleanup).
+//   - report.go — the §5.9 capability report, bounded to 64 KiB.
+//
+// internal/ws/secretdelivery.go is the glue: it routes secret_delivery,
+// secret_material and secret_material_refused to a Handler, gives it the
+// mutex-guarded frame writer and the mTLS key as the proof signer, starts a
+// report loop per connection, and calls Revoke before a revoke frame wipes
+// /etc/sencai-agent.
+//
+// # What this package does not establish
+//
+// Nothing here has run against a real systemd host, a real agent-gateway or
+// a real sencai-backend: the tests use a temporary root, a recording
+// systemctl, and a fake gateway that seals and verifies with the contract's
+// constructions. The proof of possession protects against a gateway
+// compromised after this agent enrolled, not against one compromised while
+// it enrolled (the gateway generates the agent's key today; contract §0.1).
 //
 // # Hygiene rules this package keeps
 //
-// No function here logs a value; only RevokeCleanup logs at all, and then
-// only an injection id and a result code. No error or result text produced
-// here contains a secret value, its length or any hash of it, and every
-// result message is additionally redacted against every value the operation
-// held. Apply zeroes the value it is handed, the env writer zeroes the values
-// of the other variables it read back, the opener zeroes the X25519 shared
-// secret and the derived AES key. Zeroing is best-effort hygiene for the
-// buffers this package holds, not a guarantee about every copy the Go runtime
-// made. Because redaction is literal, a very short value also removes
-// ordinary letters from a result text; that is accepted.
+// No log line, error, result text or frame produced here contains a secret
+// value, its length or any hash of it. Logs carry command and injection ids,
+// attempt numbers, HTTP statuses and result codes; a payload is never logged,
+// and a frame's decode error is never logged for secret delivery frames.
+// Every result message is additionally redacted against every value the
+// operation held. Apply zeroes the value it is handed, the env writer zeroes
+// the values of the other variables it read back, the opener zeroes the
+// X25519 shared secret and the derived AES key. The per-command X25519
+// private key cannot be zeroed through crypto/ecdh; it is dropped when the
+// command ends. Zeroing is best-effort hygiene for the buffers this package
+// holds, not a guarantee about every copy the Go runtime made. Because
+// redaction is literal, a very short value also removes ordinary letters
+// from a result text; that is accepted.
 package secretdelivery

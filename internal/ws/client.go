@@ -8,6 +8,7 @@ package ws
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -32,6 +33,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/pushgateway"
 	"github.com/sencai/sencai-agent/internal/quarantine"
 	"github.com/sencai/sencai-agent/internal/runbook"
+	"github.com/sencai/sencai-agent/internal/secretdelivery"
 	"github.com/sencai/sencai-agent/internal/update"
 	"github.com/sencai/sencai-agent/internal/whitelist"
 )
@@ -95,6 +97,28 @@ type Client struct {
 	// the process should terminate (see errUpdateApplied above). Buffered to 1 —
 	// a non-blocking send, only once per process run.
 	restartRequested chan struct{}
+
+	// capsMu guards cfg.Capabilities between handleCapabilitiesUpdate (the
+	// read loop replaces the slice) and host secret delivery goroutines, which
+	// check secret:deliver while a command runs and when a report is built.
+	capsMu sync.RWMutex
+
+	// secretDelivery runs host secret delivery commands and capability
+	// reports (internal/secretdelivery, contract §5). nil only in tests that
+	// build a Client directly; every use is nil-safe.
+	secretDelivery *secretdelivery.Handler
+
+	// signer is the RSA key of the agent's mTLS certificate, kept by Run after
+	// buildTLSConfig loaded it; host secret delivery signs its proofs with it.
+	signerMu sync.Mutex
+	signer   crypto.Signer
+
+	// removeDataDir and stopService are handleRevoke's two destructive steps.
+	// nil means the real ones (os.RemoveAll, `systemctl stop sencai-agent`);
+	// tests replace them so a revoke test never touches /etc/sencai-agent or
+	// the host's systemd.
+	removeDataDir func(path string) error
+	stopService   func()
 }
 
 // New creates a client over the given configuration and the version of the
@@ -109,6 +133,9 @@ func New(cfg *config.Config, agentVersion string) *Client {
 		configPath:       config.DefaultConfigPath,
 		restartRequested: make(chan struct{}, 1),
 	}
+	// Host secret delivery is inert until the host's own policy file enables
+	// it AND secret:deliver is granted; constructing it touches nothing.
+	c.secretDelivery = c.newSecretDeliveryHandler(secretdelivery.NewHost(), secretdelivery.NewPolicyLoader())
 	if url := pushgateway.URL(); url != "" {
 		c.pgClient = pushgateway.New(url, cfg.AgentID)
 		log.Printf("pushgateway: enabled (url=%s, agent=%s)", url, cfg.AgentID)
@@ -172,6 +199,21 @@ type serverMsg struct {
 	// {"type":"apply_patches","result_id":...,"maintenance_windows":[...]}.
 	// The ResultID field above is shared with "exec".
 	MaintenanceWindows []string `json:"maintenance_windows,omitempty"`
+	// Fields for host secret delivery (contract §4.2), the exact shapes
+	// agent-gateway sends:
+	//   secret_delivery         {"type","command_id","command_type","payload"}
+	//   secret_material         {"type","command_id","alg","epk","nonce","ct","value_version"}
+	//   secret_material_refused {"type","command_id","status"}
+	// Payload stays raw here; internal/secretdelivery decodes it strictly.
+	CommandID    string          `json:"command_id,omitempty"`
+	CommandType  string          `json:"command_type,omitempty"`
+	Payload      json.RawMessage `json:"payload,omitempty"`
+	Alg          string          `json:"alg,omitempty"`
+	Epk          string          `json:"epk,omitempty"`
+	Nonce        string          `json:"nonce,omitempty"`
+	Ct           string          `json:"ct,omitempty"`
+	ValueVersion uint32          `json:"value_version,omitempty"`
+	Status       int             `json:"status,omitempty"`
 }
 
 // runbookResultMsg is the message sent back to the gateway after a runbook completes.
@@ -271,6 +313,9 @@ func (c *Client) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("build TLS config: %w", err)
 	}
+	// The mTLS private key is also the host secret delivery proof signer
+	// (contract §5.3, §5.6).
+	c.loadProofSigner(tlsCfg.Certificates[0].PrivateKey)
 	dialer := &websocket.Dialer{
 		TLSClientConfig:  tlsCfg,
 		HandshakeTimeout: handshakeTimeout,
@@ -363,6 +408,13 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer, wsURL st
 		errCh <- c.readLoop(sessCtx, conn)
 	}()
 
+	// Host secret delivery capability reports for this connection (contract
+	// §5.3): 5 s after connecting, every 5 min, and after each delivery. Its
+	// failures never end the session, so it is not part of errCh.
+	if c.secretDelivery != nil {
+		go c.secretDelivery.RunReportLoop(sessCtx)
+	}
+
 	select {
 	case <-ctx.Done():
 		return cleanCtxErr(ctx.Err())
@@ -447,13 +499,23 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 
 		var msg serverMsg
 		if err := json.Unmarshal(data, &msg); err != nil {
-			log.Printf("ws: ignoring malformed server message: %v", err)
+			if sensitiveFrame(data) {
+				// A JSON error can quote part of the input, and a secret
+				// delivery frame's input is sealed material or a payload.
+				log.Printf("ws: ignoring malformed host secret delivery frame")
+			} else {
+				log.Printf("ws: ignoring malformed server message: %v", err)
+			}
 			continue
 		}
 
 		switch msg.Type {
 		case "capabilities_update":
 			c.handleCapabilitiesUpdate(msg.Capabilities)
+		case secretdelivery.FrameSecretDelivery:
+			c.handleSecretDelivery(msg)
+		case secretdelivery.FrameSecretMaterial, secretdelivery.FrameSecretMaterialRefused:
+			c.handleSecretMaterial(msg)
 		case "probes_update":
 			c.handleProbesUpdate(msg.Probes)
 		case "revoke":
@@ -489,7 +551,16 @@ func (c *Client) handleCapabilitiesUpdate(caps []string) {
 		}
 		allowed = append(allowed, cap)
 	}
+	wasGranted := c.capabilityGranted(secretdelivery.CapabilitySecretDeliver)
+	c.capsMu.Lock()
 	c.cfg.Capabilities = allowed
+	c.capsMu.Unlock()
+	// The capability report carries capability_granted_locally, and the
+	// platform refuses deliveries while it is false, so a change is reported
+	// as soon as the report spacing allows (contract §4.3, §5.9).
+	if c.secretDelivery != nil && wasGranted != hasCapability(allowed, secretdelivery.CapabilitySecretDeliver) {
+		c.secretDelivery.KickReport()
+	}
 	if err := c.persistConfig(); err != nil {
 		log.Printf("ws: failed to persist updated capabilities: %v", err)
 		return
@@ -531,10 +602,27 @@ func (c *Client) handleProbesUpdate(items []probe.ProbeDefinition) {
 func (c *Client) handleRevoke(reason string) {
 	log.Printf("ws: revoke received (reason=%q) — removing local state", reason)
 
-	if err := os.RemoveAll(config.DataDir()); err != nil {
+	// Host secret delivery first (contract §5.3, §5.10): stop running
+	// deliveries and, when secret:deliver is granted and the host's policy is
+	// usable with cleanup_on_revoke true, remove every delivered file and
+	// variable (budget 30 s). It must run BEFORE the wipe below, which deletes
+	// the manifest that proves what this agent delivered.
+	if c.secretDelivery != nil {
+		c.secretDelivery.Revoke(context.Background())
+	}
+
+	removeAll := c.removeDataDir
+	if removeAll == nil {
+		removeAll = os.RemoveAll
+	}
+	if err := removeAll(config.DataDir()); err != nil {
 		log.Printf("ws: failed to remove data dir %q: %v", config.DataDir(), err)
 	}
 
+	if c.stopService != nil {
+		c.stopService()
+		return
+	}
 	// Best-effort stop of the systemd service. If systemctl is missing
 	// (e.g. running in a container), we ignore the error — the process will terminate anyway.
 	if path, err := exec.LookPath("systemctl"); err == nil {
@@ -1187,23 +1275,20 @@ func (c *Client) RunDueProbes(ctx context.Context) {
 
 // sendResult marshals and writes a result-shaped message to the gateway
 // over the current connection, mutex-guarded the same way every other
-// outbound write in this file already is (c.mu around conn.WriteJSON).
-// Used only by the three capability-gated Send*Result methods above —
+// outbound write in this file already is (c.mu around conn.WriteJSON, via
+// writeFrame — which host secret delivery uses directly, because it must
+// not log a write error next to its frames).
+// Used only by the capability-gated Send*Result methods above —
 // deliberately not merged with sendExecResult/sendRunbookDenied above
 // (both predate this addition and are not part of this change's scope) to
 // avoid touching their own already-tested call paths.
 func (c *Client) sendResult(logLabel string, msg interface{}) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.conn == nil {
+	err := c.writeFrame(msg)
+	switch {
+	case err == nil:
+	case errors.Is(err, errNotConnected):
 		log.Printf("ws: %s: connection closed, result dropped", logLabel)
-		return
-	}
-	if err := c.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
-		log.Printf("ws: %s: set write deadline: %v", logLabel, err)
-		return
-	}
-	if err := c.conn.WriteJSON(msg); err != nil {
+	default:
 		log.Printf("ws: %s: send failed: %v", logLabel, err)
 	}
 }
