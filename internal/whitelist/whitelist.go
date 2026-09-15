@@ -84,9 +84,10 @@ var AllowedCommands = map[string]bool{
 	// which is why only an admin of the host's organisation can grant it.
 	// The grant alone does nothing: the local policy must say enabled: true,
 	// and the backend releases a value only to a host an admin of its
-	// organisation explicitly trusted. Security-reviewed 2026-09-14 (host
-	// secret delivery contract v2, revised against three independent
-	// critiques). "fs:write" stays banned below.
+	// organisation explicitly trusted. The host secret delivery contract v2
+	// was design-reviewed on 2026-09-14 (revised against three independent
+	// critiques); this implementation has not been security-reviewed yet, so
+	// do not read this entry as a sign-off. "fs:write" stays banned below.
 	"secret:deliver": true,
 
 	// Explicit denials (listed for documentation — the deny is implicit for
