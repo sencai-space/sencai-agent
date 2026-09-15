@@ -159,6 +159,36 @@ func asOpError(err error) *opError {
 	return refusal(CodeFSError, "unexpected filesystem error ("+errnoName(err)+")")
 }
 
+// missingDirError is what a walk without creating returns for a missing
+// component: errors.Is matches it as errNotExist, and it says which component
+// was missing.
+type missingDirError struct {
+	index int
+	rel   string
+}
+
+func (e *missingDirError) Error() string { return e.rel + " " + errNotExist.Error() }
+func (e *missingDirError) Unwrap() error { return errNotExist }
+
+// valueFreeWalkError classifies the error of a walk that a value-free gate ran
+// without creating anything, before an apply that will create: nil when the
+// walk stopped at a directory the apply itself creates (w.createFrom or
+// below), otherwise the refusal the apply would end with — so that it is
+// answered before any material is requested, not after the value was released.
+func valueFreeWalkError(w dirWalk, err error) *opError {
+	var missing *missingDirError
+	if errors.As(err, &missing) {
+		if missing.index >= w.createFrom {
+			return nil
+		}
+		return refusal(CodeFSError, missing.rel+" does not exist (ENOENT)")
+	}
+	if errors.Is(err, errNotExist) {
+		return nil
+	}
+	return asOpError(err)
+}
+
 func (f *hostFS) openRoot() (int, error) {
 	fd, err := unix.Open(f.root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -226,7 +256,8 @@ func classifyOpenError(dirfd int, name string, openErr error) error {
 }
 
 // openDirs walks w and returns an fd of its last directory; the caller closes
-// it. With create false a missing component is errNotExist (unwrapped); with
+// it. With create false a missing component is a *missingDirError (which
+// errors.Is matches as errNotExist); with
 // create true components from createFrom on are created with w.mode and
 // trustedUID:trustedGID, and an earlier missing component is fs_error.
 func (f *hostFS) openDirs(w dirWalk, create bool) (int, error) {
@@ -263,7 +294,7 @@ func (f *hostFS) openDirs(w dirWalk, create bool) (int, error) {
 				if create {
 					return -1, refusal(CodeFSError, rel+" does not exist (ENOENT)")
 				}
-				return -1, errNotExist
+				return -1, &missingDirError{index: i, rel: rel}
 			default:
 				return -1, fsFailure("opening "+rel, err)
 			}

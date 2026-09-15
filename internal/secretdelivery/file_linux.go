@@ -106,8 +106,10 @@ func inspectTargetFile(dirfd int, name, targetPath string, e *ManifestEntry) (ex
 }
 
 // fileGates is the value-free part of a file apply: plan, then a walk that
-// creates nothing. A directory that does not exist yet is not a refusal — the
-// apply creates it.
+// creates nothing. A missing directory the apply creates (the prefix's last
+// component or anything below it) is not a refusal; a missing directory above
+// the prefix is, because the apply would fail on it only after the value had
+// been released.
 func (h *Host) fileGates(pol Policy, m *Manifest, p HostApplyPayload) *opError {
 	plan, oerr := h.planFile(pol, p)
 	if oerr != nil {
@@ -115,11 +117,8 @@ func (h *Host) fileGates(pol Policy, m *Manifest, p HostApplyPayload) *opError {
 	}
 	w, name := fileWalkFor(plan.prefix, p.Path)
 	dirfd, err := h.fs.openDirs(w, false)
-	if errors.Is(err, errNotExist) {
-		return nil
-	}
 	if err != nil {
-		return asOpError(err)
+		return valueFreeWalkError(w, err)
 	}
 	defer unix.Close(dirfd)
 	_, _, oerr = inspectTargetFile(dirfd, name, p.Path, m.Entries[p.SecretInjectionID])

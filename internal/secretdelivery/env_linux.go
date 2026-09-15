@@ -164,27 +164,31 @@ func (h *Host) envGates(pol Policy, m *Manifest, p HostApplyPayload) *opError {
 			return refusal(CodeRefusedNotOwned, p.Name+" for "+p.Unit+" is delivered by another injection on this host; it was left untouched")
 		}
 	}
-	envfd, err := h.fs.openDirs(envDirWalk(), false)
-	switch {
-	case err == nil:
+	envWalk := envDirWalk()
+	envfd, err := h.fs.openDirs(envWalk, false)
+	if err != nil {
+		if oerr := valueFreeWalkError(envWalk, err); oerr != nil {
+			return oerr
+		}
+	} else {
 		_, oerr := h.inspectEnvFile(envfd, p.Unit, m, ids)
 		unix.Close(envfd)
 		if oerr != nil {
 			return oerr
 		}
-	case !errors.Is(err, errNotExist):
-		return asOpError(err)
 	}
-	dropfd, err := h.fs.openDirs(dropInDirWalk(p.Unit), false)
-	switch {
-	case err == nil:
+	dropWalk := dropInDirWalk(p.Unit)
+	dropfd, err := h.fs.openDirs(dropWalk, false)
+	if err != nil {
+		if oerr := valueFreeWalkError(dropWalk, err); oerr != nil {
+			return oerr
+		}
+	} else {
 		_, oerr := inspectDropIn(dropfd, p.Unit, m, ids)
 		unix.Close(dropfd)
 		if oerr != nil {
 			return oerr
 		}
-	case !errors.Is(err, errNotExist):
-		return asOpError(err)
 	}
 	return nil
 }

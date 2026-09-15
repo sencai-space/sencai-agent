@@ -432,10 +432,25 @@ func TestFileApplyPathGates(t *testing.T) {
 	t.Run("the prefix's parent must exist", func(t *testing.T) {
 		th := newTestHost(t)
 		th.snap.Policy.FilePathPrefixes = []string{"/srv/app/"}
-		out := th.deliver(t, fileApply(hsdInjA, "/srv/app/key", 1, 1), "gate-value-one")
+		p := fileApply(hsdInjA, "/srv/app/key", 1, 1)
+		// Refused before any material is requested: the apply creates only the
+		// prefix's last component and what lies below it, so a missing /srv
+		// would otherwise fail only after the value had been released.
+		out, done := th.PrepareApply(th.snap, p)
+		if !done {
+			t.Fatal("a missing directory above the prefix was not refused before material")
+		}
 		wantCode(t, out, CodeFSError)
 		if out.Message != "fs_error: /srv does not exist (ENOENT)" {
 			t.Errorf("message %q", out.Message)
+		}
+		wantCode(t, th.Apply(context.Background(), th.snap, p, []byte("gate-value-one")), CodeFSError)
+		mustNotExist(t, th.p("/srv"))
+
+		// A missing prefix and directories below it are the apply's to create.
+		th.snap.Policy.FilePathPrefixes = []string{DefaultFilePathPrefix}
+		if _, done := th.PrepareApply(th.snap, fileApply(hsdInjA, "/run/sencai-secrets/new/dir/key", 1, 1)); done {
+			t.Error("a missing prefix was refused before the apply could create it")
 		}
 	})
 	t.Run("the longest prefix decides which directories are checked", func(t *testing.T) {
