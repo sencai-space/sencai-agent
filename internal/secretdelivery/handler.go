@@ -3,6 +3,7 @@ package secretdelivery
 import (
 	"context"
 	"crypto"
+	"crypto/ecdh"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -487,13 +488,20 @@ func (h *Handler) fetchMaterial(ctx context.Context, commandID string, p HostApp
 			if !sleepCtx(ctx, h.timing.materialBackoff[attempt-2]) {
 				return nil, stoppedOutcome(ctx, "waiting to repeat the material request"), false
 			}
-		}
-		// An answer that arrived after the previous attempt gave up belongs
-		// to that attempt. It is dropped here; one arriving even later is
-		// still usable, because every attempt uses the same recipient key.
-		select {
-		case <-answers:
-		default:
+			// An answer that arrived after the previous attempt stopped
+			// waiting belongs to that attempt. Sealed material is used: every
+			// attempt uses the same recipient key, and asking again would only
+			// meet the platform's one-release-per-dispatch fence (409, so
+			// material_refused) although the value is already here. A late
+			// refusal is dropped and the request repeated.
+			select {
+			case a := <-answers:
+				if !a.Refused {
+					h.logf("secretdelivery: command %s: sealed material for attempt %d arrived after that attempt stopped waiting; it is used instead of asking again", commandID, attempt-1)
+					return h.openMaterial(recipient, commandID, binding, a)
+				}
+			default:
+			}
 		}
 
 		ts := h.now().Unix()
@@ -521,12 +529,7 @@ func (h *Handler) fetchMaterial(ctx context.Context, commandID string, p HostApp
 		case a := <-answers:
 			wait.Stop()
 			if !a.Refused {
-				value, err := OpenHostMaterial(recipient, h.agentID, commandID, binding, a.Material)
-				if err != nil {
-					h.logf("secretdelivery: command %s: sealed material could not be used", commandID)
-					return nil, outcome(CodeMaterialError, materialOpenText(err)), false
-				}
-				return value, Outcome{}, true
+				return h.openMaterial(recipient, commandID, binding, a)
 			}
 			timedOut, lastStatus = false, a.Status
 			switch {
@@ -546,6 +549,19 @@ func (h *Handler) fetchMaterial(ctx context.Context, commandID string, p HostApp
 		return nil, outcome(CodeMaterialError, "material request timed out"), false
 	}
 	return nil, outcome(CodeMaterialError, fmt.Sprintf("material could not be fetched (status %d)", lastStatus)), false
+}
+
+// openMaterial opens a sealed answer with the command's recipient key and an
+// AAD rebuilt from this agent's own view of the command. Unusable material is
+// material_error and is not retried. On success the caller owns the value and
+// must zero it.
+func (h *Handler) openMaterial(recipient *ecdh.PrivateKey, commandID string, binding MaterialBinding, a MaterialAnswer) ([]byte, Outcome, bool) {
+	value, err := OpenHostMaterial(recipient, h.agentID, commandID, binding, a.Material)
+	if err != nil {
+		h.logf("secretdelivery: command %s: sealed material could not be used", commandID)
+		return nil, outcome(CodeMaterialError, materialOpenText(err)), false
+	}
+	return value, Outcome{}, true
 }
 
 // materialOpenText maps an opening error to a result text. Every text is

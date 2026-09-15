@@ -696,6 +696,71 @@ func TestHandlerMaterialRetryMapping(t *testing.T) {
 	}
 }
 
+// TestHandlerKeepsASealedAnswerThatArrivesLate: the answer to an attempt
+// arrives after that attempt stopped waiting. Sealed material is still
+// openable — every attempt uses the same recipient key — so the handler uses
+// it instead of asking again: a second request would hit the platform's
+// one-release-per-dispatch fence and end as material_refused although the
+// value had already arrived. A late refusal is still dropped.
+func TestHandlerKeepsASealedAnswerThatArrivesLate(t *testing.T) {
+	deliverLater := func(gw *testGateway, a MaterialAnswer) {
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			gw.h.DeliverMaterial(a)
+		}()
+	}
+	fence := func(req MaterialRequestFrame) (MaterialAnswer, bool) {
+		return MaterialAnswer{CommandID: req.CommandID, Refused: true, Status: 409}, true
+	}
+
+	t.Run("late sealed material is used", func(t *testing.T) {
+		host := &fakeDeliverer{}
+		h, gw, _ := newTestHandler(t, host, usablePolicy())
+		h.timing.materialWait = 100 * time.Millisecond
+		h.timing.materialBackoff = []time.Duration{400 * time.Millisecond, 400 * time.Millisecond}
+		gw.answer = func(n int, req MaterialRequestFrame) (MaterialAnswer, bool) {
+			if n == 1 {
+				if late, ok := gw.sealedAnswer(n, req); ok {
+					deliverLater(gw, late)
+				}
+				return MaterialAnswer{}, false
+			}
+			return fence(req)
+		}
+		value := []byte("sencai-late-answer-canary")
+		gw.dispatch(hdCmd(1), CommandTypeApply, hdFileApply(hdInj(1), hdPath, 1, 1), value)
+		wantResultCode(t, gw.waitResult(t, hdCmd(1)), CodeAppliedCreated)
+		if n := len(gw.requestsFor(hdCmd(1))); n != 1 {
+			t.Errorf("%d material requests, want 1: the late answer was thrown away", n)
+		}
+		host.mu.Lock()
+		got := string(host.values[hdInj(1)])
+		host.mu.Unlock()
+		if got != string(value) {
+			t.Error("Apply did not receive the value from the late answer")
+		}
+	})
+
+	t.Run("a late refusal is dropped and the request repeated", func(t *testing.T) {
+		host := &fakeDeliverer{}
+		h, gw, _ := newTestHandler(t, host, usablePolicy())
+		h.timing.materialWait = 100 * time.Millisecond
+		h.timing.materialBackoff = []time.Duration{400 * time.Millisecond, 400 * time.Millisecond}
+		gw.answer = func(n int, req MaterialRequestFrame) (MaterialAnswer, bool) {
+			if n == 1 {
+				deliverLater(gw, MaterialAnswer{CommandID: req.CommandID, Refused: true, Status: 503})
+				return MaterialAnswer{}, false
+			}
+			return gw.sealedAnswer(n, req)
+		}
+		gw.dispatch(hdCmd(1), CommandTypeApply, hdFileApply(hdInj(1), hdPath, 1, 1), []byte("v"))
+		wantResultCode(t, gw.waitResult(t, hdCmd(1)), CodeAppliedCreated)
+		if n := len(gw.requestsFor(hdCmd(1))); n != 2 {
+			t.Errorf("%d material requests, want 2", n)
+		}
+	})
+}
+
 func TestHandlerRefusesMaterialThatIsNotForThisCommand(t *testing.T) {
 	p := hdFileApply(hdInj(1), hdPath, 3, 7)
 	right := MaterialBinding{InjectionID: p.SecretInjectionID, Target: p.Target(), ValueVersion: 3, Generation: 7}
