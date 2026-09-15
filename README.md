@@ -428,7 +428,7 @@ reading its data, and fetches each value sealed to a per-command X25519 key
 
 ## Build from source
 
-Go 1.22+ (`go.mod` declares `go 1.22.0`, toolchain `go1.22.12`):
+Go 1.25+ (`go.mod` declares `go 1.25.0`, no separate `toolchain` directive):
 
 ```bash
 # host-fleet agent (repo root package)
@@ -448,7 +448,7 @@ Go is not installed on the development machine — use `./scripts/go-docker.sh`,
 or directly:
 
 ```bash
-docker run --rm -v "$PWD":/app -w /app golang:1.22-alpine \
+docker run --rm -v "$PWD":/app -w /app golang:1.25-alpine \
   sh -c "go build ./... && go vet ./... && go test ./..."
 ```
 
