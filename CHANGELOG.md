@@ -8,6 +8,67 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed — review findings on host secret delivery (2026-09-15)
+
+A code review of the three agent stages (2026-09-14) found two medium and three
+low problems. A cross-review with agent-gateway found one more. Each problem in
+the code was reproduced with a failing test against the unchanged code before it
+was fixed. The sixth finding was a misleading comment, which no test can
+reproduce.
+Host secret delivery has still not run against a real agent-gateway,
+sencai-backend or systemd host, and has not been security-reviewed.
+
+- **A forged `secret_delivery.delete` could remove a delivered value and block
+  the injection's later deliveries.** Nothing proves that a command came from
+  sencai-backend: whoever holds agent-gateway's service secret can make it push
+  one. A delete at generation 4294967295 removed the file. It also left a
+  tombstone that turned every later delivery into `superseded_noop`, which the
+  platform settles as injected. The real fix needs the backend to confirm a
+  command before the host acts on it, which is a contract change. The agent now
+  narrows the problem:
+  - a delete more than 1024 generations ahead of the generation recorded for
+    the injection is refused with `refused_invalid_payload` and changes nothing;
+  - a tombstone is recorded at most one generation above the recorded one, and
+    not at all for an injection this host never recorded, so an accepted forged
+    removal no longer blocks the next delivery;
+  - `already_current` needs the recorded restart policy and stays within the
+    same 1024 bound; otherwise the apply fetches material;
+  - a removal's try-restart follows the policy the delivery recorded, not the
+    one in the delete command.
+
+  Still open: a forged delete within the bound still removes a delivered value.
+  A forged apply within the bound can still raise the recorded generation, so
+  that the platform's next command for that injection ends as
+  `superseded_noop`. For a removal, that is a completed result while the value
+  stays on the host.
+- **Removing a unit's last variable was confirmed after its env file had been
+  replaced locally.** systemd kept loading that file. The agent answered
+  `not_owned_left_untouched` (completed), left the Sencai drop-in in place and
+  ran no daemon-reload. Now:
+  - the agent removes the drop-in, reloads systemd, runs the restart step and
+    leaves the replaced file alone;
+  - it answers `refused_not_owned` and writes no tombstone, so the platform
+    keeps the removal unconfirmed until the file is gone;
+  - while other injections still use the unit, nothing changes and the answer
+    is the same failed code;
+  - revoke cleanup follows the same path.
+- **A sealed material answer that arrived after its attempt stopped waiting
+  was thrown away.** The retry then hit the platform's one-release-per-dispatch
+  fence, and the command ended `material_refused` although the value had
+  arrived and been audited as released. A late sealed answer is now opened and
+  used; only a late refusal is dropped.
+- **A file delivery requested material even when a directory above the prefix
+  was missing.** It failed with `fs_error` only after the value had been
+  released. `PrepareApply` now refuses when the first missing directory lies
+  above what the apply may create. It uses the same text as before.
+- **The minimum spacing between capability reports is now 65 s instead of
+  60 s.** agent-gateway drops a report that its read loop reaches less than
+  60 s after the previous one, and that loop can be held up. Reports written
+  exactly 60 s apart could therefore be dropped, and the host's state could
+  reach the platform up to 5 minutes late.
+- The `secret:deliver` whitelist comment no longer says "Security-reviewed".
+  The contract was design-reviewed; this code has not been security-reviewed.
+
 ### Added — host secret delivery wired to the WebSocket: commands, material, results, report, revoke cleanup (2026-09-14)
 
 Third and last agent stage of host secret delivery (contract v2, §5.1, §5.3,

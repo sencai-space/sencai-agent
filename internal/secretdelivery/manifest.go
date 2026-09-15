@@ -46,7 +46,7 @@ import (
 //
 // Nothing proves that a secret_delivery frame was sent by sencai-backend:
 // agent-gateway relays it, and whoever holds the gateway's service secret can
-// make the gateway push one (review finding, 2026-09-15). The proof of
+// make the gateway push one (code review finding, 2026-09-14). The proof of
 // possession covers what the agent sends, not what it receives. An apply
 // cannot change a target without material, and the backend releases material
 // only for the injection's current command. Three decisions below act

@@ -851,7 +851,10 @@ the value and zeroes it), `Delete`, `ReportTargets`, `SystemdAvailable`,
   symlink, non-regular file or hardlinked file is refused; a recorded file whose
   dev/ino/ctime changed is replaced and the text says so. Owner `root` is 0 with
   no lookup (the image has no `/etc/passwd`); an all-digit owner is an id and is
-  never looked up as a name. Created directories are never removed.
+  never looked up as a name. Created directories are never removed. A directory
+  missing ABOVE the prefix's last component, which the apply never creates, is
+  refused by `PrepareApply` before any material is requested; it used to fail
+  only after the value had been released.
 - `envfile.go` / `env_linux.go` — §5.8, exact env file and drop-in bytes
   (golden tests). The env file is shared by every variable of a unit, so a
   rewrite moves `env_file_ino`/`dropin_ino` on **every** entry of that unit —
@@ -859,14 +862,37 @@ the value and zeroes it), `Delete`, `ReportTargets`, `SystemdAvailable`,
   drop-in goes **before** `daemon-reload` and the env file after it: the drop-in's
   `EnvironmentFile=` has no `-`, so a drop-in pointing at a missing file makes the
   unit fail to start. A removal's try-restart re-checks the CURRENT
-  `try_restart_units`. systemctl runs with a fixed two-variable environment; a
-  value never reaches its argv or env.
+  `try_restart_units` and follows the restart policy the delivery RECORDED, not
+  the one in the delete command (see the command-integrity note below).
+
+  Suppose the unit's env file was replaced locally (another inode). The agent
+  never reads, rewrites or removes that file:
+  - For the unit's last removal, the agent still removes the Sencai drop-in,
+    reloads systemd and runs the restart step, so the unit stops loading that
+    file. It answers `refused_not_owned` and writes no tombstone.
+  - While other injections still use the unit, nothing changes, and the answer is
+    the same.
+
+  The failed code is deliberate. The file may still hold the value, and a
+  completed code would let the platform confirm the removal and destroy the
+  stored value.
+
+  systemctl runs with a fixed two-variable environment; a value never reaches its
+  argv or env.
 - `manifest.go` / `manifeststore_linux.go` — §5.11, `/etc/sencai-agent/secret-deliveries.json`.
   Strictly parsed; anything this agent could not have written (symlink, not
   root-owned, group/world writable, bad JSON or entry) disables delivery and the
   file is never reset. Every update re-reads under one mutex and writes
   atomically; tombstones pruned at 30 days / 1000. `already_current` uses
-  `entry.generation ≤ payload.generation` (v2), raising the stored generation.
+  `entry.generation ≤ payload.generation` (v2) and raises the stored generation,
+  but only within 1024 generations and only with the recorded restart policy.
+  Otherwise the apply fetches material.
+
+  Two more rules narrow forged commands (see the note below):
+  - a delete more than 1024 generations ahead is refused with
+    `refused_invalid_payload`;
+  - a tombstone is recorded at most one generation above the recorded one, and
+    not at all for an injection this host never recorded.
   A local third state, `incomplete`, marks a target written by a command whose
   later step failed (daemon-reload, directory sync): it keeps ownership, is never
   `already_current` and is never reported, so the next delivery repeats every step.
@@ -920,6 +946,11 @@ Then the protocol that makes it run — `handler.go` and `report.go` in
   `alg`/`value_version`, or an AAD that does not authenticate (material for another
   host, command, target or generation) → `material_error`, no retry. A request
   frame that could not be written counts as status 0.
+
+  Sealed material that arrives after its attempt stopped waiting is opened and
+  used, instead of asking again. A second request would meet the platform's
+  one-release-per-dispatch fence and end `material_refused`. Only a late refusal
+  is dropped before the retry.
 - **Results.** `secret_delivery_result` with a `result` proof over
   `status "\n" message`. If the frame cannot be written it is tried twice more,
   2 s apart, then dropped: the backend offers a dispatched command again after
@@ -929,8 +960,15 @@ Then the protocol that makes it run — `handler.go` and `report.go` in
   targets/systemd/manifest state and `capability_granted_locally`; `config_error` is
   the policy's error, else the manifest's; every list is an array. A loop per
   connection sends it 5 s after connecting, every 5 min, after every command and
-  after `secret:deliver` flips in a `capabilities_update` — never twice within 60 s,
-  which is also the gateway's per-connection limit. ⚠️ The contract sizes a full
+  after `secret:deliver` flips in a `capabilities_update`, but never twice within
+  65 s.
+
+  Why 65 s: the gateway drops a report that its read loop reaches less than 60 s
+  after the previous one, and that loop can be held up. At exactly 60 s a report
+  could be dropped, and the host's state could reach the platform up to 5 min late.
+  The agent therefore keeps 5 s of margin.
+
+  ⚠️ The contract sizes a full
   report at about 50 KiB, but with every list at its maximum length (20 × 255-byte
   prefixes, 50 × 240-byte units in both unit lists) 500 targets make about 80 KiB.
   The builder therefore drops targets until the report fits 64 KiB, present ones
@@ -958,7 +996,8 @@ Tests:
   the Appendix A certificate and seals with the real construction. Covers the gate,
   payloads, the full status table, material bound to something else, budget,
   de-dup and redispatch, the 4-slot cap, per-unit serialisation, revoke, result
-  resend, no signer, panic, and the report's signature and cadence.
+  resend, no signer, panic, a late sealed answer, and the report's signature,
+  cadence and margin over the gateway's limit.
 - `report_test.go` — key set, precedence, bounds, the largest report.
 - `handler_linux_test.go` — the real writers on a temporary root, and a leak search
   over frames, logs, messages, the manifest and systemctl argv/env.
@@ -973,9 +1012,12 @@ What is **not** established: none of this has run against a real agent-gateway,
 sencai-backend or systemd host. Under the shipped unit (`ProtectSystem=full`,
 `ReadWritePaths=/etc/sencai-agent`), `/run` and `/var` stay writable; the default
 prefix, `/run/sencai-agent/env` and `/run/systemd/system` rely on that. This is
-reasoned from systemd's documented semantics, not measured on a host. The
-whitelist comment still carries the contract's design-review date; no security
-review of this agent code has happened.
+reasoned from systemd's documented semantics, not measured on a host.
+
+The code had a code review on 2026-09-14, and its findings were fixed on
+2026-09-15. It has not had a security review. The whitelist comment used to carry the contract's
+design-review date as if it were a security review; it now says that no security
+review has happened.
 
 ⚠️ **What the proof does not protect, stated here so nobody claims it
 later:** agent-gateway generates each agent's RSA key at enrolment and
@@ -983,6 +1025,38 @@ returns it in the `/enroll` response. The proof stops a gateway (or a leaked
 gateway service secret) compromised AFTER this agent enrolled from asking
 for material sealed to a key of its own; it does NOT stop a gateway that was
 compromised WHILE this agent enrolled, which can have kept the key.
+
+⚠️ **Nor does the proof protect the commands the agent receives.** It signs what
+the agent sends: material requests, results and reports. Nothing proves that a
+`secret_delivery` frame came from sencai-backend.
+
+agent-gateway checks only three things before it relays a command: its service
+secret, the organisation and the `secret:deliver` grant. It does not check the
+payload. A leaked `AGENT_GATEWAY_SERVICE_SECRET` can therefore push commands to
+any connected agent that has the grant. The 2026-09-14 code review showed this,
+and on 2026-09-15 a test reproduced it against the unchanged code.
+
+A forged apply cannot deliver a value, because the platform releases material only
+for its own current command. What the host does without material is narrowed:
+
+- a delete more than 1024 generations ahead of the recorded generation is refused
+  and changes nothing;
+- a tombstone is at most one generation above the recorded one, so an accepted
+  forged removal does not turn later deliveries into `superseded_noop`;
+- `already_current` needs the recorded restart policy and stays within the same
+  bound;
+- a removal restarts by the recorded policy, not the command's.
+
+What is still open:
+
+- a forged delete in sequence still removes a delivered value;
+- a forged apply in sequence can still raise the recorded generation, so that the
+  platform's next command for that injection ends as `superseded_noop`. For a
+  removal, that is a completed result while the value stays on the host.
+
+Closing this needs a contract change: the host confirms each command with the
+backend before acting on it, through a signed request like the material request.
+Until then, do not describe the proof as covering command integrity.
 
 ---
 

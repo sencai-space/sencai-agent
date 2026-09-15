@@ -71,6 +71,12 @@
 // compromised after this agent enrolled, not against one compromised while
 // it enrolled (the gateway generates the agent's key today; contract §0.1).
 //
+// Nor does anything prove that a command came from the platform. The proof
+// covers what the agent sends, not what it receives, so whoever holds the
+// gateway's service secret can make it push commands. "Commands nobody
+// confirmed" in manifest.go says what the host does about that and what stays
+// open.
+//
 // # Hygiene rules this package keeps
 //
 // No log line, error, result text or frame produced here contains a secret

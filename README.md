@@ -337,6 +337,19 @@ The signed request protects against a gateway compromised after this agent
 enrolled. It does not protect against one compromised while it enrolled: today the
 gateway generates the agent's private key.
 
+The signature also proves nothing about the commands the agent receives. Whoever
+holds the gateway's service secret can make it push a `secret_delivery` command.
+Such a command cannot deliver a value, because the platform releases a value only
+for its own current command. It can still remove a delivered value, or turn the
+platform's next command for that injection into a no-op. The agent narrows this:
+
+- it refuses a removal far out of sequence;
+- it restarts a unit only as the delivery recorded;
+- it does not let an accepted forged removal block later deliveries.
+
+Closing the gap needs the platform to confirm each command before the host acts on
+it, and that is not built yet.
+
 Details are in [`CLAUDE.md`](./CLAUDE.md).
 
 ---
