@@ -171,6 +171,12 @@ type handlerTiming struct {
 	reportMinGap    time.Duration
 }
 
+// defaultHandlerTiming is the production timing. reportMinGap is 65 s, not
+// the contract's 60 s (§5.3). agent-gateway drops a report that its read loop
+// reaches less than 60 s after the previous one on the connection, and a
+// synchronous send can hold that loop up. Reports written exactly 60 s apart
+// could therefore be dropped, and the host's state would reach the platform
+// up to 5 minutes late. 65 s still meets the contract's "at most one per 60 s".
 func defaultHandlerTiming() handlerTiming {
 	return handlerTiming{
 		budget:          DeliveryBudget,
@@ -180,7 +186,7 @@ func defaultHandlerTiming() handlerTiming {
 		revokeWait:      10 * time.Second,
 		reportInitial:   5 * time.Second,  // §5.3: once 5 s after each successful connect,
 		reportInterval:  5 * time.Minute,  // then every 5 min,
-		reportMinGap:    60 * time.Second, // and never more often than once per 60 s
+		reportMinGap:    65 * time.Second, // and never more often than once per 65 s
 	}
 }
 
@@ -645,7 +651,8 @@ func (h *Handler) sendResult(commandID string, out Outcome) {
 }
 
 // KickReport asks the report loop to send a capability report as soon as the
-// 60 s spacing allows. Kicks within that spacing collapse into one report.
+// report spacing (reportMinGap, 65 s) allows. Kicks within that spacing
+// collapse into one report.
 func (h *Handler) KickReport() {
 	select {
 	case h.reportKick <- struct{}{}:
@@ -677,8 +684,9 @@ func (h *Handler) SendReport() error {
 
 // RunReportLoop sends capability reports for one connection until ctx ends:
 // once reportInitial after the connection came up, then every reportInterval,
-// and after every KickReport — never two within reportMinGap, which is also
-// the gateway's own limit per connection (§4.3). Run one per connection.
+// and after every KickReport — never two within reportMinGap. That leaves a
+// margin over the gateway's own limit of one report per 60 s per connection
+// (§4.3). Run one per connection.
 func (h *Handler) RunReportLoop(ctx context.Context) {
 	var lastSent time.Time
 	nextPeriodic := h.now().Add(h.timing.reportInitial)

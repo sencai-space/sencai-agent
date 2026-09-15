@@ -1207,6 +1207,20 @@ func TestReportLoopCadence(t *testing.T) {
 	}
 }
 
+// TestDefaultReportGapLeavesAMarginOverTheGateway: agent-gateway drops a
+// report that its read loop reaches less than 60 s after the previous one on
+// the same connection. It measures when the loop reaches each frame, and the
+// loop can be held up for seconds (a synchronous send), so two reports written
+// exactly 60 s apart can arrive less than 60 s apart and the second is lost —
+// the platform then sees the host's state up to 5 minutes late. The agent keeps
+// 5 s of margin.
+func TestDefaultReportGapLeavesAMarginOverTheGateway(t *testing.T) {
+	const gatewayReportRelayInterval = 60 * time.Second
+	if gap := defaultHandlerTiming().reportMinGap; gap < gatewayReportRelayInterval+5*time.Second {
+		t.Errorf("reportMinGap = %s, want at least %s", gap, gatewayReportRelayInterval+5*time.Second)
+	}
+}
+
 func TestHandlerKicksAReportAfterACommand(t *testing.T) {
 	host := &fakeDeliverer{}
 	h, gw, granted := newTestHandler(t, host, usablePolicy())
