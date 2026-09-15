@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -497,8 +498,42 @@ func TestFileDelete(t *testing.T) {
 	t.Run("nothing recorded", func(t *testing.T) {
 		th := newTestHost(t)
 		wantCode(t, th.remove(t, fileDelete(hsdInjA, hsdFilePath, 5)), CodeAlreadyAbsent)
-		if e := th.entry(t, hsdInjA); e == nil || e.State != EntryDeleted || e.Generation != 5 {
-			t.Errorf("tombstone = %+v", e)
+		if e := th.entry(t, hsdInjA); e != nil {
+			t.Errorf("a removal of an injection this host never recorded left an entry: %+v", e)
+		}
+	})
+	t.Run("a removal far ahead of the recorded generation changes nothing", func(t *testing.T) {
+		th := newTestHost(t)
+		wantCode(t, th.deliver(t, fileApply(hsdInjA, hsdFilePath, 1, 1), "v"), CodeAppliedCreated)
+		out := th.remove(t, fileDelete(hsdInjA, hsdFilePath, math.MaxUint32))
+		wantCode(t, out, CodeRefusedInvalidPayload)
+		if out.Status() != StatusFailed {
+			t.Errorf("status %s", out.Status())
+		}
+		if out.Message != "refused_invalid_payload: generation 4294967295 is more than 1024 ahead of generation 1, the newest this host recorded for this injection; the host does not remove a value for a command that far out of sequence, so nothing was changed" {
+			t.Errorf("message %q", out.Message)
+		}
+		mustExist(t, th.p(hsdFilePath))
+		if e := th.entry(t, hsdInjA); e == nil || e.State != EntryApplied || e.Generation != 1 {
+			t.Errorf("entry = %+v, want it unchanged", e)
+		}
+		// 1024 ahead is still in sequence.
+		wantCode(t, th.remove(t, fileDelete(hsdInjA, hsdFilePath, 1025)), CodeDeleted)
+		mustNotExist(t, th.p(hsdFilePath))
+	})
+	t.Run("an accepted removal ahead of the recorded generation blocks no later delivery", func(t *testing.T) {
+		th := newTestHost(t)
+		wantCode(t, th.deliver(t, fileApply(hsdInjA, hsdFilePath, 1, 1), "v"), CodeAppliedCreated)
+		wantCode(t, th.remove(t, fileDelete(hsdInjA, hsdFilePath, 1000)), CodeDeleted)
+		if e := th.entry(t, hsdInjA); e == nil || e.State != EntryDeleted || e.Generation != 2 {
+			t.Errorf("tombstone = %+v, want generation 2, one above what this host recorded", e)
+		}
+		// A removal the platform never sent leaves the platform's generation
+		// where it was, so its next delivery is generation 2. It must be
+		// written, not end as superseded_noop.
+		wantCode(t, th.deliver(t, fileApply(hsdInjA, hsdFilePath, 2, 2), "v2"), CodeAppliedCreated)
+		if got := readFileT(t, th.p(hsdFilePath)); got != "v2" {
+			t.Errorf("content = %q", got)
 		}
 	})
 	t.Run("the recorded file is removed and its directories stay", func(t *testing.T) {
@@ -565,8 +600,8 @@ func TestFileDelete(t *testing.T) {
 	t.Run("a stale apply after the delete is a no-op", func(t *testing.T) {
 		th := newTestHost(t)
 		wantCode(t, th.deliver(t, fileApply(hsdInjA, hsdFilePath, 1, 1), "v"), CodeAppliedCreated)
-		wantCode(t, th.remove(t, fileDelete(hsdInjA, hsdFilePath, 3)), CodeDeleted)
-		wantCode(t, th.deliver(t, fileApply(hsdInjA, hsdFilePath, 1, 2), "v"), CodeSupersededNoop)
+		wantCode(t, th.remove(t, fileDelete(hsdInjA, hsdFilePath, 2)), CodeDeleted)
+		wantCode(t, th.deliver(t, fileApply(hsdInjA, hsdFilePath, 1, 1), "v"), CodeSupersededNoop)
 		mustNotExist(t, th.p(hsdFilePath))
 	})
 	t.Run("recorded for a different target", func(t *testing.T) {
@@ -619,6 +654,26 @@ func TestFileAlreadyCurrentAndSuperseded(t *testing.T) {
 		t.Error("a missing target was treated as current")
 	}
 	wantCode(t, th.Apply(context.Background(), th.snap, fileApply(hsdInjA, hsdFilePath, 3, 10), []byte("v")), CodeAppliedCreated)
+}
+
+// TestFileAlreadyCurrentIsNotTakenForAFarGenerationJump: an apply more than
+// 1024 generations ahead of what this host recorded fetches material instead
+// of raising the recorded generation on its word; the platform releases
+// material only for its current command.
+func TestFileAlreadyCurrentIsNotTakenForAFarGenerationJump(t *testing.T) {
+	th := newTestHost(t)
+	wantCode(t, th.deliver(t, fileApply(hsdInjA, hsdFilePath, 3, 7), "v"), CodeAppliedCreated)
+	if _, done := th.PrepareApply(th.snap, fileApply(hsdInjA, hsdFilePath, 3, 7+1025)); done {
+		t.Fatal("an apply 1025 generations ahead was answered without fetching material")
+	}
+	if e := th.entry(t, hsdInjA); e.Generation != 7 {
+		t.Errorf("generation %d, want 7", e.Generation)
+	}
+	out, done := th.PrepareApply(th.snap, fileApply(hsdInjA, hsdFilePath, 3, 7+1024))
+	if !done {
+		t.Fatal("an apply 1024 generations ahead fetched material")
+	}
+	wantCode(t, out, CodeAlreadyCurrent)
 }
 
 func TestFileReportStates(t *testing.T) {

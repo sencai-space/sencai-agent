@@ -3,6 +3,7 @@ package secretdelivery
 import (
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -138,8 +139,17 @@ func TestDecideApplyTable(t *testing.T) {
 		{"applied, other value version", file(EntryApplied, 5, 2, path), payload, applyProceed},
 		{"incomplete, same value version", file(entryIncomplete, 5, 3, path), payload, applyProceed},
 		{"applied for another path", file(EntryApplied, 5, 3, "/run/sencai-secrets/other"), payload, applyTargetMismatch},
-		{"applied for another variable of the unit", &ManifestEntry{Method: MethodEnvVar, State: EntryApplied, Generation: 5, ValueVersion: 3, Unit: "app.service", Name: "B"}, envPayload, applyTargetMismatch},
-		{"applied env entry, same target", &ManifestEntry{Method: MethodEnvVar, State: EntryApplied, Generation: 5, ValueVersion: 3, Unit: "app.service", Name: "A"}, envPayload, applyMaybeCurrent},
+		{"applied for another variable of the unit", &ManifestEntry{Method: MethodEnvVar, State: EntryApplied, Generation: 5, ValueVersion: 3, Unit: "app.service", Name: "B", Restart: "none"}, envPayload, applyTargetMismatch},
+		{"applied env entry, same target", &ManifestEntry{Method: MethodEnvVar, State: EntryApplied, Generation: 5, ValueVersion: 3, Unit: "app.service", Name: "A", Restart: "none"}, envPayload, applyMaybeCurrent},
+		// Only a delivery that fetched material may set the recorded restart
+		// policy, because a removal restarts by it.
+		{"applied env entry, other restart policy", &ManifestEntry{Method: MethodEnvVar, State: EntryApplied, Generation: 5, ValueVersion: 3, Unit: "app.service", Name: "A", Restart: "try-restart"}, envPayload, applyProceed},
+		// A generation jump beyond maxGenerationStep is not taken at its word:
+		// the apply fetches material, which the platform releases only for its
+		// current command.
+		{"applied, same value version, exactly maxGenerationStep ahead", file(EntryApplied, 7, 3, path), withGeneration(payload, 7+maxGenerationStep), applyMaybeCurrent},
+		{"applied, same value version, more than maxGenerationStep ahead", file(EntryApplied, 7, 3, path), withGeneration(payload, 7+maxGenerationStep+1), applyProceed},
+		{"applied, same value version, far ahead at the largest generation", file(EntryApplied, 1, 3, path), withGeneration(payload, math.MaxUint32), applyProceed},
 	}
 	for _, c := range cases {
 		if got := decideApply(c.entry, c.p); got != c.want {
@@ -151,24 +161,44 @@ func TestDecideApplyTable(t *testing.T) {
 func TestDecideDeleteTable(t *testing.T) {
 	const path = "/run/sencai-secrets/app/db-password"
 	payload := HostDeletePayload{V: 1, SecretInjectionID: docID(1), Method: MethodFile, Path: path, Generation: 7}
+	applied := func(gen uint32) *ManifestEntry {
+		return &ManifestEntry{Method: MethodFile, State: EntryApplied, Generation: gen, ValueVersion: 1, Path: path}
+	}
 	cases := []struct {
 		name  string
 		entry *ManifestEntry
+		gen   uint32 // 0: the payload's 7
 		want  deleteDecision
 	}{
-		{"nothing recorded", nil, deleteAlreadyAbsent},
-		{"applied with a higher generation", &ManifestEntry{Method: MethodFile, State: EntryApplied, Generation: 8, ValueVersion: 1, Path: path}, deleteSuperseded},
-		{"tombstone with the same generation", &ManifestEntry{Method: MethodFile, State: EntryDeleted, Generation: 7}, deleteAlreadyAbsent},
-		{"tombstone with a lower generation", &ManifestEntry{Method: MethodFile, State: EntryDeleted, Generation: 3}, deleteAlreadyAbsent},
-		{"applied for this target", &ManifestEntry{Method: MethodFile, State: EntryApplied, Generation: 7, ValueVersion: 1, Path: path}, deleteProceed},
-		{"incomplete for this target", &ManifestEntry{Method: MethodFile, State: entryIncomplete, Generation: 2, ValueVersion: 1, Path: path}, deleteProceed},
-		{"applied for another target", &ManifestEntry{Method: MethodFile, State: EntryApplied, Generation: 2, ValueVersion: 1, Path: "/run/sencai-secrets/x"}, deleteTargetMismatch},
+		{"nothing recorded", nil, 0, deleteAlreadyAbsent},
+		{"nothing recorded, far ahead", nil, math.MaxUint32, deleteAlreadyAbsent},
+		{"applied with a higher generation", applied(8), 0, deleteSuperseded},
+		{"tombstone with the same generation", &ManifestEntry{Method: MethodFile, State: EntryDeleted, Generation: 7}, 0, deleteAlreadyAbsent},
+		{"tombstone with a lower generation", &ManifestEntry{Method: MethodFile, State: EntryDeleted, Generation: 3}, 0, deleteAlreadyAbsent},
+		{"tombstone far behind", &ManifestEntry{Method: MethodFile, State: EntryDeleted, Generation: 3}, math.MaxUint32, deleteAlreadyAbsent},
+		{"applied for this target", applied(7), 0, deleteProceed},
+		{"incomplete for this target", &ManifestEntry{Method: MethodFile, State: entryIncomplete, Generation: 2, ValueVersion: 1, Path: path}, 0, deleteProceed},
+		{"applied for another target", &ManifestEntry{Method: MethodFile, State: EntryApplied, Generation: 2, ValueVersion: 1, Path: "/run/sencai-secrets/x"}, 0, deleteTargetMismatch},
+		{"applied for another target, far ahead", &ManifestEntry{Method: MethodFile, State: EntryApplied, Generation: 2, ValueVersion: 1, Path: "/run/sencai-secrets/x"}, math.MaxUint32, deleteTargetMismatch},
+		{"applied, exactly maxGenerationStep ahead", applied(1), 1 + maxGenerationStep, deleteProceed},
+		{"applied, more than maxGenerationStep ahead", applied(1), 1 + maxGenerationStep + 1, deleteGenerationTooFar},
+		{"applied, far ahead at the largest generation", applied(1), math.MaxUint32, deleteGenerationTooFar},
+		{"incomplete, more than maxGenerationStep ahead", &ManifestEntry{Method: MethodFile, State: entryIncomplete, Generation: 2, ValueVersion: 1, Path: path}, 2 + maxGenerationStep + 1, deleteGenerationTooFar},
 	}
 	for _, c := range cases {
-		if got := decideDelete(c.entry, payload); got != c.want {
+		p := payload
+		if c.gen != 0 {
+			p.Generation = c.gen
+		}
+		if got := decideDelete(c.entry, p); got != c.want {
 			t.Errorf("%s: decideDelete = %d, want %d", c.name, got, c.want)
 		}
 	}
+}
+
+func withGeneration(p HostApplyPayload, gen uint32) HostApplyPayload {
+	p.Generation = gen
+	return p
 }
 
 func TestPruneTombstones(t *testing.T) {
@@ -214,5 +244,38 @@ func TestTombstoneNeverLowersAGeneration(t *testing.T) {
 	m.tombstone(docID(1), MethodFile, 4, now)
 	if e := m.Entries[docID(1)]; e.State != EntryDeleted || e.Generation != 9 || e.Path != "" {
 		t.Errorf("tombstone = %+v", e)
+	}
+}
+
+// TestTombstoneIsAtMostOneAboveTheRecordedGeneration: a removal nobody
+// confirmed must not leave a tombstone that turns the platform's next
+// deliveries of the injection into superseded_noop.
+func TestTombstoneIsAtMostOneAboveTheRecordedGeneration(t *testing.T) {
+	now := time.Date(2026, 9, 14, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name     string
+		recorded uint32
+		removal  uint32
+		want     uint32
+	}{
+		{"the next generation", 7, 8, 8},
+		{"a few commands this host never recorded", 7, 12, 8},
+		{"the largest generation", 7, math.MaxUint32, 8},
+		{"a lower generation keeps the recorded one", 7, 3, 7},
+		{"recorded at the largest generation", math.MaxUint32, math.MaxUint32, math.MaxUint32},
+	}
+	for _, c := range cases {
+		m := newManifest()
+		m.Entries[docID(1)] = &ManifestEntry{Method: MethodFile, State: EntryApplied, Generation: c.recorded, ValueVersion: 1, Path: "/run/sencai-secrets/a"}
+		m.tombstone(docID(1), MethodFile, c.removal, now)
+		if e := m.Entries[docID(1)]; e.State != EntryDeleted || e.Generation != c.want {
+			t.Errorf("%s: tombstone = %+v, want generation %d", c.name, e, c.want)
+		}
+	}
+
+	m := newManifest()
+	m.tombstone(docID(2), MethodFile, math.MaxUint32, now)
+	if e, ok := m.Entries[docID(2)]; ok {
+		t.Errorf("a removal of an injection this host never recorded left an entry: %+v", e)
 	}
 }

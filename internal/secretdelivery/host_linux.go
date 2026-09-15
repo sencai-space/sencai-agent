@@ -199,10 +199,9 @@ func (h *Host) markAlreadyCurrent(p HostApplyPayload, held ...[]byte) (Outcome, 
 		if decideApply(e, p) != applyMaybeCurrent {
 			return errManifestChanged
 		}
+		// decideApply required the recorded restart policy, so it is not
+		// rewritten here: only a delivery that fetched material sets it.
 		e.Generation = p.Generation
-		if p.Method == MethodEnvVar {
-			e.Restart = p.Restart
-		}
 		e.UpdatedAt = h.stamp()
 		return nil
 	})
@@ -233,7 +232,10 @@ func (h *Host) Apply(ctx context.Context, snap PolicySnapshot, p HostApplyPayloa
 	return h.applyEnv(ctx, snap.Policy, p, value)
 }
 
-// Delete runs a secret_delivery.delete command.
+// Delete runs a secret_delivery.delete command. Nothing proves the command
+// came from the platform (see "Commands nobody confirmed" in manifest.go), so
+// a delete far ahead of the recorded generation is refused, and the restart
+// step uses the restart policy the delivery recorded, not the command's.
 func (h *Host) Delete(ctx context.Context, snap PolicySnapshot, p HostDeletePayload) Outcome {
 	if !snap.Usable() {
 		return disabledOutcome(snap)
@@ -255,6 +257,8 @@ func (h *Host) Delete(ctx context.Context, snap PolicySnapshot, p HostDeletePayl
 			CodeAlreadyAbsent, "nothing is delivered to "+label+" for this injection on this host")
 	case deleteTargetMismatch:
 		return outcome(CodeAlreadyAbsent, "this injection is recorded on this host for a different target; nothing was removed from "+label)
+	case deleteGenerationTooFar:
+		return outcome(CodeRefusedInvalidPayload, fmt.Sprintf("generation %d is more than %d ahead of generation %d, the newest this host recorded for this injection; the host does not remove a value for a command that far out of sequence, so nothing was changed", p.Generation, maxGenerationStep, e.Generation))
 	}
 	if ctx.Err() != nil {
 		return outcome(CodeTimeout, "the removal ran out of time before anything was changed")
@@ -265,7 +269,7 @@ func (h *Host) Delete(ctx context.Context, snap PolicySnapshot, p HostDeletePayl
 	if oerr := h.systemdCheck(); oerr != nil {
 		return outcome(oerr.code, oerr.text)
 	}
-	return h.removeEnvVars(ctx, snap.Policy, p.Unit, []envRemoval{{id: p.SecretInjectionID, name: p.Name, restart: p.Restart, generation: p.Generation}})
+	return h.removeEnvVars(ctx, snap.Policy, p.Unit, []envRemoval{{id: p.SecretInjectionID, name: p.Name, restart: e.Restart, generation: p.Generation}})
 }
 
 // finishRemoval records a tombstone for every removal and returns the

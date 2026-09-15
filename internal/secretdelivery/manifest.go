@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -40,6 +41,43 @@ import (
 // it is never "already current" and never listed in the capability report —
 // the next delivery therefore fetches the value again and repeats every step.
 // The state is local to this file; no other repository sees it.
+//
+// # Commands nobody confirmed
+//
+// Nothing proves that a secret_delivery frame was sent by sencai-backend:
+// agent-gateway relays it, and whoever holds the gateway's service secret can
+// make the gateway push one (review finding, 2026-09-15). The proof of
+// possession covers what the agent sends, not what it receives. An apply
+// cannot change a target without material, and the backend releases material
+// only for the injection's current command. Three decisions below act
+// without material, so this table narrows them. None of this is observable
+// in a sequence of commands the backend actually sent: a genuine command is
+// one generation above the previous one for its injection, plus one for every
+// command of that injection this host never recorded (expired, refused,
+// failed before anything was written) — a handful, not a thousand.
+//
+//   - A delete more than maxGenerationStep ahead of the recorded generation
+//     is refused and changes nothing (Host.Delete answers
+//     refused_invalid_payload, a failed code, so the platform keeps the row
+//     revoking with removal unconfirmed).
+//   - An apply is already_current only within the same bound and with the
+//     restart policy the delivery recorded. Otherwise it fetches material, so
+//     a forged apply cannot raise the recorded generation by an arbitrary
+//     amount or change the policy a removal restarts by.
+//   - A tombstone is recorded at most one generation above what the host held
+//     (tombstone), and not at all for an injection it never recorded. A forged
+//     removal that is accepted therefore cannot turn the platform's next
+//     delivery of that injection into superseded_noop.
+//
+// Host.Delete takes the removal's restart step from the recorded policy, not
+// from the delete command.
+//
+// What stays open, and needs the backend to confirm a command before the host
+// acts on it (a contract change): a forged delete within the bound still
+// removes a delivered value, and a forged apply within the bound can still
+// raise the recorded generation so that the platform's next command for that
+// injection ends as superseded_noop — for a removal, a completed result while
+// the value stays on the host.
 
 const (
 	// ManifestPath is where the manifest lives.
@@ -54,7 +92,18 @@ const (
 	maxTombstones     = 1000
 	maxReportTargets  = 500
 	manifestTimestamp = time.RFC3339
+
+	// maxGenerationStep is how far ahead of the generation recorded for an
+	// injection a command may be before this host stops acting on it without
+	// the platform's confirmation (see "Commands nobody confirmed" above).
+	maxGenerationStep = 1024
 )
+
+// generationTooFar reports whether a command's generation is more than
+// maxGenerationStep ahead of the recorded one.
+func generationTooFar(recorded, command uint32) bool {
+	return uint64(command) > uint64(recorded)+maxGenerationStep
+}
 
 // Manifest entry states.
 const (
@@ -232,10 +281,25 @@ func (m *Manifest) pruneTombstones(now time.Time) {
 	}
 }
 
-// tombstone replaces an entry with a deleted record at the given generation
-// (never lowering a generation already recorded).
+// tombstone replaces an entry with a deleted record at the removal's
+// generation, but never more than one above the generation recorded (and
+// never below it). An injection with no entry gets no tombstone.
+//
+// The cap keeps a removal nobody confirmed from blocking the platform's next
+// delivery: the platform's generation is at least the recorded one, so its
+// next command is at least one above it and still runs. What the cap gives
+// up, a stale apply between the recorded generation and a genuine removal's,
+// the backend already refuses: it releases material only for the current
+// command, which after a removal is never an apply.
 func (m *Manifest) tombstone(id, method string, generation uint32, now time.Time) {
-	if e := m.Entries[id]; e != nil && e.Generation > generation {
+	e := m.Entries[id]
+	if e == nil {
+		return
+	}
+	if e.Generation < math.MaxUint32 && generation > e.Generation+1 {
+		generation = e.Generation + 1
+	}
+	if generation < e.Generation {
 		generation = e.Generation
 	}
 	m.Entries[id] = &ManifestEntry{
@@ -253,8 +317,9 @@ type applyDecision int
 const (
 	applyProceed applyDecision = iota
 	applySuperseded
-	// applyMaybeCurrent: applied, same value version, generation not newer —
-	// already_current if and only if the target state is present.
+	// applyMaybeCurrent: applied, same value version and restart policy,
+	// generation not newer and at most maxGenerationStep older — already_current
+	// if and only if the target state is present.
 	applyMaybeCurrent
 	// applyTargetMismatch: this injection is recorded for a different target
 	// on this host. Proceeding would orphan what the old record owns.
@@ -274,7 +339,9 @@ func decideApply(e *ManifestEntry, p HostApplyPayload) applyDecision {
 	if !e.sameTarget(p.Target()) {
 		return applyTargetMismatch
 	}
-	if e.State == EntryApplied && e.ValueVersion == p.ValueVersion {
+	// A file entry and a file payload both have an empty restart policy.
+	if e.State == EntryApplied && e.ValueVersion == p.ValueVersion && e.Restart == p.Restart &&
+		!generationTooFar(e.Generation, p.Generation) {
 		return applyMaybeCurrent
 	}
 	return applyProceed
@@ -291,6 +358,9 @@ const (
 	// deleteTargetMismatch: recorded for a different target; nothing of this
 	// injection is at the payload's target.
 	deleteTargetMismatch
+	// deleteGenerationTooFar: something is recorded for this target, but the
+	// delete is more than maxGenerationStep ahead of it.
+	deleteGenerationTooFar
 )
 
 func decideDelete(e *ManifestEntry, p HostDeletePayload) deleteDecision {
@@ -305,6 +375,9 @@ func decideDelete(e *ManifestEntry, p HostDeletePayload) deleteDecision {
 	}
 	if !e.sameTarget(p.Target()) {
 		return deleteTargetMismatch
+	}
+	if generationTooFar(e.Generation, p.Generation) {
+		return deleteGenerationTooFar
 	}
 	return deleteProceed
 }

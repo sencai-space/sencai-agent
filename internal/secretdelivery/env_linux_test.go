@@ -326,6 +326,54 @@ func TestEnvDeleteSkipsARestartThatIsNoLongerAllowed(t *testing.T) {
 	wantVerbs(t, th, "daemon-reload")
 }
 
+// TestEnvDeleteRestartsByTheRecordedPolicy: nothing proves that a delete
+// command came from the platform, so the removal's restart step follows the
+// restart policy the delivery recorded, not the one the delete carries.
+func TestEnvDeleteRestartsByTheRecordedPolicy(t *testing.T) {
+	t.Run("a delete asking for a restart the delivery did not record", func(t *testing.T) {
+		th := newTestHost(t)
+		wantCode(t, th.deliver(t, envApply(hsdInjA, hsdUnit, "DB_PASSWORD", RestartNone, 1, 1), "recorded-none"), CodeAppliedCreated)
+		th.sys.reset()
+		out := th.remove(t, envDelete(hsdInjA, hsdUnit, "DB_PASSWORD", RestartTryRestart, 2))
+		wantCode(t, out, CodeDeleted)
+		if out.Message != "deleted: removed DB_PASSWORD for app.service" {
+			t.Errorf("message %q", out.Message)
+		}
+		wantVerbs(t, th, "daemon-reload")
+	})
+	t.Run("a delete leaving out the restart the delivery recorded", func(t *testing.T) {
+		th := newTestHost(t)
+		wantCode(t, th.deliver(t, envApply(hsdInjA, hsdUnit, "DB_PASSWORD", RestartTryRestart, 1, 1), "recorded-restart"), CodeAppliedCreated)
+		th.sys.reset()
+		out := th.remove(t, envDelete(hsdInjA, hsdUnit, "DB_PASSWORD", RestartNone, 2))
+		wantCode(t, out, CodeDeleted)
+		if out.Message != "deleted: removed DB_PASSWORD for app.service; app.service restarted if it was running" {
+			t.Errorf("message %q", out.Message)
+		}
+		wantVerbs(t, th, "daemon-reload", "try-restart app.service")
+	})
+}
+
+// TestEnvAlreadyCurrentKeepsTheRecordedRestartPolicy: an apply that differs
+// from the recorded delivery only in its restart policy fetches material, so
+// only a delivery the platform released a value for can change the policy a
+// removal restarts by.
+func TestEnvAlreadyCurrentKeepsTheRecordedRestartPolicy(t *testing.T) {
+	th := newTestHost(t)
+	wantCode(t, th.deliver(t, envApply(hsdInjA, hsdUnit, "DB_PASSWORD", RestartNone, 1, 1), "policy-value"), CodeAppliedCreated)
+	if _, done := th.PrepareApply(th.snap, envApply(hsdInjA, hsdUnit, "DB_PASSWORD", RestartTryRestart, 1, 2)); done {
+		t.Fatal("an apply with another restart policy was answered without fetching material")
+	}
+	if e := th.entry(t, hsdInjA); e.Restart != RestartNone || e.Generation != 1 {
+		t.Errorf("entry = %+v, want restart none at generation 1", e)
+	}
+	out, done := th.PrepareApply(th.snap, envApply(hsdInjA, hsdUnit, "DB_PASSWORD", RestartNone, 1, 2))
+	if !done {
+		t.Fatal("an unchanged redelivery fetched material")
+	}
+	wantCode(t, out, CodeAlreadyCurrent)
+}
+
 func TestEnvDeleteLeavesAReplacedEnvFileUntouched(t *testing.T) {
 	th := newTestHost(t)
 	wantCode(t, th.deliver(t, envApply(hsdInjA, hsdUnit, "DB_PASSWORD", RestartNone, 1, 1), "v"), CodeAppliedCreated)
