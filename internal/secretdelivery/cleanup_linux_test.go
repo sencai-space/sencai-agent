@@ -85,6 +85,29 @@ func TestRevokeCleanupUsesTheCurrentRestartPolicy(t *testing.T) {
 	wantVerbs(t, th, "daemon-reload")
 }
 
+// TestRevokeCleanupWithAReplacedEnvFile: when the unit's env file was replaced
+// locally, cleanup still removes the Sencai drop-in (so the unit stops loading
+// that file) and reloads systemd, leaves the replaced file alone, and records a
+// failed code for the unit's injections instead of "deleted".
+func TestRevokeCleanupWithAReplacedEnvFile(t *testing.T) {
+	th := newTestHost(t)
+	wantCode(t, th.deliver(t, envApply(hsdInjC, hsdUnit, "DB_PASSWORD", RestartNone, 1, 1), "c"), CodeAppliedCreated)
+	wantCode(t, th.deliver(t, envApply(hsdInjD, hsdUnit, "API_TOKEN", RestartNone, 1, 1), "d"), CodeAppliedCreated)
+	replaceWithNewInode(t, th.envFile(hsdUnit), envHeaderApp+"API_TOKEN=\"theirs\"\n")
+	th.sys.reset()
+
+	results := th.RevokeCleanup(context.Background(), th.snap)
+	want := []CleanupResult{{hsdInjC, CodeRefusedNotOwned}, {hsdInjD, CodeRefusedNotOwned}}
+	if !reflect.DeepEqual(results, want) {
+		t.Fatalf("results = %v, want %v", results, want)
+	}
+	mustNotExist(t, th.dropIn(hsdUnit))
+	if got := readFileT(t, th.envFile(hsdUnit)); got != envHeaderApp+"API_TOKEN=\"theirs\"\n" {
+		t.Errorf("the replaced env file was changed: %q", got)
+	}
+	wantVerbs(t, th, "daemon-reload")
+}
+
 func valueForms(v []byte) []string {
 	lower := hex.EncodeToString(v)
 	return []string{

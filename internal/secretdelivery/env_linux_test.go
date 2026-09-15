@@ -374,17 +374,83 @@ func TestEnvAlreadyCurrentKeepsTheRecordedRestartPolicy(t *testing.T) {
 	wantCode(t, out, CodeAlreadyCurrent)
 }
 
+// TestEnvDeleteLeavesAReplacedEnvFileUntouched: the unit's env file was
+// replaced locally (a new inode, as `sed -i` or an editor leaves it). The last
+// removal for the unit still takes the Sencai drop-in away, so the unit stops
+// loading that file, and reloads systemd; the replaced file is left alone.
+// Because that file may still hold the value, the removal is a failed result
+// and nothing is tombstoned: the platform keeps the removal unconfirmed until
+// the file is gone.
 func TestEnvDeleteLeavesAReplacedEnvFileUntouched(t *testing.T) {
 	th := newTestHost(t)
-	wantCode(t, th.deliver(t, envApply(hsdInjA, hsdUnit, "DB_PASSWORD", RestartNone, 1, 1), "v"), CodeAppliedCreated)
-	replaceWithNewInode(t, th.envFile(hsdUnit), envHeaderApp+"DB_PASSWORD=\"theirs\"\n")
+	wantCode(t, th.deliver(t, envApply(hsdInjA, hsdUnit, "DB_PASSWORD", RestartTryRestart, 1, 1), "v"), CodeAppliedCreated)
+	theirs := envHeaderApp + "DB_PASSWORD=\"theirs\"\n"
+	replaceWithNewInode(t, th.envFile(hsdUnit), theirs)
 	th.sys.reset()
-	wantCode(t, th.remove(t, envDelete(hsdInjA, hsdUnit, "DB_PASSWORD", RestartNone, 2)), CodeNotOwnedLeftUntouched)
-	mustExist(t, th.envFile(hsdUnit))
+
+	out := th.remove(t, envDelete(hsdInjA, hsdUnit, "DB_PASSWORD", RestartTryRestart, 2))
+	wantCode(t, out, CodeRefusedNotOwned)
+	if out.Status() != StatusFailed {
+		t.Errorf("status %s", out.Status())
+	}
+	if out.Message != "refused_not_owned: removed /run/systemd/system/app.service.d/50-sencai-agent-secrets.conf so app.service no longer loads /run/sencai-agent/env/app.service.env; app.service restarted if it was running; but /run/sencai-agent/env/app.service.env was replaced by a file this agent did not write, so it was left in place and may still hold DB_PASSWORD" {
+		t.Errorf("message %q", out.Message)
+	}
+	if got := readFileT(t, th.envFile(hsdUnit)); got != theirs {
+		t.Errorf("the replaced env file was changed: %q", got)
+	}
+	mustNotExist(t, th.dropIn(hsdUnit))
+	wantVerbs(t, th, "daemon-reload", "try-restart app.service")
+	if e := th.entry(t, hsdInjA); e == nil || e.State != EntryApplied || e.DropinIno != 0 {
+		t.Errorf("entry = %+v, want still applied, without a drop-in", e)
+	}
+
+	// Revoking again while the replaced file is there is still not confirmed.
+	th.sys.reset()
+	out = th.remove(t, envDelete(hsdInjA, hsdUnit, "DB_PASSWORD", RestartTryRestart, 3))
+	wantCode(t, out, CodeRefusedNotOwned)
+	if out.Message != "refused_not_owned: /run/sencai-agent/env/app.service.env was replaced by a file this agent did not write, so it was left in place and may still hold DB_PASSWORD" {
+		t.Errorf("message %q", out.Message)
+	}
+	wantVerbs(t, th)
+	if e := th.entry(t, hsdInjA); e == nil || e.State != EntryApplied {
+		t.Errorf("entry = %+v, want still applied", e)
+	}
+
+	// Once the file is gone, the removal completes.
+	if err := os.Remove(th.envFile(hsdUnit)); err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, th.remove(t, envDelete(hsdInjA, hsdUnit, "DB_PASSWORD", RestartTryRestart, 4)), CodeAlreadyAbsent)
+	wantVerbs(t, th)
+	if e := th.entry(t, hsdInjA); e == nil || e.State != EntryDeleted {
+		t.Errorf("entry = %+v, want a tombstone", e)
+	}
+}
+
+// TestEnvDeleteFromAReplacedEnvFileSharedWithAnotherInjection: while another
+// injection still uses the unit, a replaced env file cannot be rewritten and
+// the drop-in must stay, so nothing changes and the removal is not confirmed.
+func TestEnvDeleteFromAReplacedEnvFileSharedWithAnotherInjection(t *testing.T) {
+	th := newTestHost(t)
+	wantCode(t, th.deliver(t, envApply(hsdInjA, hsdUnit, "DB_PASSWORD", RestartNone, 1, 1), "shared-a"), CodeAppliedCreated)
+	wantCode(t, th.deliver(t, envApply(hsdInjB, hsdUnit, "API_TOKEN", RestartNone, 1, 1), "shared-b"), CodeAppliedCreated)
+	theirs := envHeaderApp + "API_TOKEN=\"theirs-b\"\nDB_PASSWORD=\"theirs-a\"\n"
+	replaceWithNewInode(t, th.envFile(hsdUnit), theirs)
+	th.sys.reset()
+
+	out := th.remove(t, envDelete(hsdInjA, hsdUnit, "DB_PASSWORD", RestartNone, 2))
+	wantCode(t, out, CodeRefusedNotOwned)
+	if out.Message != "refused_not_owned: /run/sencai-agent/env/app.service.env was replaced by a file this agent did not write, so DB_PASSWORD could not be removed from it; nothing was changed and the value may still be in that file" {
+		t.Errorf("message %q", out.Message)
+	}
+	if got := readFileT(t, th.envFile(hsdUnit)); got != theirs {
+		t.Errorf("the replaced env file was changed: %q", got)
+	}
 	mustExist(t, th.dropIn(hsdUnit))
 	wantVerbs(t, th)
-	if e := th.entry(t, hsdInjA); e.State != EntryDeleted {
-		t.Errorf("entry = %+v", e)
+	if e := th.entry(t, hsdInjA); e == nil || e.State != EntryApplied {
+		t.Errorf("entry = %+v, want still applied", e)
 	}
 }
 

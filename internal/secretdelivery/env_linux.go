@@ -393,6 +393,17 @@ func (h *Host) restartAfterRemoval(ctx context.Context, pol Policy, unit string,
 //     EnvironmentFile= line has no "-" prefix: a unit whose drop-in points at
 //     a missing file fails to start.
 //   - The variable is not in the file → already_absent.
+//   - The env file was replaced by one this agent did not write (another
+//     inode, or not a regular file): that file is never read, rewritten or
+//     removed. While other injections keep variables in the unit nothing
+//     changes. For the unit's last removal the drop-in, when it is ours, is
+//     still removed and systemd reloaded (plus the restart step), so the unit
+//     stops loading that file. Either way the result is refused_not_owned — a
+//     failed code, because the file may still hold the value — and nothing is
+//     tombstoned, so a repeated removal is not confirmed either while the file
+//     is there. A replaced FILE target is different (§5.7:
+//     not_owned_left_untouched, completed): no Sencai drop-in points anything
+//     at it.
 func (h *Host) removeEnvVars(ctx context.Context, pol Policy, unit string, removals []envRemoval) Outcome {
 	var held [][]byte
 	m, err := h.manifest.read()
@@ -434,6 +445,7 @@ func (h *Host) removeEnvVars(ctx context.Context, pol Policy, unit string, remov
 		defer unix.Close(envfd)
 	}
 	var envInfo *fileInfo
+	envForeign := false
 	var vars []envVar
 	defer func() { zeroEnvVars(vars) }()
 	if !envDirMissing {
@@ -444,7 +456,7 @@ func (h *Host) removeEnvVars(ctx context.Context, pol Policy, unit string, remov
 			oe := fsFailure("inspecting "+envLabel, serr)
 			return outcome(oe.code, oe.text)
 		case !info.isRegular() || !inoRecorded(m, allIDs, info.ino, envFileIno):
-			return h.finishRemoval(MethodEnvVar, removals, CodeNotOwnedLeftUntouched, envLabel+" is not the file this agent wrote; it was left untouched")
+			envForeign = true
 		default:
 			var oerr *opError
 			vars, oerr = readEnvFile(envfd, unit, info)
@@ -466,7 +478,11 @@ func (h *Host) removeEnvVars(ctx context.Context, pol Policy, unit string, remov
 		return outcome(CodeTimeout, "the removal ran out of time before anything was changed", held...)
 	}
 
+	foreignText := envLabel + " was replaced by a file this agent did not write, so "
 	if remaining > 0 {
+		if envForeign {
+			return outcome(CodeRefusedNotOwned, foreignText+nameList+" could not be removed from it; nothing was changed and the value may still be in that file", held...)
+		}
 		if !present {
 			return h.finishRemoval(MethodEnvVar, removals, CodeAlreadyAbsent, nameList+" is not set in "+envLabel+"; nothing was removed", held...)
 		}
@@ -554,6 +570,17 @@ func (h *Host) removeEnvVars(ctx context.Context, pol Policy, unit string, remov
 			return outcome(oe.code, oe.text, held...)
 		}
 		_ = unix.Fsync(envfd)
+	}
+	if envForeign {
+		text := foreignText + "it was left in place and may still hold " + nameList
+		if dropRemoved {
+			text = "removed " + dropInPath(unit) + " so " + unit + " no longer loads " + envLabel +
+				h.restartAfterRemoval(ctx, pol, unit, restartWanted) + "; but " + text
+		}
+		if dropForeign {
+			text += "; left " + dropInPath(unit) + " in place because this agent did not write it"
+		}
+		return outcome(CodeRefusedNotOwned, text, held...)
 	}
 	code, text := CodeAlreadyAbsent, nameList+" is not set for "+unit+"; nothing was removed"
 	if present {
