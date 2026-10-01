@@ -205,10 +205,21 @@ func wantCode(t *testing.T, out Outcome, code Code) {
 	}
 }
 
+// requireRootEnv, when set to any non-empty value, turns "not running as root"
+// from a skip into a failure. CI sets it on the step that runs this package
+// under sudo: these are the negative tests for the ROOT secret-delivery agent
+// (foreign-owned files, symlink and permission refusals), and a CI job that
+// silently skipped all of them as the unprivileged runner user proved nothing
+// about the code that runs as root on customer hosts.
+const requireRootEnv = "SENCAI_REQUIRE_ROOT_TESTS"
+
 func requireRoot(t *testing.T) {
 	t.Helper()
 	if os.Getuid() != 0 {
-		t.Skip("needs root to create files owned by another uid (run through ./scripts/go-docker.sh)")
+		if os.Getenv(requireRootEnv) != "" {
+			t.Fatalf("%s is set but this test is not running as root (uid %d) — run the package with sudo or through ./scripts/go-docker.sh; a skip here would hide the root-only negative tests", requireRootEnv, os.Getuid())
+		}
+		t.Skip("needs root to create files owned by another uid (run through ./scripts/go-docker.sh, or set " + requireRootEnv + "=1 under sudo to make this a failure)")
 	}
 }
 
