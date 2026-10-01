@@ -129,6 +129,23 @@ jobs:
         with:
           go-version: '1.25'
 
+      # --- Gate 2: vet and test BEFORE anything is built or signed -----------
+      #
+      # This workflow publishes a signed binary that runs as root on customer
+      # hosts, and it used to go straight from checkout to `go build` -- no vet,
+      # no test -- while the commits that reached the tag all carried [skip ci].
+      # A tag on a SHA whose tests never ran produced a signed release anyway.
+      # Same steps as ci.yml, including the root-only secretdelivery tests under
+      # sudo; any failure aborts before the build, so nothing is signed.
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test ./... -timeout 120s
+
+      - name: go test (secretdelivery, as root)
+        run: sudo -E env "PATH=$PATH" GOCACHE=/tmp/go-build-root SENCAI_REQUIRE_ROOT_TESTS=1 go test ./internal/secretdelivery/... -count=1 -timeout 120s
+
       # --- Build ------------------------------------------------------------
       #
       # Linux amd64 + arm64 only, and that is the honest full list. This is a
