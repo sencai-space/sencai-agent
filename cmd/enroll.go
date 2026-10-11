@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -76,7 +77,35 @@ type enrollResponse struct {
 	Capabilities []string `json:"capabilities"`
 }
 
+// validateGatewayURL rejects gateway addresses that cannot work from a customer
+// host: cluster-internal names (the Kubernetes Service "agent-gateway", *.svc,
+// *.cluster.local) and agent.sencai.space, which has no DNS record. Failing here
+// gives a clear error instead of a long dial timeout (or a cert hostname error
+// after enrollment).
+func validateGatewayURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return fmt.Errorf("invalid --gateway %q: expected https://<host>:<port> (e.g. https://fleet.sencai.space:4400)", raw)
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	internal := host == "agent-gateway" ||
+		strings.HasSuffix(host, ".svc") || strings.Contains(host, ".svc.") ||
+		strings.HasSuffix(host, ".cluster.local")
+	if internal {
+		return fmt.Errorf("--gateway %q is a cluster-internal address and is not reachable from this host: "+
+			"use the public fleet gateway (https://fleet.sencai.space:4400; dev: https://fleet.dev.sencai.space:4400)", raw)
+	}
+	if host == "agent.sencai.space" {
+		return fmt.Errorf("--gateway %q: agent.sencai.space has no DNS record: "+
+			"use https://fleet.sencai.space:4400 (dev: https://fleet.dev.sencai.space:4400)", raw)
+	}
+	return nil
+}
+
 func runEnroll(cmd *cobra.Command, args []string) error {
+	if err := validateGatewayURL(enrollGateway); err != nil {
+		return err
+	}
 	hostname, err := os.Hostname()
 	if err != nil {
 		hostname = "unknown"

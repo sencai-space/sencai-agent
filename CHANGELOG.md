@@ -8,6 +8,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed — enroll rejects gateway addresses that cannot work (2026-10-11)
+
+- `enroll` now refuses `--gateway` values naming a cluster-internal host (`agent-gateway`, `*.svc`, `*.cluster.local`) or `agent.sencai.space` (no DNS record) and prints the public fleet gateway to use. Before, those commands (the old backend install-command defaults) hung until a dial timeout. Test `TestValidateGatewayURL`; verified with `go-docker.sh vet ./...` and `test ./cmd/...`. The agent has no FRONTEND_PUBLIC_URL; deriving the gateway from it is done in sencai-backend `internal/publicurl`.
+
 ### Changed — install examples name the real hosts (2026-10-11)
 
 - `install.sh` header/usage, `enroll --gateway` help and `README.md` examples used `https://agent-gateway:4400` (cluster Service name, unreachable from a customer host) and `https://agent.sencai.space/install.sh` (no DNS record). They now show the public fleet entrypoint (`https://fleet.sencai.space:4400`, dev `https://fleet.dev.sencai.space:4400`) and the release mirror `https://storage.googleapis.com/sencai-agent-downloads/latest/install.sh`, and note that the gateway host must be in the gateway certificate's SANs (the post-enrollment WebSocket verifies it). Text only, no behaviour change; the published `install.sh` changes with the next release. Verified: `bash -n install.sh`, `go vet ./cmd/...`, `gofmt -l cmd` empty.
