@@ -123,7 +123,7 @@ cosign verify-blob --key cosign.pub \
 ### Universal (curl)
 
 ```bash
-curl -fsSL https://storage.googleapis.com/sencai-agent-downloads/latest/install.sh | SENCAI_GATEWAY_URL=https://agent-gateway:4400 SENCAI_TOKEN=<token> bash
+curl -fsSL https://storage.googleapis.com/sencai-agent-downloads/latest/install.sh | SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 SENCAI_TOKEN=<token> bash
 ```
 
 `install.sh` itself is mirrored to the same public GCS bucket as the
@@ -138,7 +138,7 @@ fallback described below.
 After installation via deb/rpm, enroll the agent and start the service:
 
 ```bash
-sencai-agent enroll --gateway https://agent-gateway:4400 --token <token> \
+sencai-agent enroll --gateway https://fleet.sencai.space:4400 --token <token> \
   --gateway-fingerprint <sha256-obtained-out-of-band>
 systemctl start sencai-agent
 ```
@@ -157,8 +157,8 @@ works](#how-it-works).
 Run on the target host as **root**:
 
 ```bash
-curl -fsSL https://agent.sencai.space/install.sh \
-  | SENCAI_GATEWAY_URL=https://agent-gateway:4400 SENCAI_TOKEN=xxx bash
+curl -fsSL https://storage.googleapis.com/sencai-agent-downloads/latest/install.sh \
+  | SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 SENCAI_TOKEN=xxx bash
 ```
 
 The installer downloads the binary, installs the systemd unit, enrolls the
@@ -168,7 +168,7 @@ Environment variables:
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `SENCAI_GATEWAY_URL` | yes | agent-gateway URL, e.g. `https://agent-gateway:4400` |
+| `SENCAI_GATEWAY_URL` | yes | public agent-gateway URL: `https://fleet.sencai.space:4400` (prod), `https://fleet.dev.sencai.space:4400` (dev); must be a name in the gateway certificate's SANs |
 | `SENCAI_TOKEN` | yes | one-time enrollment token (alias: `SENCAI_ENROLLMENT_TOKEN`) |
 | `SENCAI_GATEWAY_FINGERPRINT` | no | SHA-256 fingerprint of the gateway's TLS cert — pins TOFU enrollment against MITM; if omitted the installer falls back to `--insecure-tofu` (unverified) and prints a warning |
 | `BINARY_URL` | no | override the release binary URL (defaults to the public GCS mirror, `.../latest/sencai-agent-linux-<arch>`) |
@@ -183,7 +183,7 @@ Environment variables:
 ```bash
 # 1) Enroll — exchange the token for an mTLS client cert
 #    (requires --gateway-fingerprint <sha256> OR the explicit --insecure-tofu opt-in)
-sencai-agent enroll --gateway https://agent-gateway:4400 --token <token> \
+sencai-agent enroll --gateway https://fleet.sencai.space:4400 --token <token> \
   --gateway-fingerprint <sha256-obtained-out-of-band>
 
 # 2) Start — connect, heartbeat (30s), background scans, handle server pushes
@@ -359,7 +359,7 @@ Details are in [`CLAUDE.md`](./CLAUDE.md).
 ### Host-fleet agent — `/etc/sencai-agent/config.yaml`
 
 ```yaml
-gateway_url: https://agent-gateway:4400
+gateway_url: https://fleet.sencai.space:4400
 agent_id: <uuid>
 cert_path: /etc/sencai-agent/certs/cert.pem
 key_path: /etc/sencai-agent/certs/key.pem
@@ -485,7 +485,7 @@ The unit file is at `systemd/sencai-agent.service`. Manual install:
 ```bash
 install -m 0755 sencai-agent /usr/local/bin/sencai-agent
 install -m 0644 systemd/sencai-agent.service /etc/systemd/system/sencai-agent.service
-sencai-agent enroll --gateway https://agent-gateway:4400 --token <token>
+sencai-agent enroll --gateway https://fleet.sencai.space:4400 --token <token>
 systemctl daemon-reload
 systemctl enable --now sencai-agent
 systemctl status sencai-agent

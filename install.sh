@@ -6,8 +6,15 @@
 # with agent-gateway, and starts the service.
 #
 # Usage:
-#   curl -fsSL https://agent.sencai.space/install.sh \
-#     | SENCAI_GATEWAY_URL=https://agent-gateway:4400 SENCAI_TOKEN=xxx bash
+#   curl -fsSL https://storage.googleapis.com/sencai-agent-downloads/latest/install.sh \
+#     | SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 SENCAI_TOKEN=xxx bash
+#
+# Take the real command from the platform (POST /sencai-agents/generate-token):
+# it carries SENCAI_GATEWAY_FINGERPRINT too. Gateway host per environment:
+# prod fleet.sencai.space:4400, dev fleet.dev.sencai.space:4400 (Traefik
+# "fleet" entrypoint, TLS passthrough). The host must be in the gateway
+# certificate's SANs: after enrollment the WebSocket verifies it against
+# the gateway CA.
 #
 set -euo pipefail
 
@@ -30,7 +37,7 @@ usage() {
 Sencai Agent installer
 
 Required environment variables:
-  SENCAI_GATEWAY_URL   URL of the agent-gateway (e.g. https://agent-gateway:4400)
+  SENCAI_GATEWAY_URL   URL of the agent-gateway (e.g. https://fleet.sencai.space:4400)
   SENCAI_TOKEN         one-time enrollment token
                        (alias: SENCAI_ENROLLMENT_TOKEN)
 
@@ -43,7 +50,7 @@ Optional environment variables:
                                and prints a warning.
 
 Example:
-  SENCAI_GATEWAY_URL=https://agent-gateway:4400 SENCAI_TOKEN=xxx \
+  SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 SENCAI_TOKEN=xxx \
     SENCAI_GATEWAY_FINGERPRINT=<sha256> ./install.sh
 EOF
 }

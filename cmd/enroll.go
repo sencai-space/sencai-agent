@@ -36,7 +36,7 @@ var enrollCmd = &cobra.Command{
 }
 
 func init() {
-	enrollCmd.Flags().StringVar(&enrollGateway, "gateway", "", "agent-gateway URL (e.g. https://agent-gateway:4400)")
+	enrollCmd.Flags().StringVar(&enrollGateway, "gateway", "", "public agent-gateway URL (e.g. https://fleet.sencai.space:4400; dev: https://fleet.dev.sencai.space:4400)")
 	enrollCmd.Flags().StringVar(&enrollToken, "token", "", "one-time enrollment token")
 	enrollCmd.Flags().StringVar(&enrollGatewayFingerprint, "gateway-fingerprint", "",
 		"expected SHA-256 fingerprint of the gateway's TLS certificate (hex, with or without ':'), passed out of band "+

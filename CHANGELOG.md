@@ -8,6 +8,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Changed — install examples name the real hosts (2026-10-11)
+
+- `install.sh` header/usage, `enroll --gateway` help and `README.md` examples used `https://agent-gateway:4400` (cluster Service name, unreachable from a customer host) and `https://agent.sencai.space/install.sh` (no DNS record). They now show the public fleet entrypoint (`https://fleet.sencai.space:4400`, dev `https://fleet.dev.sencai.space:4400`) and the release mirror `https://storage.googleapis.com/sencai-agent-downloads/latest/install.sh`, and note that the gateway host must be in the gateway certificate's SANs (the post-enrollment WebSocket verifies it). Text only, no behaviour change; the published `install.sh` changes with the next release. Verified: `bash -n install.sh`, `go vet ./cmd/...`, `gofmt -l cmd` empty.
+
 ### Fixed — review findings on host secret delivery (2026-09-15)
 
 A code review of the three agent stages (2026-09-14) found two medium and three
