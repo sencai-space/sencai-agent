@@ -80,18 +80,21 @@ type enrollResponse struct {
 // validateGatewayURL rejects gateway addresses that cannot work from a customer
 // host: cluster-internal names (the Kubernetes Service "agent-gateway", *.svc,
 // *.cluster.local) and agent.sencai.space, which has no DNS record. Failing here
-// gives a clear error instead of a long dial timeout (or a cert hostname error
-// after enrollment).
+// gives a clear error up front instead of a DNS failure (or a cert hostname error
+// after enrollment). Plain http is refused: it would skip fingerprint pinning and
+// send the enrollment token and the issued private key in cleartext. Setting
+// SENCAI_ALLOW_INTERNAL_GATEWAY=1 permits cluster-internal names for local
+// compose/cluster development.
 func validateGatewayURL(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+	if err != nil || u.Host == "" || u.Scheme != "https" {
 		return fmt.Errorf("invalid --gateway %q: expected https://<host>:<port> (e.g. https://fleet.sencai.space:4400)", raw)
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	internal := host == "agent-gateway" ||
+	internal := host == "agent-gateway" || strings.HasPrefix(host, "agent-gateway.") ||
 		strings.HasSuffix(host, ".svc") || strings.Contains(host, ".svc.") ||
 		strings.HasSuffix(host, ".cluster.local")
-	if internal {
+	if internal && os.Getenv("SENCAI_ALLOW_INTERNAL_GATEWAY") != "1" {
 		return fmt.Errorf("--gateway %q is a cluster-internal address and is not reachable from this host: "+
 			"use the public fleet gateway (https://fleet.sencai.space:4400; dev: https://fleet.dev.sencai.space:4400)", raw)
 	}

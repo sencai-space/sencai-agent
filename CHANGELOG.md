@@ -10,7 +10,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ### Fixed — enroll rejects gateway addresses that cannot work (2026-10-11)
 
-- `enroll` now refuses `--gateway` values naming a cluster-internal host (`agent-gateway`, `*.svc`, `*.cluster.local`) or `agent.sencai.space` (no DNS record) and prints the public fleet gateway to use. Before, those commands (the old backend install-command defaults) hung until a dial timeout. Test `TestValidateGatewayURL`; verified with `go-docker.sh vet ./...` and `test ./cmd/...`. The agent has no FRONTEND_PUBLIC_URL; deriving the gateway from it is done in sencai-backend `internal/publicurl`.
+- `enroll` now refuses `--gateway` values naming a cluster-internal host (`agent-gateway`, `*.svc`, `*.cluster.local`) or `agent.sencai.space` (no DNS record) and prints the public fleet gateway to use. Before, those commands (the old backend install-command defaults) failed late with a DNS error. Plain `http://` gateways are now rejected too (they skipped fingerprint pinning and sent the token and private key in cleartext). `SENCAI_ALLOW_INTERNAL_GATEWAY=1` allows cluster-internal names for local development. Test `TestValidateGatewayURL`; verified with `go-docker.sh vet ./...` and `test ./cmd/...`. The agent has no FRONTEND_PUBLIC_URL; deriving the gateway from it is done in sencai-backend `internal/publicurl`.
 
 ### Changed — install examples name the real hosts (2026-10-11)
 

@@ -1430,7 +1430,7 @@ docker build -t sencai-agent .
 docker build -f Dockerfile.k8sagent -t sencai-k8s-agent .
 
 # running the host-fleet agent locally
-./sencai-agent enroll --gateway https://agent-gateway:4400 --token <token>
+SENCAI_ALLOW_INTERNAL_GATEWAY=1 ./sencai-agent enroll --gateway https://agent-gateway:4400 --token <token>
 ./sencai-agent start
 ./sencai-agent status
 ```
