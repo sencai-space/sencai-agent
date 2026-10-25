@@ -25,6 +25,7 @@ import (
 var (
 	enrollGateway            string
 	enrollToken              string
+	enrollTokenFile          string
 	enrollGatewayFingerprint string
 	enrollInsecureTOFU       bool
 )
@@ -38,7 +39,8 @@ var enrollCmd = &cobra.Command{
 
 func init() {
 	enrollCmd.Flags().StringVar(&enrollGateway, "gateway", "", "public agent-gateway URL (e.g. https://fleet.sencai.space:4400; dev: https://fleet.dev.sencai.space:4400)")
-	enrollCmd.Flags().StringVar(&enrollToken, "token", "", "one-time enrollment token")
+	enrollCmd.Flags().StringVar(&enrollToken, "token", "", "one-time enrollment token (visible to other local users in the process list — prefer --token-file or $"+enrollTokenEnv+")")
+	enrollCmd.Flags().StringVar(&enrollTokenFile, "token-file", "", "file holding the one-time enrollment token (preferred over --token; keep it mode 0600)")
 	enrollCmd.Flags().StringVar(&enrollGatewayFingerprint, "gateway-fingerprint", "",
 		"expected SHA-256 fingerprint of the gateway's TLS certificate (hex, with or without ':'), passed out of band "+
 			"(by the operator together with the enrollment token) — pins the TOFU connection against MITM")
@@ -46,7 +48,9 @@ func init() {
 		"allows trust-on-first-use WITHOUT verifying the gateway certificate's fingerprint (DANGEROUS — vulnerable to "+
 			"MITM during enrollment); required if --gateway-fingerprint is not provided")
 	_ = enrollCmd.MarkFlagRequired("gateway")
-	_ = enrollCmd.MarkFlagRequired("token")
+	// --token is no longer required at the cobra level: the token may also come
+	// from --token-file or $SENCAI_ENROLL_TOKEN (resolveEnrollToken enforces that
+	// exactly one usable source exists).
 }
 
 // normalizeFingerprint normalizes the SHA-256 fingerprint's notation to plain
@@ -109,13 +113,19 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 	if err := validateGatewayURL(enrollGateway); err != nil {
 		return err
 	}
+	token, err := resolveEnrollToken(enrollToken, enrollTokenFile, os.Getenv, func(m string) {
+		fmt.Fprintln(os.Stderr, "WARNING: "+m)
+	})
+	if err != nil {
+		return err
+	}
 	hostname, err := os.Hostname()
 	if err != nil {
 		hostname = "unknown"
 	}
 
 	reqBody := enrollRequest{
-		EnrollmentToken: enrollToken,
+		EnrollmentToken: token,
 		Hostname:        hostname,
 		OS:              "linux",
 		Arch:            runtime.GOARCH,

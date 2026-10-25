@@ -138,10 +138,15 @@ fallback described below.
 After installation via deb/rpm, enroll the agent and start the service:
 
 ```bash
-sencai-agent enroll --gateway https://fleet.sencai.space:4400 --token <token> \
+sencai-agent enroll --gateway https://fleet.sencai.space:4400 --token-file /root/enroll-token \
   --gateway-fingerprint <sha256-obtained-out-of-band>
 systemctl start sencai-agent
 ```
+
+The enrollment token is read from `--token-file <path>` (preferred; keep the
+file mode 0600), else from the `SENCAI_ENROLL_TOKEN` environment variable, else
+from `--token <token>`, which still works but prints a warning: a token on the
+command line is readable by every local user (`ps`, `/proc/<pid>/cmdline`).
 
 `enroll` requires either `--gateway-fingerprint` (preferred — pins the TOFU
 connection to a SHA-256 fingerprint of the gateway's TLS certificate,
@@ -192,8 +197,10 @@ sencai-agent start
 # 3) Status — config, cert expiry, gateway reachability
 sencai-agent status
 
-# 4) Update — check for a new signed release and apply it (ring rollout)
-sencai-agent update
+# 4) Update — apply a signed release (ring rollout). The signature is checked
+#    against the key built into this binary; a lower version is refused unless
+#    --allow-downgrade is given.
+sencai-agent update --version v0.3.0
 ```
 
 Config and certificates live in `/etc/sencai-agent/` (config `config.yaml`,

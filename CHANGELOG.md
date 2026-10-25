@@ -8,6 +8,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added (2026-10-25 — enroll: token from a file or the environment)
+
+- `sencai-agent enroll` reads the enrollment token from `--token-file <path>`, else `$SENCAI_ENROLL_TOKEN`, else `--token <value>`. `--token` still works but prints a warning: a token on the command line is readable by every local user (`ps`, `/proc/<pid>/cmdline`). `--token` is no longer a required flag at the cobra level; a missing token is still an error. A token file must be a single non-empty line, at most 4 KiB, and a warning is printed when it is group/world readable. This is what lets `install.sh` keep the token out of argv.
+- Verified: `go vet`, `go test ./cmd/` (precedence, whitespace trimming, blank sources, unreadable/empty/multi-line/huge files, the warning never echoes the token).
+
 ### Security (2026-10-25 — WebSocket read limit, bounded exec output)
 
 - **`readLoop` calls `conn.SetReadLimit(4 MiB)`.** Server-push frames are small (capabilities, probe definitions, a runbook, an exec command, sealed secret material), but gorilla/websocket buffers a frame of any size in memory, so whoever sat on the gateway side of the channel could exhaust the memory of every agent with one message. An oversized frame now ends the session with `websocket: read limit exceeded` and the agent reconnects.

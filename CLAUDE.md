@@ -32,7 +32,7 @@ The CLI (cobra) has four commands:
 
 | Command | Description |
 |---------|-------------|
-| `sencai-agent enroll --gateway <url> --token <t>` | enrollment — stores certs + config |
+| `sencai-agent enroll --gateway <url> --token-file <path>` | enrollment — stores certs + config. The token comes from `--token-file`, else `$SENCAI_ENROLL_TOKEN`, else `--token` (still works, warns: argv is world-readable) |
 | `sencai-agent start` | opens a persistent WSS+mTLS connection, heartbeat loop |
 | `sencai-agent status` | prints config, certificate validity, gateway reachability |
 | `sencai-agent update` | checks for a new version and applies a signed update |
