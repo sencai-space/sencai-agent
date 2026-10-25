@@ -277,6 +277,14 @@ agent restart). `run_approved_script` may only run scripts under
 `/etc/sencai-agent/scripts/`. The result is returned as a `runbook_result` message
 with a per-action result and an overall success flag.
 
+Action parameters are validated strictly: `clear_disk_space` only cleans under
+`/tmp`, `/var/tmp`, `/var/log` and `/var/cache` (checked on the symlink-resolved
+path; `older_than_days` is a whole number from 1 to 3650; `find -xdev` never
+crosses a mount point); `kill_process` takes an exact process **name**
+(`pkill -x`, not a pattern; `sshd`, `sencai-agent`, `systemd` and `init` are
+protected); `restart_service` rejects unit names that start with `-`. Each
+action's output is capped at 64 KiB.
+
 ### Host secret delivery
 
 `internal/secretdelivery` writes a Secret Injection value of type `file` or

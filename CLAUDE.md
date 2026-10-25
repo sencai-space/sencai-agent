@@ -78,7 +78,8 @@ internal/
   logshipper/                  # log shipping to Loki with PII redaction
   metrics/collector.go        # gopsutil collection (cpu/mem/disk/host)
   patch/                      # patch scan + apply + maintenance window
-  probe/                      # custom probes: hardcoded binary allowlist + rate-limited exec
+  outcap/                     # bounded output capture for exec / runbook subprocesses
+  probe/                      # custom probes: hardcoded binary allowlist + per-binary argument policy (argpolicy.go) + rate-limited exec
   pushgateway/                # Prometheus Pushgateway push client
   quarantine/                 # network isolation for THIS host — iptables OUTPUT DROP
   runbook/                     # alert-triggered runbook executor
@@ -1463,6 +1464,15 @@ Certs in `/etc/sencai-agent/certs/` (directory `0700`, `key.pem`
 - **Reconnect backoff** — starts at 1s, caps at 60s, resets to 1s after
   a connection that stayed up for at least 30s. Context cancellation
   (SIGINT/SIGTERM) always takes priority over a retry.
+- **Runbook action parameters are validated strictly (2026-10-25)** —
+  `clear_disk_space` only cleans under `/tmp`, `/var/tmp`, `/var/log`,
+  `/var/cache` (checked on the symlink-resolved path, `find -xdev`,
+  `older_than_days` a whole number 1..3650); `kill_process` takes an exact
+  process NAME (`pkill -x`; `sshd`, `sencai-agent`, `systemd`, `init` are
+  protected), no longer a `pkill -f` pattern; `restart_service` rejects unit
+  names starting with `-` and runs `systemctl restart -- NAME`. Every action's
+  output is capped at 64 KiB (`internal/outcap`) because a runbook result is one
+  WS frame. Tests: `internal/runbook/executor_test.go`.
 
 ---
 
