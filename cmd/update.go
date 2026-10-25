@@ -17,7 +17,10 @@ var updateCmd = &cobra.Command{
 		"({\"type\":\"update_available\",...}, handled by 'sencai-agent start' " +
 		"without needing this CLI at all) — this subcommand exists for " +
 		"manual/offline use (--version) and requires the agent:update " +
-		"capability to be granted, same as the WS-pushed path.",
+		"capability to be granted, same as the WS-pushed path. The release " +
+		"signature is always verified against the key built into this binary; " +
+		"a version lower than the running one is refused unless " +
+		"--allow-downgrade is given.",
 	RunE: runUpdate,
 }
 
@@ -28,8 +31,15 @@ var updateCmd = &cobra.Command{
 // own — see its own doc comment for why.
 var updateVersion string
 
+// updateAllowDowngrade lets this one manual run move to a LOWER version than
+// the running one (a deliberate rollback). The WS-pushed path has no such flag;
+// there the only switch is SENCAI_AGENT_ALLOW_DOWNGRADE in the service's
+// environment.
+var updateAllowDowngrade bool
+
 func init() {
 	updateCmd.Flags().StringVar(&updateVersion, "version", "", "explicit target version to install (e.g. v1.2.3); required for manual use since this command has no independent way to discover \"latest\"")
+	updateCmd.Flags().BoolVar(&updateAllowDowngrade, "allow-downgrade", false, "allow installing a version lower than the running one (deliberate rollback); refused without this flag")
 	rootCmd.AddCommand(updateCmd)
 }
 
@@ -55,6 +65,9 @@ func runUpdate(cmd *cobra.Command, args []string) error {
 	log.Printf("update: agent ring assignment = %d%%", ring)
 
 	updater := update.New(AgentVersion, cfg.AgentID)
+	if updateAllowDowngrade {
+		updater.AllowDowngrade = true
+	}
 	updated, newVersion, err := updater.CheckAndApply(cmd.Context(), updateVersion, ring)
 	if err != nil {
 		return fmt.Errorf("update check failed: %w", err)

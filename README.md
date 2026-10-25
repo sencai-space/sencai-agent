@@ -576,9 +576,15 @@ including the separate `cmd/k8sagent` contract.
   distribution bucket. The earlier GPG signing is gone — everything is now signed by
   the single KMS key described above.
 - **Self-update with ring rollout** (`internal/update`) — `sencai-agent update`
-  verifies the SHA-256 checksum, performs an atomic binary swap with a backup
-  (`.bak`), and supports rollback; the rollout is controlled by a ring assignment
-  (10 / 50 / 100 %) based on `agent_id`.
+  validates the target version, refuses a downgrade, verifies the SHA-256
+  checksum and then the **release signature against the public key compiled into
+  the agent** (mandatory: no signature, no key, or a wrong signature makes the
+  update fail; the key is never downloaded from the mirror), executes the new binary
+  only after that, performs an atomic swap with an executable backup (`.bak`), and
+  rolls back on a failed healthcheck; the rollout is controlled by a ring assignment
+  (10 / 50 / 100 %) based on `agent_id`. Two environment switches exist for
+  development hosts and deliberate rollbacks: `SENCAI_AGENT_ALLOW_UNSIGNED_UPDATE=true`
+  (waives only a MISSING signature, logged loudly) and `SENCAI_AGENT_ALLOW_DOWNGRADE=true`.
 
 Verifying a downloaded binary (key-based — requires `cosign.pub`,
 not a certificate):

@@ -2,18 +2,69 @@ package update_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 
 	"github.com/sencai/sencai-agent/internal/update"
 )
+
+// testSigner is a throwaway P-256 key standing in for the KMS release signing
+// key: its public half is what the tests "compile into" the updater, its
+// private half signs the fake releases served by releaseServer.
+type testSigner struct {
+	key    *ecdsa.PrivateKey
+	pubPEM []byte
+}
+
+func newTestSigner() *testSigner {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		panic(err)
+	}
+	return &testSigner{key: key, pubPEM: pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})}
+}
+
+// sign returns what `cosign sign-blob --output-signature` writes: the base64
+// of the DER ECDSA signature over SHA-256 of the blob.
+func (s *testSigner) sign(blob []byte) string {
+	digest := sha256.Sum256(blob)
+	sig, err := ecdsa.SignASN1(rand.Reader, s.key, digest[:])
+	if err != nil {
+		panic(err)
+	}
+	return base64.StdEncoding.EncodeToString(sig)
+}
+
+// defaultSigner is pinned for the whole package (TestMain) so the existing
+// success-path tests keep working with signature verification mandatory;
+// tests that exercise key handling override it with SetPinnedKeysForTest.
+var defaultSigner *testSigner
+
+func TestMain(m *testing.M) {
+	defaultSigner = newTestSigner()
+	restore := update.SetPinnedKeysForTest(defaultSigner.pubPEM)
+	code := m.Run()
+	restore()
+	os.Exit(code)
+}
 
 func TestVerifyChecksum(t *testing.T) {
 	tmp := t.TempDir()
@@ -129,34 +180,78 @@ func TestRollback_RestoresBackup(t *testing.T) {
 	}
 }
 
+// releaseOpts shapes a fake GCS-mirror release for releaseServerWith.
+type releaseOpts struct {
+	version, arch string
+	content       []byte
+	badChecksum   bool
+	// signer signs the release (defaultSigner when nil).
+	signer *testSigner
+	// signedContent is what the signature is computed over (content when nil)
+	// — set it to something else to model a signature of a different file.
+	signedContent []byte
+	// omitSig serves no .sig at all (404).
+	omitSig bool
+	// rawSig, when non-empty, is served verbatim as the .sig.
+	rawSig string
+	// hits counts every request the server receives.
+	hits *int32
+}
+
 // releaseServer builds an httptest.Server serving a fake GCS-mirror layout
-// (<base>/<version>/sencai-agent-linux-<arch>, .../checksums.txt) for the
+// (<base>/<version>/sencai-agent-linux-<arch>, .sig, checksums.txt) for the
 // given version/content, mirroring install.sh's real bucket layout closely
 // enough for CheckAndApply's own HTTP client to exercise for real (no
-// network call is mocked below the http.Client level).
+// network call is mocked below the http.Client level). The release is
+// validly signed by defaultSigner.
 func releaseServer(t *testing.T, version, arch string, content []byte, badChecksum bool) *httptest.Server {
 	t.Helper()
-	binaryName := fmt.Sprintf("sencai-agent-linux-%s", arch)
-	sum := sha256.Sum256(content)
+	return releaseServerWith(t, releaseOpts{version: version, arch: arch, content: content, badChecksum: badChecksum})
+}
+
+func releaseServerWith(t *testing.T, o releaseOpts) *httptest.Server {
+	t.Helper()
+	binaryName := fmt.Sprintf("sencai-agent-linux-%s", o.arch)
+	sum := sha256.Sum256(o.content)
 	checksumHex := hex.EncodeToString(sum[:])
-	if badChecksum {
+	if o.badChecksum {
 		checksumHex = "0000000000000000000000000000000000000000000000000000000000000000"
+	}
+	signer := o.signer
+	if signer == nil {
+		signer = defaultSigner
+	}
+	signed := o.signedContent
+	if signed == nil {
+		signed = o.content
 	}
 
 	mux := http.NewServeMux()
-	prefix := "/" + version + "/"
+	prefix := "/" + o.version + "/"
 	mux.HandleFunc(prefix+binaryName, func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write(content)
+		_, _ = w.Write(o.content)
 	})
 	mux.HandleFunc(prefix+"checksums.txt", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "%s  %s\n", checksumHex, binaryName)
 	})
-	// No cosign.pub/.sig served — verifyCosignIfAvailable only runs when the
-	// `cosign` binary is on PATH, which golang:1.22-alpine (the CI/test
-	// image this repo documents) does not ship, so that branch is exercised
-	// as "skip, not installed" here — same as install.sh's own documented
-	// fallback.
-	srv := httptest.NewServer(mux)
+	// Deliberately NO cosign.pub on the mirror: the updater must not ask for it.
+	if !o.omitSig {
+		mux.HandleFunc(prefix+binaryName+".sig", func(w http.ResponseWriter, r *http.Request) {
+			if o.rawSig != "" {
+				_, _ = w.Write([]byte(o.rawSig))
+				return
+			}
+			_, _ = w.Write([]byte(signer.sign(signed)))
+		})
+	}
+	var handler http.Handler = mux
+	if o.hits != nil {
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(o.hits, 1)
+			mux.ServeHTTP(w, r)
+		})
+	}
+	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	return srv
 }

@@ -1,14 +1,22 @@
 // Package update implements self-update for the sencai-agent binary.
-// Update flow: download new binary → verify SHA256 checksum (mandatory,
-// fail-closed) → optional cosign signature verification → healthcheck the
-// downloaded binary → atomic replace → healthcheck the replaced binary →
-// rollback if that second healthcheck fails.
+//
+// Update flow: validate the target version (path-safe, not a downgrade) →
+// download the new binary → verify its SHA256 checksum → verify its release
+// signature against the public key compiled into THIS binary (mandatory,
+// fail-closed, see signature.go) → only then run it for a `--version`
+// healthcheck → atomic replace → healthcheck the replaced binary → rollback
+// if that second healthcheck fails.
+//
+// The agent runs as root on customer hosts, so "run the downloaded file"
+// (the healthcheck is an exec) must never happen before the file is proven to
+// come from the release signing key.
 package update
 
 import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -20,6 +28,27 @@ import (
 	"strings"
 	"time"
 )
+
+// Environment switches. Both default to off, both are read by the agent
+// process itself (a systemd drop-in on the host, not something the gateway
+// can send), and both are logged loudly when used.
+const (
+	// AllowUnsignedEnv=true lets an update proceed when the release carries no
+	// signature (or the build carries no key to check it with). It never
+	// accepts a signature that is present and does not verify. Meant for
+	// development hosts running unsigned local builds; a production host must
+	// not set it.
+	AllowUnsignedEnv = "SENCAI_AGENT_ALLOW_UNSIGNED_UPDATE"
+	// AllowDowngradeEnv=true lets the updater move to a LOWER version than the
+	// running one (an operator-driven rollback). Without it a downgrade is
+	// refused, so a replayed old (signed, but vulnerable) release cannot be
+	// forced onto the fleet.
+	AllowDowngradeEnv = "SENCAI_AGENT_ALLOW_DOWNGRADE"
+)
+
+// ErrDowngrade is returned when the target version is lower than the running
+// one and downgrades were not explicitly allowed.
+var ErrDowngrade = errors.New("refusing to downgrade")
 
 // DownloadBaseURL is the base URL release artifacts are downloaded from —
 // the same public GCS mirror install.sh and .github/workflows/release.yml
@@ -84,6 +113,11 @@ type Updater struct {
 	currentVersion string
 	agentID        string
 	httpClient     *http.Client
+
+	// AllowDowngrade permits a target version lower than the running one.
+	// New seeds it from SENCAI_AGENT_ALLOW_DOWNGRADE; the CLI's
+	// --allow-downgrade sets it for a single manual run.
+	AllowDowngrade bool
 }
 
 // New creates a new Updater.
@@ -92,6 +126,7 @@ func New(currentVersion, agentID string) *Updater {
 		currentVersion: currentVersion,
 		agentID:        agentID,
 		httpClient:     &http.Client{Timeout: downloadTimeout},
+		AllowDowngrade: os.Getenv(AllowDowngradeEnv) == "true",
 	}
 }
 
@@ -114,21 +149,38 @@ func New(currentVersion, agentID string) *Updater {
 // receiving targetVersion (see handleUpdateAvailable's doc comment for the
 // full reasoning).
 //
-// Fail-closed at every step: a missing/unparseable checksum entry, a
-// checksum mismatch, or a present-but-failing cosign signature all abort
-// BEFORE any replacement of the running binary. AtomicReplace only runs
-// after the downloaded binary has both a verified checksum and a passing
-// `--version` healthcheck; if the POST-replace healthcheck then fails,
-// Rollback restores the previous binary and CheckAndApply returns an error
-// (not a partial/ambiguous success).
+// Fail-closed at every step: an invalid or lower target version, a
+// missing/unparseable checksum entry, a checksum mismatch, a missing or
+// non-verifying release signature all abort BEFORE the downloaded file is
+// executed and before any replacement of the running binary. The `--version`
+// healthcheck (an exec of downloaded code) runs only after the signature
+// verified; AtomicReplace only runs after that healthcheck passed; if the
+// POST-replace healthcheck then fails, Rollback restores the previous binary
+// and CheckAndApply returns an error (not a partial/ambiguous success).
 func (u *Updater) CheckAndApply(ctx context.Context, targetVersion string, ring int) (bool, string, error) {
 	if targetVersion == "" {
 		log.Printf("update: no target version supplied (ring %d%%) — nothing to check", ring)
 		return false, u.currentVersion, nil
 	}
-	if targetVersion == u.currentVersion {
-		log.Printf("update: already at requested version %s (ring %d%%)", targetVersion, ring)
-		return false, u.currentVersion, nil
+	// First thing, before any I/O: targetVersion goes into the download URL.
+	if err := ValidateTargetVersion(targetVersion); err != nil {
+		return false, u.currentVersion, err
+	}
+	target, _ := parseSemver(targetVersion)
+	if current, ok := parseSemver(u.currentVersion); ok {
+		switch c := compareSemver(target, current); {
+		case c == 0:
+			log.Printf("update: already at requested version %s (ring %d%%)", targetVersion, ring)
+			return false, u.currentVersion, nil
+		case c < 0:
+			if !u.AllowDowngrade {
+				return false, u.currentVersion, fmt.Errorf("%w from %s to %s (set %s=true or pass --allow-downgrade to roll back deliberately)",
+					ErrDowngrade, u.currentVersion, targetVersion, AllowDowngradeEnv)
+			}
+			log.Printf("update: WARNING: downgrading %s -> %s (downgrade explicitly allowed)", u.currentVersion, targetVersion)
+		}
+	} else {
+		log.Printf("update: running version %q is not a release version, so the update order cannot be checked — continuing to %s", u.currentVersion, targetVersion)
 	}
 
 	execPath, err := resolveExecPath()
@@ -169,8 +221,10 @@ func (u *Updater) CheckAndApply(ctx context.Context, targetVersion string, ring 
 	}
 	log.Printf("update: checksum verified for %s (%s)", binaryName, expectedHex)
 
-	if err := u.verifyCosignIfAvailable(ctx, versionBaseURL, binaryName, tmpBinaryPath, tmpDir); err != nil {
-		return false, u.currentVersion, fmt.Errorf("cosign verification failed: %w", err)
+	// Mandatory release signature, checked against the key compiled into this
+	// binary. Nothing downloaded has been executed up to this point.
+	if err := u.verifyReleaseSignature(ctx, versionBaseURL, binaryName, tmpBinaryPath, tmpDir); err != nil {
+		return false, u.currentVersion, fmt.Errorf("signature verification failed: %w", err)
 	}
 
 	if err := os.Chmod(tmpBinaryPath, 0o755); err != nil {
@@ -255,52 +309,54 @@ func findChecksum(checksumsPath, binaryName string) (string, error) {
 	return "", fmt.Errorf("no checksum entry for %q in manifest", binaryName)
 }
 
-// verifyCosignIfAvailable performs the SAME optional, best-effort cosign
-// key-based verification install.sh already does — mandatory sha256
-// (VerifyChecksum, already run before this is called) is the baseline;
-// cosign is additional provenance on top of it. Mirrors install.sh's own
-// framing exactly:
-//   - cosign binary not on PATH → skip verification, log why, proceed
-//     (sha256 checksum already verified is the mandatory floor).
-//   - signature or public key not fetchable → treat as "not available for
-//     this artifact yet", skip, proceed (does not fail the whole update
-//     over release-mirror lag).
-//   - cosign present AND signature/key fetched AND verification fails →
-//     fail closed, refuse the update (matches install.sh's own refusal).
-func (u *Updater) verifyCosignIfAvailable(ctx context.Context, versionBaseURL, binaryName, binaryPath, tmpDir string) error {
-	cosignPath, err := exec.LookPath("cosign")
-	if err != nil {
-		log.Printf("update: cosign not installed — skipping optional signature verification (sha256 checksum above is the mandatory baseline)")
+// signatureUnavailableError marks a failure to OBTAIN something needed to
+// check the release signature (no .sig published, no key in this build) as
+// opposed to a signature that is present and wrong. Only the former can be
+// waived by SENCAI_AGENT_ALLOW_UNSIGNED_UPDATE.
+type signatureUnavailableError struct{ reason error }
+
+func (e *signatureUnavailableError) Error() string { return e.reason.Error() }
+func (e *signatureUnavailableError) Unwrap() error { return e.reason }
+
+// verifyReleaseSignature requires binaryPath to carry a valid signature by the
+// release signing key pinned in this binary (see signature.go).
+//
+// There is no "skip" path:
+//   - no .sig published for the artifact → the update fails;
+//   - this build carries no usable key → the update fails;
+//   - a signature that does not verify → the update fails, always.
+//
+// The first two can be waived, on a development host only, with
+// SENCAI_AGENT_ALLOW_UNSIGNED_UPDATE=true, which is logged as a warning on every
+// use. The public key is NEVER fetched from the mirror: a key served next to the
+// binary proves nothing about who produced the binary.
+func (u *Updater) verifyReleaseSignature(ctx context.Context, versionBaseURL, binaryName, binaryPath, tmpDir string) error {
+	err := u.checkReleaseSignature(ctx, versionBaseURL, binaryName, binaryPath, tmpDir)
+	if err == nil {
+		log.Printf("update: release signature verified for %s", binaryName)
 		return nil
 	}
+	var unavailable *signatureUnavailableError
+	if errors.As(err, &unavailable) && os.Getenv(AllowUnsignedEnv) == "true" {
+		log.Printf("update: WARNING: installing %s WITHOUT a verified release signature (%v) because %s=true — never use this on a production host", binaryName, err, AllowUnsignedEnv)
+		return nil
+	}
+	if errors.As(err, &unavailable) {
+		return fmt.Errorf("%w (updates must be signed; %s=true waives this on a development host only)", err, AllowUnsignedEnv)
+	}
+	return err
+}
 
+func (u *Updater) checkReleaseSignature(ctx context.Context, versionBaseURL, binaryName, binaryPath, tmpDir string) error {
+	keys, err := pinnedKeys()
+	if err != nil {
+		return &signatureUnavailableError{reason: err}
+	}
 	sigPath := filepath.Join(tmpDir, binaryName+".sig")
-	pubKeyPath := filepath.Join(tmpDir, "cosign.pub")
-
 	if err := u.downloadFile(ctx, versionBaseURL+"/"+binaryName+".sig", sigPath); err != nil {
-		log.Printf("update: cosign signature not available (%v) — skipping optional verification", err)
-		return nil
+		return &signatureUnavailableError{reason: fmt.Errorf("release signature not available: %w", err)}
 	}
-	if err := u.downloadFile(ctx, versionBaseURL+"/cosign.pub", pubKeyPath); err != nil {
-		log.Printf("update: cosign public key not available (%v) — skipping optional verification", err)
-		return nil
-	}
-
-	cctx, cancel := context.WithTimeout(ctx, healthcheckTimeout)
-	defer cancel()
-	// #nosec G204 -- cosignPath comes from exec.LookPath, args are our own
-	// downloaded artifact paths (temp dir we created), not user input.
-	cmd := exec.CommandContext(cctx, cosignPath, "verify-blob",
-		"--key", pubKeyPath,
-		"--signature", sigPath,
-		binaryPath,
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("cosign verify-blob: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	log.Printf("update: cosign signature verified for %s", binaryName)
-	return nil
+	return verifyBlobSignature(binaryPath, sigPath, keys)
 }
 
 // healthcheckBinary runs `<binPath> --version` and confirms it exits 0 and

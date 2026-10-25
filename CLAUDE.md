@@ -86,6 +86,8 @@ internal/
                               # seal open, proof signing, result codes, payload decoding, read-only policy file,
                               # file + env writers, manifest, revoke cleanup, frame Handler (handler.go), report (report.go)
   update/updater.go           # self-update: CheckAndApply, VerifyChecksum, AtomicReplace, Rollback, RingAssignment
+  update/version.go           # target-version validation (path-safe) + semver ordering (anti-downgrade)
+  update/signature.go         # mandatory release-signature check against the key compiled in (go:embed cosign.pub)
   whitelist/whitelist.go      # deny-by-default capability whitelist
   ws/client.go                # WSS+mTLS client, heartbeat, reconnect, revoke, whitelist-gated capabilities
   ws/secretdelivery.go        # glue: routes secret_delivery / secret_material(_refused) to secretdelivery.Handler
@@ -663,10 +665,8 @@ the version/ring and always returned `(false, currentVersion, nil)`):
   `checksums.txt` from the same public GCS mirror `install.sh` uses
   (`update.DownloadBaseURL`, a `var`, not a `const`, so tests can
   redirect it), verifies SHA-256 (fail-closed — a missing/mismatched
-  checksum means no swap), optionally verifies the cosign signature
-  (same best-effort pattern as `install.sh`: a missing `cosign` binary
-  or an unreachable `.sig`/`cosign.pub` is skipped with a log line, but
-  a PRESENT `cosign` with a FAILED verification aborts the update),
+  checksum means no swap), then verifies the release signature
+  (mandatory, see "Update trust" below), only then
   health-checks the downloaded binary (`<binary> --version` must
   contain `targetVersion` — cobra's built-in `--version` flag satisfies
   this automatically, because the release build injects `AgentVersion`
@@ -681,6 +681,43 @@ the version/ring and always returned `(false, currentVersion, nil)`):
   gateway push, or an operator via the CLI flag) already selected this
   specific instance, so `CheckAndApply` doesn't re-check the ring as a
   second gate.
+
+**Update trust (changed 2026-10-25).** The agent runs as root on customer
+hosts and replaces itself, so `CheckAndApply` is strict, in this order:
+
+1. `targetVersion` must match `^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$`
+   (`update.ValidateTargetVersion`, at most 64 characters) BEFORE any network
+   I/O — it is concatenated into the download URL, so `..`, `/`, `?` must never
+   get that far. agent-gateway applies the same regex before it pushes
+   `update_available`.
+2. A version LOWER than the running one is refused (`update.ErrDowngrade`; semver
+   ordering, prerelease below its release, `v` prefix optional) unless
+   `SENCAI_AGENT_ALLOW_DOWNGRADE=true` is in the service's environment or
+   `sencai-agent update --allow-downgrade` is used. This stops a replayed old —
+   validly signed, but vulnerable — release from being pushed to the fleet. The
+   same version (in any spelling) is a no-op that downloads nothing.
+3. The binary and `checksums.txt` are downloaded and the SHA-256 is checked.
+4. The `.sig` (base64 DER ECDSA over the SHA-256 of the binary, what `cosign
+   sign-blob --output-signature` writes) is verified IN-PROCESS against the
+   public key compiled into THIS binary (`internal/update/cosign.pub`,
+   `go:embed`; GCP KMS `agent-signing`, EC P-256). No `cosign` binary is needed
+   on the host. The key is never downloaded: a key served next to the binary
+   proves nothing. A missing `.sig`, a build without a usable key, or a
+   signature that does not verify makes the update FAIL.
+   `SENCAI_AGENT_ALLOW_UNSIGNED_UPDATE=true` waives only the first two (no
+   signature published / no key in the build), logs a WARNING on every use and
+   is meant for development hosts; a signature that is present and wrong is
+   fatal even with it.
+5. Only now is the downloaded file executed (`--version` healthcheck), then
+   swapped in; a failing post-swap healthcheck rolls back.
+
+`cosign.pub` may hold several PEM public keys (key rotation: ship a release
+that pins old+new, then sign with the new key). `TestEmbeddedKeyIsUsable` and
+`scripts/check-pinned-key.sh` (CI and `release.yml`) fail a placeholder or a key
+that is not the one KMS exports. `SENCAI_AGENT_ALLOW_UNSIGNED_UPDATE` and
+`SENCAI_AGENT_ALLOW_DOWNGRADE` are read from the agent's own environment (a
+systemd drop-in) — the gateway cannot send them — and only the exact value
+`true` enables them.
 
 The `sencai-agent update` command requires a locally granted
 `agent:update` capability (deny-by-default, same discipline as
