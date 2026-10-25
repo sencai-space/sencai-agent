@@ -8,6 +8,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Security (2026-10-25 — WebSocket read limit, bounded exec output)
+
+- **`readLoop` calls `conn.SetReadLimit(4 MiB)`.** Server-push frames are small (capabilities, probe definitions, a runbook, an exec command, sealed secret material), but gorilla/websocket buffers a frame of any size in memory, so whoever sat on the gateway side of the channel could exhaust the memory of every agent with one message. An oversized frame now ends the session with `websocket: read limit exceeded` and the agent reconnects.
+- **`exec` keeps at most 256 KiB of stdout and 256 KiB of stderr** (`outcap`, followed by a `[output truncated ...]` marker). The result travels back as one frame that agent-gateway now limits to 4 MiB by default (and closes the connection when exceeded); unbounded capture would have lost both the result and the connection for a chatty command, and held the whole output in memory. **Behaviour change:** `exec` results longer than 256 KiB per stream are truncated.
+- Verified: `go vet`, `go test ./...`. New tests: `exec` output is capped and marked, small output untouched, an oversized frame ends `readLoop` with `ErrReadLimit`, a 1 MiB frame is still read.
+
 ### Security (2026-10-25 — runbook actions: parameter limits, bounded output)
 
 - **`clear_disk_space`**: `path` must be under `/tmp`, `/var/tmp`, `/var/log` or `/var/cache`, checked on the symlink-RESOLVED path (`filepath.EvalSymlinks`; a link under `/tmp` pointing at `/etc` is refused, `..` elements are refused, the path must exist); `/`, `/etc`, `/usr`, `/boot`, `/home`, `/root` and every other location are refused. `older_than_days` must be a whole number from 1 to 3650 (default 30; `+5`, `5.5`, `0`, `1e9` and friends are refused). `find` now runs with `-xdev` so it never descends into another mount. Before, `path: "/"` was accepted. Residual: a race on a path component inside a directory writable by other users (`/tmp/<dir>` swapped for a symlink between check and `find`) is not closable from here — point the action at a root-owned directory.

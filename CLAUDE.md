@@ -1213,6 +1213,16 @@ purely on whitespace and run as argv (`exec.CommandContext`), **never**
 through a shell — quoting/escaping in `command` doesn't behave like a
 shell would, it's just split literally on whitespace.
 
+**Size limits (2026-10-25).** The result of an `exec` is one frame that
+agent-gateway limits (`WS_MAX_MESSAGE_BYTES`, 4 MiB by default; an
+oversized frame closes the agent's connection), so the agent keeps at most
+256 KiB of stdout and, separately, 256 KiB of stderr
+(`maxExecStreamBytes`), followed by a marker line `[output truncated: only
+the first N bytes were kept]` when output was discarded. The agent also bounds
+what it reads: `readLoop` sets `SetReadLimit(4 MiB)`
+(`maxServerMessageBytes`), so an oversized server-push frame ends the session
+(the agent reconnects) instead of being buffered in memory.
+
 Patch apply (`POST /dispatch-patch-apply` on agent-gateway). Before this
 was wired up, the `patch_management:apply` capability could be granted
 from the UI, but the agent never reacted to any server-push message of

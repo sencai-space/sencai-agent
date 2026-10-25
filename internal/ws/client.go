@@ -6,7 +6,6 @@
 package ws
 
 import (
-	"bytes"
 	"context"
 	"crypto"
 	"crypto/tls"
@@ -28,6 +27,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/config"
 	"github.com/sencai/sencai-agent/internal/inventory"
 	"github.com/sencai/sencai-agent/internal/metrics"
+	"github.com/sencai/sencai-agent/internal/outcap"
 	"github.com/sencai/sencai-agent/internal/patch"
 	"github.com/sencai/sencai-agent/internal/probe"
 	"github.com/sencai/sencai-agent/internal/pushgateway"
@@ -47,6 +47,21 @@ const (
 	// stableThreshold is how long a connection must hold up before the
 	// backoff resets to its default value.
 	stableThreshold = 30 * time.Second
+
+	// maxServerMessageBytes bounds ONE server-push message the agent will read.
+	// Gateway-to-agent frames are small (capabilities, probe definitions, a
+	// runbook, an exec command, sealed secret material: a few KiB at most), so
+	// 4 MiB is generous. Without a limit gorilla/websocket buffers a frame of
+	// any size in memory, and whoever controls the gateway side of the channel
+	// — a compromised gateway, a hijacked connection — could exhaust the memory
+	// of every agent on the fleet with one message.
+	maxServerMessageBytes = 4 << 20
+
+	// maxExecStreamBytes bounds the stdout and, separately, the stderr kept from
+	// an `exec` command. The result travels back as ONE frame that
+	// agent-gateway limits to 4 MiB by default (and drops the connection when
+	// exceeded): 256 KiB per stream, even fully JSON-escaped, stays below that.
+	maxExecStreamBytes = 256 << 10
 )
 
 // errRevoked is a sentinel signalling that the agent has been revoked and should shut down cleanly.
@@ -486,6 +501,9 @@ func (c *Client) sendHeartbeat(conn *websocket.Conn) error {
 
 // readLoop reads server-push messages and handles them.
 func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
+	// Bound a single message; an oversized one ends the read loop with
+	// websocket.ErrReadLimit and the session reconnects.
+	conn.SetReadLimit(maxServerMessageBytes)
 	for {
 		// If the context was cancelled, terminate (otherwise the read would hang).
 		if err := ctx.Err(); err != nil {
@@ -776,12 +794,14 @@ func (c *Client) handleExec(ctx context.Context, msg serverMsg) {
 		defer cancel()
 
 		start := time.Now()
-		var stdout, stderr bytes.Buffer
+		// Capped: see maxExecStreamBytes.
+		stdout := &outcap.Buffer{Limit: maxExecStreamBytes}
+		stderr := &outcap.Buffer{Limit: maxExecStreamBytes}
 		// #nosec G204 -- argv comes from a capability-gated remote-exec
 		// dispatch (F2.FLEET.07); never shell-interpreted, see handleExec doc.
 		cmd := exec.CommandContext(execCtx, fields[0], fields[1:]...)
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
 		runErr := cmd.Run()
 		duration := time.Since(start)
 
