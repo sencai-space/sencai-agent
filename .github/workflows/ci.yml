@@ -19,6 +19,15 @@ jobs:
       - run: go build ./...
       - run: go vet ./...
       - run: go test ./... -timeout 30s
+      # The release signing PUBLIC key lives in two places (compiled into the agent:
+      # internal/update/cosign.pub, and pinned in install.sh); they must be equal and
+      # real keys. release.yml additionally compares them with the KMS export.
+      - name: Pinned signing key is consistent
+        run: bash scripts/check-pinned-key.sh
+      - name: install.sh signature verification (openssl path, real cosign fixture)
+        run: bash scripts/test-install-verify.sh
+      - name: shellcheck
+        run: shellcheck install.sh scripts/check-pinned-key.sh scripts/test-install-verify.sh
       # internal/secretdelivery has root-only negative tests (files owned by
       # another uid, symlink and permission refusals) that SKIP for the
       # unprivileged runner user -- so the step above runs them as skips and

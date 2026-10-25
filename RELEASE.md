@@ -135,15 +135,35 @@ pushing a new root-privileged binary to every customer host deserves a human.
 
 ---
 
-## 5. Known gap — the self-updater trusts the mirror
+## 5. The agent pins the signing key (closed 2026-10-25)
 
-`internal/update/updater.go` verifies the SHA-256 checksum unconditionally
-(fail-closed), but its cosign check is **best-effort**: it skips silently when
-cosign is not installed or when the signature/key cannot be fetched, and it
-downloads `cosign.pub` from the same origin as the binary. Anyone who can serve
-that bucket can serve a matching binary, signature and public key together.
+Until 2026-10-25 the self-updater's signature check was best-effort and it
+downloaded `cosign.pub` from the same bucket as the binary, so anyone able to
+write that bucket could serve a binary, a signature and a matching key together.
+Now:
 
-Signing the release is a precondition for closing this, not a substitute. The fix
-is to pin the expected public key (or its fingerprint) into the agent at build
-time and make verification mandatory. `install.sh` has the same property. Tracked
-separately; it is agent code, not release-pipeline code.
+- `internal/update/cosign.pub` (`go:embed`) holds the signing public key and the
+  self-updater verifies every release against it, in-process, with no `cosign`
+  binary needed and no key download. A missing `.sig`, a build without a usable
+  key or a bad signature makes the update fail.
+- `install.sh` pins the same key (`write_pinned_pubkey`).
+- `scripts/check-pinned-key.sh` keeps the copies in step. `release.yml` runs it
+  with the key exported from KMS (`dist/cosign.pub`) before anything is signed or
+  published, so **a release whose signing key is not the pinned one is refused**;
+  CI runs it without an argument (agent key == installer key).
+
+**Key rotation.** Add the new public key as an additional PEM block to
+`internal/update/cosign.pub` and to `install.sh` (the check script accepts a
+pinned set that contains the exported key), release that version signed with the
+OLD key, wait until the fleet runs it, and only then switch `KMS_KEY_URI` to the
+new key version. Remove the old block in a later release. Rotating without that
+intermediate release leaves every deployed agent unable to verify updates.
+
+**Downgrade protection.** The updater refuses a lower version than the running
+one (`SENCAI_AGENT_ALLOW_DOWNGRADE=true` on the host, or `sencai-agent update
+--allow-downgrade`, for a deliberate rollback).
+
+**What is still not covered** — the commands and capabilities the gateway pushes
+over the WS channel are not signed by a long-lived key, so a compromised gateway
+or backend can still direct what an enrolled agent does (including offering it a
+signed, higher version). Tracked in `zranitelnosti.md` section 5.3.

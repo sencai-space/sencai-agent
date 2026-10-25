@@ -7,7 +7,8 @@
 #
 # Usage:
 #   curl -fsSL https://storage.googleapis.com/sencai-agent-downloads/latest/install.sh \
-#     | SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 SENCAI_TOKEN=xxx bash
+#     | SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 \
+#       SENCAI_GATEWAY_FINGERPRINT=<sha256> SENCAI_TOKEN=xxx bash
 #
 # Take the real command from the platform (POST /sencai-agents/generate-token):
 # it carries SENCAI_GATEWAY_FINGERPRINT too. Gateway host per environment:
@@ -16,6 +17,14 @@
 # certificate's SANs: after enrollment the WebSocket verifies it against
 # the gateway CA.
 #
+# The enrollment token never goes on a command line (it would be readable by
+# every local user in `ps` / /proc/<pid>/cmdline): pass it in the environment
+# or in a file (--token-file). --token still works but warns.
+#
+# Without a gateway fingerprint the installer REFUSES to enroll, unless you
+# say --insecure-tofu (or SENCAI_INSECURE_TOFU=true) and accept that the
+# enrollment connection is not authenticated.
+#
 set -euo pipefail
 
 INSTALL_DIR="/usr/local/bin"
@@ -23,8 +32,15 @@ BINARY_PATH="${INSTALL_DIR}/sencai-agent"
 CONFIG_DIR="/etc/sencai-agent"
 UNIT_PATH="/etc/systemd/system/sencai-agent.service"
 
-# Script directory (for dev/CI: prefer the local binary and unit file).
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" >/dev/null 2>&1 && pwd || echo "")"
+# Script directory (for dev/CI: prefer the local binary and unit file). Only
+# when this script is a real file: under `curl | bash` BASH_SOURCE[0] is empty
+# and $0 is just "bash", which would make "the script directory" the CURRENT
+# directory — and an executable called `sencai-agent` lying there would be
+# installed as root with no verification at all.
+SCRIPT_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd || echo "")"
+fi
 
 log()  { printf '[sencai-agent] %s\n' "$*"; }
 err()  { printf '[sencai-agent] ERROR: %s\n' "$*" >&2; }
@@ -36,24 +52,62 @@ usage() {
   cat >&2 <<'EOF'
 Sencai Agent installer
 
-Required environment variables:
-  SENCAI_GATEWAY_URL   URL of the agent-gateway (e.g. https://fleet.sencai.space:4400)
-  SENCAI_TOKEN         one-time enrollment token
-                       (alias: SENCAI_ENROLLMENT_TOKEN)
-
-Optional environment variables:
+Required (environment variables; the command printed by the platform sets them):
+  SENCAI_GATEWAY_URL           URL of the agent-gateway (e.g. https://fleet.sencai.space:4400)
   SENCAI_GATEWAY_FINGERPRINT   SHA-256 fingerprint of the gateway's TLS certificate
-                               (obtained out-of-band, e.g. alongside the enrollment
-                               token). Pins the trust-on-first-use enrollment
-                               connection against MITM. If not set, enrollment falls
-                               back to --insecure-tofu (no certificate verification)
-                               and prints a warning.
+                               (issued together with the enrollment token). Pins the
+                               trust-on-first-use enrollment connection against MITM.
+                               Without it the installer refuses to enroll unless
+                               --insecure-tofu is given.
+  the enrollment token, from ONE of (in this order):
+    --token-file FILE          first line of FILE (keep it mode 0600)
+    SENCAI_ENROLL_TOKEN        environment (aliases: SENCAI_TOKEN, SENCAI_ENROLLMENT_TOKEN)
+    --token TOKEN              DEPRECATED: visible to every local user in the process list
+
+Optional:
+  --insecure-tofu              enroll WITHOUT verifying the gateway certificate
+  SENCAI_INSECURE_TOFU=true    same as --insecure-tofu
+  SENCAI_COSIGN_PUBKEY_FILE    path to a PEM public key to verify release signatures
+                               against INSTEAD of the key pinned in this script
+                               (key rotation only; a key is never downloaded)
+
+When run from a pipe, pass options after `bash -s --`:
+  curl -fsSL <install.sh url> | SENCAI_GATEWAY_URL=... SENCAI_GATEWAY_FINGERPRINT=... \
+    bash -s -- --token-file /root/enroll-token
 
 Example:
   SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 SENCAI_TOKEN=xxx \
     SENCAI_GATEWAY_FINGERPRINT=<sha256> ./install.sh
 EOF
 }
+
+# --- arguments ---------------------------------------------------------------
+
+ARG_TOKEN=""
+ARG_TOKEN_FILE=""
+ARG_INSECURE_TOFU=false
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --token-file)
+      [ "$#" -ge 2 ] || { err "--token-file needs a file path"; exit 2; }
+      ARG_TOKEN_FILE="$2"; shift 2 ;;
+    --token-file=*)
+      ARG_TOKEN_FILE="${1#--token-file=}"; shift ;;
+    --token)
+      [ "$#" -ge 2 ] || { err "--token needs a value"; exit 2; }
+      ARG_TOKEN="$2"; shift 2 ;;
+    --token=*)
+      ARG_TOKEN="${1#--token=}"; shift ;;
+    --insecure-tofu)
+      ARG_INSECURE_TOFU=true; shift ;;
+    -h | --help)
+      usage; exit 0 ;;
+    *)
+      err "unknown argument: $1"
+      usage
+      exit 2 ;;
+  esac
+done
 
 # --- preflight ---------------------------------------------------------------
 
@@ -64,14 +118,57 @@ else
   exit 1
 fi
 
-# Token: accept SENCAI_TOKEN or its alias SENCAI_ENROLLMENT_TOKEN.
-SENCAI_TOKEN="${SENCAI_TOKEN:-${SENCAI_ENROLLMENT_TOKEN:-}}"
 SENCAI_GATEWAY_URL="${SENCAI_GATEWAY_URL:-}"
 SENCAI_GATEWAY_FINGERPRINT="${SENCAI_GATEWAY_FINGERPRINT:-}"
 
-if [ -z "${SENCAI_GATEWAY_URL}" ] || [ -z "${SENCAI_TOKEN}" ]; then
+# Enrollment token: file > environment > --token. It is only ever handed to
+# the enroll process through its environment (see the enrollment section),
+# never on a command line.
+SENCAI_TOKEN_VALUE=""
+if [ -n "${ARG_TOKEN_FILE}" ]; then
+  if [ ! -f "${ARG_TOKEN_FILE}" ] || [ ! -r "${ARG_TOKEN_FILE}" ]; then
+    err "--token-file ${ARG_TOKEN_FILE}: not a readable file"
+    exit 1
+  fi
+  if [ -n "$(find "${ARG_TOKEN_FILE}" -maxdepth 0 -perm /077 2>/dev/null)" ]; then
+    warn "${ARG_TOKEN_FILE} is readable by other users — chmod 600 it (and delete it after the install)"
+  fi
+  IFS= read -r SENCAI_TOKEN_VALUE < "${ARG_TOKEN_FILE}" || true
+elif [ -n "${SENCAI_ENROLL_TOKEN:-}" ]; then
+  SENCAI_TOKEN_VALUE="${SENCAI_ENROLL_TOKEN}"
+elif [ -n "${SENCAI_TOKEN:-}" ]; then
+  SENCAI_TOKEN_VALUE="${SENCAI_TOKEN}"
+elif [ -n "${SENCAI_ENROLLMENT_TOKEN:-}" ]; then
+  SENCAI_TOKEN_VALUE="${SENCAI_ENROLLMENT_TOKEN}"
+elif [ -n "${ARG_TOKEN}" ]; then
+  warn "--token puts the enrollment token on the command line, where every local user can read it"
+  warn "(ps, /proc/<pid>/cmdline). Use --token-file <file> or SENCAI_ENROLL_TOKEN=<token> instead."
+  SENCAI_TOKEN_VALUE="${ARG_TOKEN}"
+fi
+# Whitespace/CR from a copied file or pasted value would make the token fail
+# on the gateway with a message that points at the wrong thing.
+SENCAI_TOKEN_VALUE="$(printf '%s' "${SENCAI_TOKEN_VALUE}" | tr -d '[:space:]')"
+unset SENCAI_TOKEN SENCAI_ENROLLMENT_TOKEN SENCAI_ENROLL_TOKEN
+
+INSECURE_TOFU="${ARG_INSECURE_TOFU}"
+if [ "${SENCAI_INSECURE_TOFU:-}" = "true" ]; then
+  INSECURE_TOFU=true
+fi
+
+if [ -z "${SENCAI_GATEWAY_URL}" ] || [ -z "${SENCAI_TOKEN_VALUE}" ]; then
   err "missing required environment variables"
   usage
+  exit 1
+fi
+
+# No fingerprint, no enrollment — decided BEFORE anything is downloaded or
+# installed, so a refused run leaves the host untouched. Enrolling without it
+# lets anyone who can intercept the connection steal the one-time token or
+# substitute their own CA, which the agent would then trust for its whole life.
+if [ -z "${SENCAI_GATEWAY_FINGERPRINT}" ] && [ "${INSECURE_TOFU}" != "true" ]; then
+  err "SENCAI_GATEWAY_FINGERPRINT is not set — refusing to enroll without a way to authenticate the gateway."
+  err "Ask whoever issued the enrollment token for the gateway certificate fingerprint, or accept the"
+  err "man-in-the-middle risk explicitly with --insecure-tofu (SENCAI_INSECURE_TOFU=true)."
   exit 1
 fi
 
@@ -107,24 +204,105 @@ log "detected architecture: ${ARCH}"
 # Distribution: this repo is private, so GitHub Releases aren't anonymously
 # downloadable — this script instead targets the public GCS bucket that
 # release.yml mirrors to on every tagged release (see
-# .github/workflows/release.yml). That mirror is the actual distribution
-# path: it's the one place where the binary, checksums.txt, .sig files, and
-# cosign.pub all live together for a single point of verification.
+# .github/workflows/release.yml). That mirror carries the binary,
+# checksums.txt and the .sig files. It does NOT supply the key the signature
+# is checked against: that key is pinned inside this script (below).
 GCS_BASE_URL="https://storage.googleapis.com/sencai-agent-downloads"
 BINARY_URL="${BINARY_URL:-${GCS_BASE_URL}/latest/sencai-agent-linux-${ARCH}}"
 CHECKSUMS_URL="${CHECKSUMS_URL:-${GCS_BASE_URL}/latest/checksums.txt}"
-# Optional cosign key-based verification (see below) — release.yml mirrors
-# the signature file and the KMS public key to the same place as the binary.
 SIG_URL="${SIG_URL:-${BINARY_URL}.sig}"
-COSIGN_PUBKEY_URL="${COSIGN_PUBKEY_URL:-${GCS_BASE_URL}/latest/cosign.pub}"
 BINARY_NAME="sencai-agent-linux-${ARCH}"
+
+# --- pinned release signing key -----------------------------------------------
+#
+# Public half of the GCP KMS key `agent-signing` (EC P-256) that signs every
+# release artifact. A key downloaded from the same bucket as the binary proves
+# nothing — whoever can write the bucket can serve a binary, a signature and a
+# matching key together — so the key is part of this script instead. It must
+# equal internal/update/cosign.pub (the key compiled into the agent) and the
+# key release.yml exports from KMS; scripts/check-pinned-key.sh enforces that in
+# CI and at release time.
+write_pinned_pubkey() {
+  cat > "$1" <<'PINNED_KEY_EOF'
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEK8fAjBqCYvtRJ/OisRJArMYZS1G4
+aFIeGJGg2MXSWa+wWYAMiDJIbeTX+lLRr4BGdPjlGKnkELdasrdsTkP5xw==
+-----END PUBLIC KEY-----
+PINNED_KEY_EOF
+}
+
+# verify_release_signature <file> <signature-file> <public-key-file>
+#
+# The key file may hold several PEM public keys (key rotation: a release pins
+# old+new); the signature is valid if ANY of them verifies it.
+#
+# cosign installed   -> `cosign verify-blob`, MANDATORY: a failure aborts.
+# else openssl       -> the same ECDSA/SHA-256 check with `openssl dgst -verify`
+#                       (cosign's .sig is the base64 of a DER ECDSA signature),
+#                       MANDATORY: a failure aborts.
+# neither            -> loud warning, the sha256 check is all there is.
+# Returns 0 = verified or no verifier available, 1 = verification failed.
+verify_release_signature() {
+  local file="$1" sig="$2" keys="$3"
+  local verifier=""
+  if command -v cosign &>/dev/null; then
+    verifier="cosign"
+  elif command -v openssl &>/dev/null && command -v base64 &>/dev/null; then
+    verifier="openssl"
+  else
+    warn "=============================================================="
+    warn "  NO SIGNATURE VERIFICATION: neither cosign nor openssl is installed."
+    warn "  Only the SHA-256 checksum from the same download location was"
+    warn "  checked, which does not protect against a tampered download"
+    warn "  location. Install cosign (or openssl) and re-run to verify the"
+    warn "  KMS-signed release against the key pinned in this installer."
+    warn "=============================================================="
+    return 0
+  fi
+
+  local work
+  work="$(mktemp -d)"
+  # One file per PEM block.
+  awk -v dir="${work}" '
+    /^-----BEGIN PUBLIC KEY-----/ { n++; f = dir "/key" n ".pem" }
+    f { print > f }
+    /^-----END PUBLIC KEY-----/   { close(f); f = "" }
+  ' "${keys}"
+
+  local der="${work}/sig.der" k rc=1 out="" last=""
+  if [ "${verifier}" = "openssl" ]; then
+    if ! base64 -d < "${sig}" > "${der}" 2>/dev/null; then
+      err "the signature file is not valid base64"
+      rm -rf "${work}"
+      return 1
+    fi
+  fi
+  log "verifying the release signature with ${verifier} (pinned key)"
+  for k in "${work}"/key*.pem; do
+    [ -f "${k}" ] || continue
+    if [ "${verifier}" = "cosign" ]; then
+      out="$(cosign verify-blob --key "${k}" --signature "${sig}" "${file}" 2>&1)" && rc=0
+    else
+      out="$(openssl dgst -sha256 -verify "${k}" -signature "${der}" "${file}" 2>&1)" && rc=0
+    fi
+    last="${out}"
+    [ "${rc}" -eq 0 ] && break
+  done
+  rm -rf "${work}"
+  if [ "${rc}" -eq 0 ]; then
+    log "release signature verified (${verifier})"
+  else
+    err "${verifier}: ${last:-no usable public key}"
+  fi
+  return "${rc}"
+}
 
 # --- binary installation ------------------------------------------------------
 
 install -d -m 0755 "${INSTALL_DIR}"
 
 if [ -n "${SCRIPT_DIR}" ] && [ -x "${SCRIPT_DIR}/sencai-agent" ]; then
-  log "using local binary ${SCRIPT_DIR}/sencai-agent"
+  log "using local binary ${SCRIPT_DIR}/sencai-agent (NOT downloaded, so neither its checksum nor its signature is checked)"
   install -m 0755 "${SCRIPT_DIR}/sencai-agent" "${BINARY_PATH}"
 else
   DOWNLOAD_DIR="$(mktemp -d)"
@@ -154,26 +332,30 @@ else
   fi
   log "checksum verified: ${ACTUAL_SHA256}"
 
-  # Optional verification via a cosign key-based signature (KMS-signed, see
-  # release.yml). This is a supplement to the mandatory sha256 check above,
-  # not a replacement — if cosign isn't installed, the step is skipped with
-  # a clear message, and the sha256 checksum remains the sole (mandatory)
-  # basis for integrity verification.
-  if command -v cosign &>/dev/null; then
-    log "cosign found — verifying key-based signature (optional, in addition to sha256)"
-    curl -fsSL "${SIG_URL}" -o "${DOWNLOAD_DIR}/${BINARY_NAME}.sig"
-    curl -fsSL "${COSIGN_PUBKEY_URL}" -o "${DOWNLOAD_DIR}/cosign.pub"
-    if cosign verify-blob \
-        --key "${DOWNLOAD_DIR}/cosign.pub" \
-        --signature "${DOWNLOAD_DIR}/${BINARY_NAME}.sig" \
-        "${DOWNLOADED_BINARY}"; then
-      log "cosign signature verified"
-    else
-      err "cosign signature verification failed — refusing to install"
+  # Release signature (KMS-signed, see release.yml) against the key pinned in
+  # this script. Fetch the .sig only if something can check it; if a verifier
+  # exists, a missing or wrong signature aborts the install.
+  PINNED_PUBKEY="${DOWNLOAD_DIR}/pinned-cosign.pub"
+  if [ -n "${SENCAI_COSIGN_PUBKEY_FILE:-}" ]; then
+    if [ ! -f "${SENCAI_COSIGN_PUBKEY_FILE}" ]; then
+      err "SENCAI_COSIGN_PUBKEY_FILE=${SENCAI_COSIGN_PUBKEY_FILE}: no such file"
       exit 1
     fi
+    warn "verifying against the key in ${SENCAI_COSIGN_PUBKEY_FILE}, NOT the key pinned in this installer"
+    cp "${SENCAI_COSIGN_PUBKEY_FILE}" "${PINNED_PUBKEY}"
   else
-    log "cosign not installed — skipping optional signature verification (sha256 checksum above is the mandatory baseline; install cosign to also verify the KMS-signed provenance)"
+    write_pinned_pubkey "${PINNED_PUBKEY}"
+  fi
+  SIG_FILE="${DOWNLOAD_DIR}/${BINARY_NAME}.sig"
+  if command -v cosign &>/dev/null || { command -v openssl &>/dev/null && command -v base64 &>/dev/null; }; then
+    if ! curl -fsSL "${SIG_URL}" -o "${SIG_FILE}"; then
+      err "could not download the release signature ${SIG_URL} — refusing to install an unsigned binary"
+      exit 1
+    fi
+  fi
+  if ! verify_release_signature "${DOWNLOADED_BINARY}" "${SIG_FILE}" "${PINNED_PUBKEY}"; then
+    err "release signature verification failed — refusing to install"
+    exit 1
   fi
 
   install -m 0755 "${DOWNLOADED_BINARY}" "${BINARY_PATH}"
@@ -214,35 +396,44 @@ fi
 # --- enrollment ----------------------------------------------------------------
 
 log "enrolling with gateway ${SENCAI_GATEWAY_URL}"
-ENROLL_ARGS=(enroll --gateway "${SENCAI_GATEWAY_URL}" --token "${SENCAI_TOKEN}")
+# The token is NOT part of ENROLL_ARGS: it goes to the enroll process through
+# its environment, so it never appears in a command line (`ps`,
+# /proc/<pid>/cmdline) where every local user could read it.
+ENROLL_ARGS=(enroll --gateway "${SENCAI_GATEWAY_URL}")
 INSECURE_ENROLLMENT=false
 if [ -n "${SENCAI_GATEWAY_FINGERPRINT}" ]; then
   ENROLL_ARGS+=(--gateway-fingerprint "${SENCAI_GATEWAY_FINGERPRINT}")
 else
-  # Loud and on stderr, deliberately: a silent fall-through to an
-  # unverified TLS connection is worse than one that makes noise about it.
-  # `sencai-backend`'s GenerateTokenHandler now always fetches and embeds a
-  # real fingerprint when it generates an install command (closed
-  # 2026-09-01, see CHANGELOG.md), so this branch should no longer be
-  # reachable from a command copy-pasted out of the platform UI — but it
-  # stays here for anyone who builds/edits the command by hand (offline
-  # use, an older cached command, a manual `enroll` call), so nobody
-  # mistakes a missing fingerprint for "secure by default" in that case
-  # either.
+  # Only reachable with an explicit --insecure-tofu / SENCAI_INSECURE_TOFU=true
+  # (the preflight refuses otherwise). Loud and on stderr, deliberately.
   INSECURE_ENROLLMENT=true
   warn "=============================================================="
-  warn "  INSECURE ENROLLMENT — SENCAI_GATEWAY_FINGERPRINT is not set."
+  warn "  INSECURE ENROLLMENT (--insecure-tofu) — no gateway fingerprint."
   warn "  This host will trust the gateway's TLS certificate on first"
-  warn "  contact WITHOUT verifying it (--insecure-tofu). Anyone able"
-  warn "  to intercept this connection can steal the enrollment token"
-  warn "  or substitute their own certificate, which this agent would"
-  warn "  then trust for its entire lifetime."
+  warn "  contact WITHOUT verifying it. Anyone able to intercept this"
+  warn "  connection can steal the enrollment token or substitute their"
+  warn "  own certificate, which this agent would then trust for its"
+  warn "  entire lifetime."
   warn "  Ask whoever issued this token for the gateway's certificate"
   warn "  fingerprint and re-run with SENCAI_GATEWAY_FINGERPRINT=<sha256>."
   warn "=============================================================="
   ENROLL_ARGS+=(--insecure-tofu)
 fi
-"${BINARY_PATH}" "${ENROLL_ARGS[@]}"
+# An agent binary that predates SENCAI_ENROLL_TOKEN (a local binary next to the
+# script, an old mirror) only knows --token; fall back to it, loudly, rather
+# than fail the install.
+ENROLL_HELP="$("${BINARY_PATH}" enroll --help 2>&1 || true)"
+case "${ENROLL_HELP}" in
+  *"--token-file"*)
+    SENCAI_ENROLL_TOKEN="${SENCAI_TOKEN_VALUE}" "${BINARY_PATH}" "${ENROLL_ARGS[@]}"
+    ;;
+  *)
+    warn "this agent binary predates SENCAI_ENROLL_TOKEN: the enrollment token has to be passed as --token for this run,"
+    warn "which makes it visible in the process list for the few seconds enrollment takes"
+    "${BINARY_PATH}" "${ENROLL_ARGS[@]}" --token "${SENCAI_TOKEN_VALUE}"
+    ;;
+esac
+unset SENCAI_TOKEN_VALUE
 
 # --- starting the service -------------------------------------------------------
 

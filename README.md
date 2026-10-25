@@ -163,23 +163,38 @@ Run on the target host as **root**:
 
 ```bash
 curl -fsSL https://storage.googleapis.com/sencai-agent-downloads/latest/install.sh \
-  | SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 SENCAI_TOKEN=xxx bash
+  | SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 \
+    SENCAI_GATEWAY_FINGERPRINT=<sha256> SENCAI_TOKEN=xxx bash
 ```
 
-The installer downloads the binary, installs the systemd unit, enrolls the
-agent, and starts the `sencai-agent` service.
+The installer downloads the binary, verifies its checksum and release signature,
+installs the systemd unit, enrolls the agent, and starts the `sencai-agent`
+service. Options go after `bash -s --` when piped: `--token-file FILE`,
+`--insecure-tofu`.
+
+The enrollment token never goes on a command line (it would be readable by every
+local user in the process list): the installer hands it to `sencai-agent enroll`
+through the environment. Without a gateway fingerprint the installer **refuses to
+enroll** unless you pass `--insecure-tofu` (or `SENCAI_INSECURE_TOFU=true`).
 
 Environment variables:
 
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `SENCAI_GATEWAY_URL` | yes | public agent-gateway URL: `https://fleet.sencai.space:4400` (prod), `https://fleet.dev.sencai.space:4400` (dev); must be a name in the gateway certificate's SANs |
-| `SENCAI_TOKEN` | yes | one-time enrollment token (alias: `SENCAI_ENROLLMENT_TOKEN`) |
-| `SENCAI_GATEWAY_FINGERPRINT` | no | SHA-256 fingerprint of the gateway's TLS cert — pins TOFU enrollment against MITM; if omitted the installer falls back to `--insecure-tofu` (unverified) and prints a warning |
+| `SENCAI_ENROLL_TOKEN` | yes (one of three) | one-time enrollment token (aliases `SENCAI_TOKEN`, `SENCAI_ENROLLMENT_TOKEN`); alternatively `--token-file FILE`; `--token VALUE` also works but warns (visible in the process list) |
+| `SENCAI_GATEWAY_FINGERPRINT` | yes, unless `--insecure-tofu` | SHA-256 fingerprint of the gateway's TLS cert — pins TOFU enrollment against MITM. If omitted the installer exits before downloading anything, unless `--insecure-tofu` / `SENCAI_INSECURE_TOFU=true` is given |
+| `SENCAI_INSECURE_TOFU` | no | `true` = same as `--insecure-tofu`: enroll WITHOUT verifying the gateway certificate (MITM risk) |
 | `BINARY_URL` | no | override the release binary URL (defaults to the public GCS mirror, `.../latest/sencai-agent-linux-<arch>`) |
 | `CHECKSUMS_URL` | no | override the `checksums.txt` URL (defaults alongside `BINARY_URL`) |
-| `SIG_URL` | no | override the cosign `.sig` URL for the optional key-based signature check (defaults to `${BINARY_URL}.sig`) |
-| `COSIGN_PUBKEY_URL` | no | override the cosign public key URL used for the optional signature check (defaults to the GCS mirror's `cosign.pub`) |
+| `SIG_URL` | no | override the `.sig` URL (defaults to `${BINARY_URL}.sig`) |
+| `SENCAI_COSIGN_PUBKEY_FILE` | no | path to a PEM public key to verify the signature against INSTEAD of the key pinned in `install.sh` (key rotation only). The key is never downloaded — the former `COSIGN_PUBKEY_URL` is gone |
+
+The release signature is checked against the signing public key **pinned inside
+`install.sh`** (the same key is compiled into the agent for self-updates). With
+`cosign` installed it runs `cosign verify-blob`; otherwise `openssl` performs the
+same ECDSA/SHA-256 check; a failure aborts the installation. Only a host with
+neither tool prints a loud warning and relies on the SHA-256 checksum alone.
 
 ---
 
@@ -187,8 +202,9 @@ Environment variables:
 
 ```bash
 # 1) Enroll — exchange the token for an mTLS client cert
-#    (requires --gateway-fingerprint <sha256> OR the explicit --insecure-tofu opt-in)
-sencai-agent enroll --gateway https://fleet.sencai.space:4400 --token <token> \
+#    (requires --gateway-fingerprint <sha256> OR the explicit --insecure-tofu opt-in;
+#     the token comes from --token-file, else $SENCAI_ENROLL_TOKEN, else --token)
+sencai-agent enroll --gateway https://fleet.sencai.space:4400 --token-file /root/enroll-token \
   --gateway-fingerprint <sha256-obtained-out-of-band>
 
 # 2) Start — connect, heartbeat (30s), background scans, handle server pushes
@@ -611,8 +627,10 @@ cosign verify-blob \
   sencai-agent-linux-amd64
 ```
 
-`install.sh` performs this verification automatically if `cosign` is
-installed on the host — an addition to the mandatory sha256 checksum check, not a replacement.
+`install.sh` performs this verification automatically (with `cosign`, or `openssl`
+if `cosign` is missing) against a key pinned inside the script — in addition to the
+mandatory sha256 checksum check. `cosign.pub` on the mirror is for humans verifying
+by hand; neither `install.sh` nor the agent downloads it.
 
 Full details (message JSON formats, gotchas, code structure) are in
 [`CLAUDE.md`](./CLAUDE.md).

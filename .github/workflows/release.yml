@@ -236,6 +236,17 @@ jobs:
           grep -q "BEGIN PUBLIC KEY" dist/cosign.pub \
             || { echo "::error::cosign.pub is not a PEM public key -- KMS export failed"; exit 1; }
 
+      # --- Gate: the shipped agents must pin the key this release is signed with -
+      #
+      # The self-updater and install.sh verify releases against a public key that
+      # is compiled/pinned into them (internal/update/cosign.pub, install.sh), not
+      # one downloaded from the bucket. If the KMS key differs from the pinned one
+      # (a rotation done without the intermediate release RELEASE.md describes, a
+      # placeholder, a typo), every agent in the fleet would refuse this release --
+      # so the run stops here, before anything is signed or published.
+      - name: Assert the agent pins the KMS signing key
+        run: bash scripts/check-pinned-key.sh dist/cosign.pub
+
       # --- Sign --------------------------------------------------------------
       #
       # Default --tlog-upload (true) is DELIBERATE, do not add --tlog-upload=false.
