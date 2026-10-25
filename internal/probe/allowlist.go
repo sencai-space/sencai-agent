@@ -16,13 +16,13 @@ import "fmt"
 // instead gated at the binary level: only entries in this map may ever be
 // spawned, regardless of what a probe_definition's Binary field says.
 var AllowedBinaries = map[string]bool{
-	"docker":     true, // docker inspect/exec/images/ps/version — primary use case
-	"kubectl":    true, // kubectl get/describe (read-only subcommands expected, not enforced here)
-	"systemctl":  true, // systemctl status/is-active (read-only)
-	"journalctl": true,
+	"docker":     true, // docker ps/inspect/images/version/info only — see argpolicy.go
+	"kubectl":    true, // kubectl get/describe/version only
+	"systemctl":  true, // systemctl is-active/is-enabled/is-failed/status/show only (read-only)
+	"journalctl": true, // read-only flags only (no --vacuum-*, --file, -D, --rotate ...)
 	"cat":        true, // restricted further to AllowedCatPaths below
-	"dpkg-query": true,
-	"rpm":        true,
+	"dpkg-query": true, // query flags only
+	"rpm":        true, // query mode only (-q ...) or --version; no --eval, -i, -e, -U
 }
 
 // AllowedCatPaths restricts the "cat" binary to a fixed set of harmless,
@@ -31,8 +31,10 @@ var AllowedCatPaths = map[string]bool{
 	"/etc/os-release": true,
 }
 
-// ValidateDefinition returns nil if def's Binary (and, for "cat", every
-// element of Args) is within the hardcoded allowlist above, or a
+// ValidateDefinition returns nil if def's Binary is within the hardcoded
+// allowlist above AND its Args pass that binary's argument policy (for "cat":
+// every element of Args must be an AllowedCatPaths entry; for everything else:
+// the subcommand/flag allowlist in argpolicy.go), or a
 // descriptive error otherwise. Called both when a probes_update message is
 // first accepted (internal/ws) and again, defense-in-depth, immediately
 // before Execute ever spawns a subprocess — a definition that somehow
@@ -51,6 +53,13 @@ func ValidateDefinition(def ProbeDefinition) error {
 				return fmt.Errorf("probe %q: cat path %q is not in AllowedCatPaths", def.ID, arg)
 			}
 		}
+		return nil
+	}
+	// Every other binary: subcommand and flag allowlist (argpolicy.go). A bare
+	// binary allowlist would hand a probe author root execution through
+	// `docker run`, `rpm --eval`, `kubectl exec`, `systemctl restart`, ...
+	if err := validateArgs(def.Binary, def.Args); err != nil {
+		return fmt.Errorf("probe %q: %w", def.ID, err)
 	}
 	return nil
 }

@@ -767,6 +767,26 @@ fixed, compile-time set — `docker`, `kubectl`, `systemctl`,
 `rpm`). Extending that set requires a new agent release, not a
 runtime/server-side change.
 
+**The binary allowlist is only half of it — each binary also has an
+argument policy** (`internal/probe/argpolicy.go`, enforced by
+`ValidateDefinition` on `probes_update` AND again in `Execute`). A bare
+binary name used to be enough, which handed a probe author root execution
+(`docker run -v /:/host --privileged`, `docker -H tcp://...`, `kubectl exec`,
+`kubectl get -o go-template-file=/etc/shadow`, `systemctl restart`,
+`rpm --eval '%(id)'`, `rpm -e`, `journalctl --vacuum-size`). Now the first
+argument must be a read-only subcommand (docker: `ps inspect images version
+info`; kubectl: `get describe version`; systemctl: `is-active is-enabled
+is-failed status show`), every flag must be on that binary's list (nothing
+that redirects the tool: `-H`, `--host`, `--config`, `--context`,
+`--kubeconfig`, `--server`, `--root`, `-D`, `--file` ...; no `--`), flag values
+and positionals must be plain tokens (no leading `-`, no shell metacharacters,
+no control characters, at most 32 arguments / 512 bytes each), `kubectl -o`
+accepts only built-in formats and inline templates (the `*-file=` forms read
+arbitrary files), `rpm` must be in query mode (`-q ...`) or be exactly
+`--version`, and `rpm --queryformat` may not contain `%(`. Anything not on a
+list is rejected and the definition is dropped with a log line, like an
+unlisted binary. Growing a list needs a new agent release.
+
 **`log_shipping:system`/`log_shipping:app` — actually enforced as of a
 later release; before that they existed in the whitelist but nothing
 checked them.** `internal/logshipper.RunShipper` (specifically
