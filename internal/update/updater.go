@@ -404,12 +404,14 @@ func VerifyChecksum(path, expectedHex string) error {
 }
 
 // AtomicReplace replaces the running binary with a new one atomically.
-// Backs up the current binary as <path>.bak for rollback.
+// Backs up the current binary as <path>.bak for rollback; the backup keeps
+// the executable bit, otherwise a rollback would restore a file systemd can
+// no longer start.
 func AtomicReplace(execPath, newBinaryPath string) error {
 	bakPath := execPath + ".bak"
 
 	// Backup current binary.
-	if err := copyFile(execPath, bakPath); err != nil {
+	if err := copyFile(execPath, bakPath, 0o755); err != nil {
 		return fmt.Errorf("backup current binary: %w", err)
 	}
 
@@ -420,8 +422,10 @@ func AtomicReplace(execPath, newBinaryPath string) error {
 
 	// Atomic rename.
 	if err := os.Rename(newBinaryPath, execPath); err != nil {
-		// Try to restore backup.
-		_ = os.Rename(bakPath, execPath)
+		// execPath is untouched when the rename fails, so there is nothing to
+		// restore — and renaming the backup over it would only replace the
+		// working binary with a copy. Drop the now pointless backup.
+		_ = os.Remove(bakPath)
 		return fmt.Errorf("atomic replace: %w", err)
 	}
 
@@ -429,26 +433,37 @@ func AtomicReplace(execPath, newBinaryPath string) error {
 	return nil
 }
 
-// Rollback restores the backup binary.
+// Rollback restores the backup binary and makes sure it is executable (a
+// .bak written by an older agent release has mode 0644).
 func Rollback(execPath string) error {
 	bakPath := execPath + ".bak"
+	if err := os.Chmod(bakPath, 0o755); err != nil {
+		return fmt.Errorf("chmod backup: %w", err)
+	}
 	return os.Rename(bakPath, execPath)
 }
 
-func copyFile(src, dst string) error {
+// copyFile copies src to dst with exactly the given permission bits
+// (os.Create would apply 0666 &^ umask, i.e. 0644 for a binary).
+func copyFile(src, dst string, perm os.FileMode) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
 
-	out, err := os.Create(dst)
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
 	if err != nil {
 		return err
 	}
 	defer out.Close()
 
 	if _, err := io.Copy(out, in); err != nil {
+		return err
+	}
+	// OpenFile's perm is filtered by umask, and does not apply at all when dst
+	// already existed.
+	if err := out.Chmod(perm); err != nil {
 		return err
 	}
 	return out.Sync()

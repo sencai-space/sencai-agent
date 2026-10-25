@@ -8,6 +8,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed (2026-10-25 — a rollback could leave the agent binary non-executable)
+
+- **The `.bak` backup was written with `os.Create`, i.e. mode 0644, and `Rollback` renamed it back as it was.** After a failed post-replace healthcheck the agent was therefore restored as a file systemd could no longer start, and the host stayed without an agent. The backup is now created 0755 (explicit `Chmod`, independent of umask) and `Rollback` makes the restored file executable, which also repairs a `.bak` left by an older agent release. A failed `os.Rename` in `AtomicReplace` used to rename the backup over the still-working binary; it now just removes the backup.
+- Verified: new tests for the backup mode, rollback from a 0644 backup, an executable binary after the full failed-healthcheck rollback, and an untouched binary after a failed replace (they fail on the previous code). `go vet`, `go test ./...` green.
+
 ### Security (2026-10-25 — self-update: pinned signing key, validated version, no downgrade)
 
 - **The release signature is now mandatory and checked against a key compiled into the agent.** `internal/update` embeds `cosign.pub` (`go:embed`; the GCP KMS `agent-signing` public key, EC P-256) and verifies the `.sig` of every downloaded binary in-process: base64 DER ECDSA over the SHA-256 of the file, exactly what `cosign sign-blob --output-signature` writes. Before, the updater skipped the check whenever `cosign` was not on `PATH`, the `.sig` or `cosign.pub` could not be fetched — and it downloaded `cosign.pub` from the same bucket as the binary, so whoever could write the bucket could serve a binary, a signature and a matching key together. Now a missing `.sig`, a build without a usable key or a signature that does not verify makes the update fail. No `cosign` binary is needed on the host any more. **Deviation from the cosign CLI check:** the Rekor transparency-log entry is not consulted (it adds public auditability of the signing key, not authenticity, and would make updates depend on a third party being reachable).
