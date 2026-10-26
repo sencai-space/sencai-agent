@@ -3,6 +3,7 @@ package k8s
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -24,11 +25,25 @@ import (
 func withFastBackoff(t *testing.T) {
 	t.Helper()
 	origInitial, origMax := RegisterInitialBackoff, RegisterMaxBackoff
+	origHbInitial, origHbMax := HeartbeatFailureInitialBackoff, HeartbeatFailureMaxBackoff
 	RegisterInitialBackoff = 5 * time.Millisecond
 	RegisterMaxBackoff = 20 * time.Millisecond
+	HeartbeatFailureInitialBackoff = time.Millisecond
+	HeartbeatFailureMaxBackoff = 5 * time.Millisecond
 	t.Cleanup(func() {
 		RegisterInitialBackoff, RegisterMaxBackoff = origInitial, origMax
+		HeartbeatFailureInitialBackoff, HeartbeatFailureMaxBackoff = origHbInitial, origHbMax
 	})
+}
+
+// writeBackendError answers the way sencai-backend's error writer does
+// (internal/problem: RFC 7807, application/problem+json). The client only
+// believes a 404/401/403 that is recognisably the backend's, so a test that
+// stands in for "the backend says this token is dead" must say it like this.
+func writeBackendError(w http.ResponseWriter, status int) {
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(fmt.Sprintf(`{"type":"about:blank","title":%q,"status":%d,"detail":"x"}`, http.StatusText(status), status)))
 }
 
 // withFastReRegistrationCooldown overrides ReRegistrationCooldown for the
@@ -130,7 +145,7 @@ func TestRun_ReRegistersOnTokenInvalid(t *testing.T) {
 				// token/deleted the record — the real backend's actual
 				// wire behaviour for this case (see client.go's own doc
 				// comment).
-				w.WriteHeader(http.StatusNotFound)
+				writeBackendError(w, http.StatusNotFound)
 				return
 			}
 			w.WriteHeader(http.StatusOK)
@@ -174,8 +189,7 @@ func TestRun_PermanentRegistrationFailureReturnsError(t *testing.T) {
 	withFastBackoff(t)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(`{"error":"Invalid or expired registration token"}`))
+		writeBackendError(w, http.StatusForbidden)
 	}))
 	defer srv.Close()
 
@@ -438,7 +452,7 @@ func TestRun_HeartbeatTokenInvalidDiscardsIdentityAndReRegisters(t *testing.T) {
 			if n == 1 {
 				// The persisted identity is stale — the server no longer
 				// recognizes it (record deleted / DB restored / etc).
-				w.WriteHeader(http.StatusNotFound)
+				writeBackendError(w, http.StatusNotFound)
 				return
 			}
 			w.WriteHeader(http.StatusOK)
@@ -516,7 +530,7 @@ func TestRun_RepeatedHeartbeatRejectionDoesNotLoopForever(t *testing.T) {
 			// times this agent re-registers — the pathological case
 			// maxReRegistrationAttempts/ReRegistrationCooldown exist to
 			// bound.
-			w.WriteHeader(http.StatusNotFound)
+			writeBackendError(w, http.StatusNotFound)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -588,7 +602,7 @@ func TestRun_ConnectionTokenNeverLogged(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
 			n := atomic.AddInt32(&heartbeatCalls, 1)
 			if n == 1 {
-				w.WriteHeader(http.StatusNotFound)
+				writeBackendError(w, http.StatusNotFound)
 				return
 			}
 			w.WriteHeader(http.StatusOK)
@@ -751,7 +765,7 @@ func TestRun_HealthRecordsRejectedHeartbeat(t *testing.T) {
 			_, _ = w.Write([]byte(`{"data":{"agentId":"agent-1","connectionToken":"conn-tok-1","clusterName":"c"}}`))
 		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
 			atomic.AddInt32(&heartbeatCalls, 1)
-			w.WriteHeader(http.StatusNotFound)
+			writeBackendError(w, http.StatusNotFound)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}

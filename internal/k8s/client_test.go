@@ -126,14 +126,17 @@ func TestRegister_PermanentVsTransientError(t *testing.T) {
 		{"400 bad request", http.StatusBadRequest, true},
 		{"403 invalid token", http.StatusForbidden, true},
 		{"422 unprocessable", http.StatusUnprocessableEntity, true},
+		{"408 request timeout", http.StatusRequestTimeout, false},
+		{"429 too many requests", http.StatusTooManyRequests, false},
 		{"500 internal error", http.StatusInternalServerError, false},
 		{"503 unavailable", http.StatusServiceUnavailable, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			// Answered the way sencai-backend answers (problem+json), so
+			// the verdict is the backend's own.
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(tt.status)
-				_, _ = w.Write([]byte(`{"error":"nope"}`))
+				writeBackendError(w, tt.status)
 			}))
 			defer srv.Close()
 
@@ -149,10 +152,80 @@ func TestRegister_PermanentVsTransientError(t *testing.T) {
 			if regErr.StatusCode != tt.status {
 				t.Errorf("RegisterError.StatusCode = %d, want %d", regErr.StatusCode, tt.status)
 			}
+			if regErr.Foreign {
+				t.Errorf("a problem+json answer must be recognised as the backend's")
+			}
 			if regErr.Permanent() != tt.wantPermanent {
 				t.Errorf("RegisterError.Permanent() = %v, want %v for status %d", regErr.Permanent(), tt.wantPermanent, tt.status)
 			}
 		})
+	}
+}
+
+// foreignAnswers are what answers /api/v1/k8s-agents/* while the ingress is
+// not yet routing the API to sencai-backend (platform cold start). None of
+// them is sencai-backend, so none may ever be read as a verdict on the agent.
+var foreignAnswers = []struct {
+	name        string
+	status      int
+	contentType string
+	body        string
+}{
+	{"frontend html 404", 404, "text/html; charset=utf-8", "<!DOCTYPE html><html><body>Page not found</body></html>"},
+	{"frontend html 403", 403, "text/html", "<html>Forbidden</html>"},
+	{"frontend html 401", 401, "text/html", "<html>Unauthorized</html>"},
+	{"frontend csrf json 403", 403, "application/json", `{"url":"/api/v1/k8s-agents/register","statusCode":403,"statusMessage":"","message":"Cross-origin request rejected (no Origin)"}`},
+	{"traefik plain 404", 404, "text/plain; charset=utf-8", "404 page not found"},
+	{"empty 404", 404, "", ""},
+	{"json of another shape", 404, "application/json", `{"error":"nope"}`},
+	{"json status mismatch", 403, "application/json", `{"title":"Not Found","status":404}`},
+}
+
+func TestRegister_ForeignAnswerIsNeverPermanent(t *testing.T) {
+	for _, tt := range foreignAnswers {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.contentType != "" {
+					w.Header().Set("Content-Type", tt.contentType)
+				} else {
+					w.Header()["Content-Type"] = nil // no sniffed type either
+				}
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+
+			c := NewBackendClient(srv.URL, nil, "0.1.0-test")
+			_, err := c.Register(context.Background(), RegisterParams{RegistrationToken: "x", ClusterName: "y"})
+			var regErr *RegisterError
+			if !errors.As(err, &regErr) {
+				t.Fatalf("Register() error = %v (%T), want *RegisterError", err, err)
+			}
+			if !regErr.Foreign || regErr.Permanent() {
+				t.Errorf("Foreign=%v Permanent=%v, want Foreign=true Permanent=false for %d %q", regErr.Foreign, regErr.Permanent(), tt.status, tt.contentType)
+			}
+			if !errors.Is(err, ErrNotFromBackend) {
+				t.Errorf("errors.Is(err, ErrNotFromBackend) = false, want true")
+			}
+		})
+	}
+}
+
+func TestIsBackendResponse(t *testing.T) {
+	if !isBackendResponse("application/problem+json", []byte(`{}`), 404) {
+		t.Error("problem+json must be the backend's")
+	}
+	if !isBackendResponse("application/problem+json; charset=utf-8", nil, 403) {
+		t.Error("problem+json with a parameter must be the backend's")
+	}
+	if !isBackendResponse("application/json", []byte(`{"type":"about:blank","title":"Not Found","status":404}`), 404) {
+		t.Error("a JSON body with the RFC 7807 members must be the backend's")
+	}
+	if isBackendResponse("application/json", []byte(`{"title":"Not Found","status":404}`), 403) {
+		t.Error("a status that differs from the HTTP status is not the backend's")
+	}
+	if isBackendResponse("not a media type;;", []byte(`{}`), 404) {
+		t.Error("an unparsable content-type is not the backend's")
 	}
 }
 
@@ -237,8 +310,7 @@ func TestHeartbeat_404_401_403_AllMapToTokenInvalid(t *testing.T) {
 	for _, status := range []int{http.StatusNotFound, http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(status)
-				_, _ = w.Write([]byte(`{"error":"nope"}`))
+				writeBackendError(w, status)
 			}))
 			defer srv.Close()
 
@@ -248,6 +320,54 @@ func TestHeartbeat_404_401_403_AllMapToTokenInvalid(t *testing.T) {
 				t.Errorf("Heartbeat() error = %v, want ErrHeartbeatTokenInvalid for status %d", err, status)
 			}
 		})
+	}
+}
+
+// The mirror of the test above, and the reason it was written: the same
+// statuses from something that is NOT sencai-backend are not a dead token.
+func TestHeartbeat_ForeignAnswerIsNotTokenInvalid(t *testing.T) {
+	for _, tt := range foreignAnswers {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.contentType != "" {
+					w.Header().Set("Content-Type", tt.contentType)
+				} else {
+					w.Header()["Content-Type"] = nil
+				}
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+
+			c := NewBackendClient(srv.URL, nil, "0.1.0-test")
+			_, err := c.Heartbeat(context.Background(), "agent-doc-id", "good-token", Metrics{}, "", nil)
+			if errors.Is(err, ErrHeartbeatTokenInvalid) {
+				t.Fatalf("Heartbeat() = ErrHeartbeatTokenInvalid for a %d %q that is not the backend's", tt.status, tt.contentType)
+			}
+			if !errors.Is(err, ErrNotFromBackend) {
+				t.Errorf("Heartbeat() error = %v, want it to match ErrNotFromBackend", err)
+			}
+			if strings.Contains(err.Error(), "good-token") {
+				t.Errorf("error text leaks the token: %v", err)
+			}
+			if len(err.Error()) > 700 {
+				t.Errorf("error text is %d bytes, an HTML page must not become a log line", len(err.Error()))
+			}
+		})
+	}
+}
+
+func TestHeartbeat_HTMLSuccessIsNotAnAcknowledgement(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<html>spa fallback</html>"))
+	}))
+	defer srv.Close()
+
+	c := NewBackendClient(srv.URL, nil, "0.1.0-test")
+	_, err := c.Heartbeat(context.Background(), "agent-doc-id", "tok", Metrics{}, "", nil)
+	if !errors.Is(err, ErrNotFromBackend) {
+		t.Fatalf("Heartbeat() error = %v, want ErrNotFromBackend for a 200 web page", err)
 	}
 }
 

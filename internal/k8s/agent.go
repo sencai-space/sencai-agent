@@ -17,7 +17,7 @@ import (
 // package), so a test exercising "keeps retrying until the backend comes
 // up" doesn't have to wait for real wall-clock seconds/minutes.
 var (
-	RegisterInitialBackoff = 1 * time.Second
+	RegisterInitialBackoff = 2 * time.Second
 	RegisterMaxBackoff     = 60 * time.Second
 )
 
@@ -70,12 +70,19 @@ var ReRegistrationCooldown = 5 * time.Minute
 // no-op on a nil receiver. Each attempt marks progress so that a long
 // backend outage, which this function absorbs by design, never reads as a
 // wedged process to the liveness probe (see health.go's own header).
+//
+// The pacing is exponential with jitter (2 s → 60 s, ±25%), the log is rate
+// limited (first failure always, then once per FailureLogInterval, plus a line
+// when it recovers), and only a rejection that sencai-backend itself
+// pronounced is permanent — see RegisterError.Permanent.
 func registerWithBackoff(ctx context.Context, backend *BackendClient, params RegisterParams, logger *log.Logger, health *Health) (*RegisterResult, error) {
 	backoff := RegisterInitialBackoff
+	limiter := newLogLimiter(FailureLogInterval)
 	for {
 		health.MarkProgress()
 		result, err := backend.Register(ctx, params)
 		if err == nil {
+			limiter.Recovered(logger, "register", "registration")
 			return result, nil
 		}
 
@@ -84,11 +91,15 @@ func registerWithBackoff(ctx context.Context, backend *BackendClient, params Reg
 			return nil, err
 		}
 
-		logger.Printf("registration attempt failed (retrying in %s): %v", backoff, err)
+		wait := jittered(backoff)
+		if wait > RegisterMaxBackoff {
+			wait = RegisterMaxBackoff
+		}
+		limiter.Failure(logger, "register", "registration attempt failed (retrying with backoff, next in about %s): %v", wait.Round(time.Millisecond), err)
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		}
 		backoff *= 2
 		if backoff > RegisterMaxBackoff {
@@ -218,12 +229,25 @@ func Run(ctx context.Context, d Deps) error {
 	var reRegistrationAttempts int
 	var lastReRegistrationAt time.Time
 
+	// Failed heartbeats are paced (exponential, jittered, capped) and logged
+	// rate-limited, so a backend that is still starting is neither hammered
+	// by every cluster on every tick nor allowed to fill the log.
+	hbBackoff := newFailureBackoff(HeartbeatFailureInitialBackoff, HeartbeatFailureMaxBackoff)
+	hbLog := newLogLimiter(FailureLogInterval)
+
 	for {
 		select {
 		case <-ctx.Done():
 			d.Logger.Println("shutting down (context cancelled)")
 			return nil
 		case <-ticker.C:
+			// The loop is alive on every tick, including the ones skipped
+			// below: liveness asks "is the process wedged", not "is the
+			// backend up" (health.go).
+			d.Health.MarkProgress()
+			if hbBackoff.Held(time.Now()) {
+				continue
+			}
 			m := Collect(ctx, d.Clientset, d.Logger)
 			// Refreshed at most every few minutes and bounded to a 10s
 			// budget (capability.go), so it cannot hold the heartbeat back
@@ -239,6 +263,8 @@ func Run(ctx context.Context, d Deps) error {
 			switch {
 			case hbErr == nil:
 				reRegistrationAttempts = 0
+				hbBackoff.Reset()
+				hbLog.Recovered(d.Logger, "heartbeat", "heartbeat")
 				d.Logger.Printf("heartbeat ok: nodes=%s pods=%s namespaces=%s kubernetes_version=%q",
 					fmtCount(m.NodeCount), fmtCount(m.PodCount), fmtCount(m.NamespaceCount), m.KubernetesVersion)
 				// Commands ride the heartbeat response (commands.go). Run
@@ -309,7 +335,12 @@ func Run(ctx context.Context, d Deps) error {
 				}
 
 			default:
-				d.Logger.Printf("heartbeat failed: %v", hbErr)
+				// Network error, 5xx, or an answer that is not
+				// sencai-backend's (ErrNotFromBackend: the ingress is not
+				// routing the API yet). None of them says anything about
+				// the token, so the identity is kept and the loop goes on.
+				wait := hbBackoff.Failed(time.Now())
+				hbLog.Failure(d.Logger, "heartbeat", "heartbeat failed (identity kept, next attempt in about %s): %v", wait.Round(time.Second), hbErr)
 			}
 		}
 	}

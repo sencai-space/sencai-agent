@@ -154,7 +154,7 @@ identity (takes precedence over register):
   missing / corrupt / API read error → register as before
 
 register (only when no valid identity exists; retry + exponential
-backoff 1s→60s, same as the WSS reconnect above):
+backoff 2s→60s with jitter, see "Cold start of the platform"):
   POST {SENCAI_API_URL}/api/v1/k8s-agents/register
     {registrationToken, clusterName, organisationId?, namespace?,
      agentVersion?, kubernetesVersion?}   ← NO auth header,
@@ -163,21 +163,28 @@ backoff 1s→60s, same as the WSS reconnect above):
   success → write agentId+connectionToken into the identity Secret
     (best-effort — a write failure is only logged, Run doesn't crash;
      the next restart will simply register again)
-  4xx (bad/expired token) → permanent failure, exit with an error
-    (retrying would never help, however long it runs)
-  network error / 5xx → retry with backoff indefinitely
+  4xx pronounced by sencai-backend (bad/expired token) → permanent failure,
+    exit with an error (retrying would never help, however long it runs)
+  network error / 5xx / 408 / 429 / ANY 4xx that is not the backend's
+    (HTML, the frontend's CSRF 403, the ingress's 404) → retry with
+    backoff indefinitely (2 s → 60 s, ±25% jitter)
 
 heartbeat (every SENCAI_HEARTBEAT_INTERVAL, default 30s):
   POST {SENCAI_API_URL}/api/v1/k8s-agents/{agentId}/heartbeat
     header X-K8s-Agent-Token: <connectionToken>   ← NEVER Authorization,
                                                       NEVER registrationToken
     {nodeCount?, podCount?, namespaceCount?, agentVersion?, kubernetesVersion?}
-  404/401/403 → connectionToken is no longer valid → re-register (bounded, see below)
+  404/401/403 FROM sencai-backend → connectionToken is no longer valid → re-register (bounded, see below)
     (the backend today always returns 404 for both "agent doesn't exist"
      and "token doesn't match" — an existence-oracle-safe collapse;
      401/403 are handled the same way only as defense-in-depth against a
      future contract change)
-  other error (5xx etc.) → log, retry after SENCAI_HEARTBEAT_INTERVAL
+  "FROM sencai-backend" = RFC 7807 `application/problem+json` (or JSON with
+    a numeric `status` equal to the HTTP status and a `title`); see "Cold
+    start of the platform" below
+  any other error (5xx, network, an answer that is not the backend's) →
+    identity kept, exponential backoff 2 s → 60 s with jitter on top of the
+    tick, rate-limited log, retry
 
 re-registration (bounded):
   successful re-registration → write a NEW identity to the Secret
@@ -196,6 +203,53 @@ re-registration (bounded):
 shutdown:
   SIGTERM/SIGINT → signal.NotifyContext cancels the context → clean shutdown
 ```
+
+### Cold start of the platform (2026-10-26)
+
+The dev agent had 105+ restarts in 41 days. Mechanism, from the logs: after a VM
+start the ingress is up before the route to `sencai-backend` is. For a while
+`/api/v1/k8s-agents/*` is answered by something else: Traefik's 404, or the
+frontend's catch-all (404 with an HTML page, and 403 `Cross-origin request
+rejected (no Origin)` from its CSRF guard — a JSON body of its own, not the
+backend's). The client read the 404 as "the backend forgot this agent", threw the
+identity away, re-registered, got the CSRF 403, read it as a permanently
+rejected registration token, and exited 1.
+
+The rule that replaces it (`transient.go`): **only sencai-backend can say a token
+is dead or a registration is refused.** `isBackendResponse` accepts
+`application/problem+json` (what `sencai-backend/internal/problem` always
+writes), or `application/json` with the same RFC 7807 members (`status` equal to
+the HTTP status, a `title`) — the frontend's `{url, statusCode, message}` never
+matches. Everything else is `ErrNotFromBackend` (heartbeat) or a `Foreign`
+`RegisterError` (register, never `Permanent()`; 408/425/429 are never permanent
+either). A 2xx `text/html` heartbeat answer is also `ErrNotFromBackend` (an SPA
+fallback must not mark the agent ready).
+
+Consequences, all pinned by `coldstart_test.go` / `client_test.go`:
+
+- no `/register` call and no identity change because of a foreign answer;
+- registration and re-registration retry forever with 2 s → 60 s backoff and ±25%
+  jitter; the process exits only for a rejection the backend itself pronounced
+  (invalid configuration) or a missing/invalid env at startup;
+- failed heartbeats are paced (`HeartbeatFailureInitialBackoff` 2 s →
+  `HeartbeatFailureMaxBackoff` 60 s, jittered; ticks inside the hold-off are
+  skipped, but still count as liveness progress);
+- the log is rate limited (`FailureLogInterval`, 5 min): the first failure of a
+  kind is always logged, later ones once per interval with the number held
+  back, and the return to normal is logged once (`heartbeat recovered after N
+  consecutive failed attempts`);
+- liveness stays independent of the backend (the loop marks progress on every
+  tick, including skipped ones).
+
+**No `Origin` header is sent, on purpose.** The CSRF guard that produced the 403
+lives in the frontend (`server/utils/csrf.ts`), not in sencai-backend, and exists
+for cookie-authenticated browser routes; this client has no cookies. Adding an
+`Origin` would only turn that 403 into the frontend's 404 page — an answer that
+is now handled as transient anyway — while teaching the client to talk its way
+past a guard on the wrong service. The real fix for the symptom is the ingress
+route being up, which the backoff waits for.
+
+The deployment side (`k8s-agent`): a `startupProbe` and 10 s probe timeouts.
 
 **The client NEVER follows HTTP redirects.** `NewBackendClient` installs a
 `CheckRedirect` that rejects every `30x` (`ErrRedirectRefused`) — even on

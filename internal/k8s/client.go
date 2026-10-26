@@ -199,21 +199,48 @@ type registerResponseEnvelope struct {
 type RegisterError struct {
 	StatusCode int
 	Body       string
+	// Foreign is true when the response did not come from sencai-backend
+	// (an ingress or proxy answering for it, see transient.go). Such a
+	// response says nothing about the registration token, whatever its
+	// status is.
+	Foreign bool
+	// ContentType is the response's, kept for the log line of a Foreign one.
+	ContentType string
 }
 
 func (e *RegisterError) Error() string {
+	if e.Foreign {
+		return (&NotFromBackendError{Op: "register", StatusCode: e.StatusCode, ContentType: e.ContentType, Body: shortBody(e.Body)}).Error()
+	}
 	return fmt.Sprintf("register: backend returned %d: %s", e.StatusCode, e.Body)
 }
 
+// Is makes a Foreign rejection match ErrNotFromBackend.
+func (e *RegisterError) Is(target error) bool { return e.Foreign && target == ErrNotFromBackend }
+
 // Permanent reports whether retrying this exact request could ever
-// succeed. A 4xx here means the registration token/cluster name is
-// rejected as-is (e.g. an invalid, expired, or already-consumed token —
-// verifyRegistrationToken returns the same generic "Invalid or expired
-// registration token" for every failure mode, existence-oracle-safe by
-// design) — no amount of waiting fixes that without operator
+// succeed. A 4xx from sencai-backend means the registration token/cluster
+// name is rejected as-is (e.g. an invalid, expired, or already-consumed
+// token — verifyRegistrationToken returns the same generic "Invalid or
+// expired registration token" for every failure mode, existence-oracle-safe
+// by design) — no amount of waiting fixes that without operator
 // intervention, so callers should stop looping and fail loudly instead of
 // retrying forever.
+//
+// Only sencai-backend can say that. A 4xx that is not recognisably its
+// (Foreign — the frontend's CSRF guard answering "Cross-origin request
+// rejected (no Origin)" for a route the ingress does not send to the backend
+// yet, the ingress's own 404) is a statement about the network path at that
+// moment, and 408/429 are by definition "later". Treating those as permanent
+// is what used to kill the pod on every cold start of the platform.
 func (e *RegisterError) Permanent() bool {
+	if e.Foreign {
+		return false
+	}
+	switch e.StatusCode {
+	case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
+		return false
+	}
 	return e.StatusCode >= 400 && e.StatusCode < 500
 }
 
@@ -261,7 +288,12 @@ func (c *BackendClient) Register(ctx context.Context, p RegisterParams) (*Regist
 		// registerWithBackoff logs this error verbatim on every retry —
 		// see sanitizeErrorBody. The registration token is the only secret
 		// this call sends, so it is the only one that can be reflected back.
-		return nil, &RegisterError{StatusCode: resp.StatusCode, Body: sanitizeErrorBody(string(respBody), p.RegistrationToken)}
+		return nil, &RegisterError{
+			StatusCode:  resp.StatusCode,
+			Body:        sanitizeErrorBody(string(respBody), p.RegistrationToken),
+			Foreign:     !isBackendResponse(resp.Header.Get("Content-Type"), respBody, resp.StatusCode),
+			ContentType: resp.Header.Get("Content-Type"),
+		}
 	}
 
 	var env registerResponseEnvelope
@@ -292,6 +324,12 @@ func (c *BackendClient) Register(ctx context.Context, p RegisterParams) (*Regist
 // purely as defense-in-depth against a future backend change. Never
 // busy-loop heartbeating with a token the server has already rejected
 // once.
+//
+// Only an answer that is recognisably sencai-backend's counts (RFC 7807
+// problem+json, see isBackendResponse). The same 404/401/403 from the
+// ingress or the frontend while the API route is not up yet (HTML page,
+// the frontend's CSRF 403) is ErrNotFromBackend instead: transient, the
+// identity is kept.
 var ErrHeartbeatTokenInvalid = errors.New("k8s-agent: heartbeat rejected — connection token invalid or agent record not found")
 
 type heartbeatRequestBody struct {
@@ -365,11 +403,34 @@ func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken 
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		// Drain the body so the connection can be reused, but the exact
-		// content is irrelevant — ErrHeartbeatTokenInvalid is the whole
-		// signal a caller needs.
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBodyBytes))
+		// The body is read only to decide WHO answered. 404/401/403 is
+		// "the backend no longer knows this token" only when sencai-backend
+		// says it; the same status from the ingress or the frontend (HTML
+		// page, CSRF 403, Traefik's text 404 while the API route is not up
+		// yet) is a transient routing problem, and treating it as a dead
+		// token made the agent discard a good identity and re-register
+		// against a backend that was not there.
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
+		if !isBackendResponse(resp.Header.Get("Content-Type"), respBody, resp.StatusCode) {
+			return nil, &NotFromBackendError{
+				Op:          "heartbeat",
+				StatusCode:  resp.StatusCode,
+				ContentType: resp.Header.Get("Content-Type"),
+				Body:        shortBody(sanitizeErrorBody(string(respBody), connectionToken)),
+			}
+		}
 		return nil, ErrHeartbeatTokenInvalid
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && looksLikeHTML(resp.Header.Get("Content-Type")) {
+		// A web page is never a heartbeat acknowledgement. Without this a
+		// catch-all route answering 200 would mark the agent ready.
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
+		return nil, &NotFromBackendError{
+			Op:          "heartbeat",
+			StatusCode:  resp.StatusCode,
+			ContentType: resp.Header.Get("Content-Type"),
+			Body:        shortBody(sanitizeErrorBody(string(respBody), connectionToken)),
+		}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
