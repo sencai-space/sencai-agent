@@ -200,7 +200,7 @@ type RegisterError struct {
 	StatusCode int
 	Body       string
 	// Foreign is true when the response did not come from sencai-backend
-	// (an ingress or proxy answering for it, see transient.go). Such a
+	// (an ingress, the frontend proxy or another proxy answering for it, see transient.go). Such a
 	// response says nothing about the registration token, whatever its
 	// status is.
 	Foreign bool

@@ -8,6 +8,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed (2026-10-26, k8sagent: log line for an answer that is not sencai-backend's no longer blames the ingress)
+
+- **Finding:** while the backend is down, the frontend proxy still answers `/api/v1/k8s-agents/*` (403 `Cross-origin request rejected`), and the agent logged `backend returned 403 ... (the ingress is probably not routing the API yet)`. The ingress is fine in that case, so the hint sent the operator to the wrong place.
+- **Fixed:** the text now states only what was observed: `the Sencai API did not answer as expected (HTTP <code>, content-type "<type>"); treating it as temporary: <one-line body>`. The surrounding log lines keep saying when the next attempt is (`next attempt in about <time>`). Behaviour is unchanged: rate-limited failure log, return-to-normal line, identity kept, no exit.
+- Test: `TestNotFromBackendErrorMessageStatesObservationNotCause` (heartbeat and register variants). The image is not built.
+
 ### Fixed (2026-10-26, k8sagent: no more restarts on a cold start of the platform)
 
 - **Finding (from the dev pod logs, 105+ restarts in 41 days):** after a VM start the ingress answers before the route to `sencai-backend` exists. `/api/v1/k8s-agents/*` is then answered by Traefik (404) or by the frontend catch-all (404 with an HTML page; 403 `Cross-origin request rejected (no Origin)` from its CSRF guard). The client read a 404/401/403 heartbeat as "token invalid / agent record gone", discarded a good identity and re-registered; the register call got the CSRF 403, which `RegisterError.Permanent()` called permanent (any 4xx), and the process exited 1.

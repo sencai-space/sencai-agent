@@ -395,3 +395,31 @@ func TestLogLimiter_FirstAlwaysThenIntervalThenRecovery(t *testing.T) {
 		t.Error("Recovered logged for something that was not failing")
 	}
 }
+
+// A foreign answer is logged without a claim about its cause: the same 403 comes
+// from an ingress that does not route the API yet, and from the frontend proxy
+// while the backend is down (the ingress is fine then), so the text must state
+// what was observed and that it is treated as temporary, nothing more.
+func TestNotFromBackendErrorMessageStatesObservationNotCause(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"heartbeat", &NotFromBackendError{Op: "heartbeat", StatusCode: 403, ContentType: "application/json", Body: "Cross-origin request rejected"}},
+		{"register", &RegisterError{StatusCode: 403, Foreign: true, ContentType: "application/json", Body: "Cross-origin request rejected"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := tc.err.Error()
+			for _, want := range []string{"the Sencai API did not answer as expected", "HTTP 403", `content-type "application/json"`, "treating it as temporary"} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("message %q lacks %q", msg, want)
+				}
+			}
+			for _, bad := range []string{"ingress", "routing", "probably"} {
+				if strings.Contains(msg, bad) {
+					t.Errorf("message %q makes a claim about the cause (%q)", msg, bad)
+				}
+			}
+		})
+	}
+}

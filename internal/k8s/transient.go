@@ -32,7 +32,7 @@ import (
 // ErrNotFromBackend is wrapped by every error that stands for a response that
 // did not come from sencai-backend (see isBackendResponse). It is transient by
 // definition: the agent logs it (rate-limited), backs off and tries again.
-var ErrNotFromBackend = errors.New("k8s-agent: response is not from sencai-backend (ingress or proxy answering for it)")
+var ErrNotFromBackend = errors.New("k8s-agent: the Sencai API did not answer as expected")
 
 // NotFromBackendError describes one such response. Op is "register" or
 // "heartbeat".
@@ -48,7 +48,11 @@ func (e *NotFromBackendError) Error() string {
 	if ct == "" {
 		ct = "none"
 	}
-	return fmt.Sprintf("%s: backend returned %d with content-type %q, which is not a sencai-backend answer (the ingress is probably not routing the API yet): %s",
+	// Deliberately says nothing about the cause: the same answer comes from
+	// an ingress that does not route the API yet, from the frontend proxy
+	// while the backend is down, and from a corporate proxy. The caller adds
+	// when the next attempt happens.
+	return fmt.Sprintf("%s: the Sencai API did not answer as expected (HTTP %d, content-type %q); treating it as temporary: %s",
 		e.Op, e.StatusCode, ct, e.Body)
 }
 

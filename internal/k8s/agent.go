@@ -336,8 +336,8 @@ func Run(ctx context.Context, d Deps) error {
 
 			default:
 				// Network error, 5xx, or an answer that is not
-				// sencai-backend's (ErrNotFromBackend: the ingress is not
-				// routing the API yet). None of them says anything about
+				// sencai-backend's (ErrNotFromBackend: an ingress or the
+				// frontend proxy answering while the API is not up). None of them says anything about
 				// the token, so the identity is kept and the loop goes on.
 				wait := hbBackoff.Failed(time.Now())
 				hbLog.Failure(d.Logger, "heartbeat", "heartbeat failed (identity kept, next attempt in about %s): %v", wait.Round(time.Second), hbErr)
