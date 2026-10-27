@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdh"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -88,7 +90,17 @@ type MaterialAnswer struct {
 	// when the backend could not be reached (§4.2). Only for Refused.
 	Status   int
 	Material SealedMaterial
+	// RecipientKeySHA256 is the hex SHA-256 of the recipient_public_key bytes the
+	// signed secret_material envelope was issued for (args.rpk_sha256). Empty for a
+	// legacy unsigned frame. When set, the material is opened only if it equals the
+	// hash of the key THIS agent generated for the request, so a signed envelope
+	// that was issued for another request cannot be played into this one.
+	RecipientKeySHA256 string
 }
+
+// ErrRecipientKeyMismatch is the reason a signed secret_material is not used: it
+// was issued for another recipient key.
+var ErrRecipientKeyMismatch = errors.New("the sealed material was issued for a different recipient key")
 
 // MaterialRequestFrame is the agent's secret_material_request (§4.2).
 type MaterialRequestFrame struct {
@@ -562,6 +574,13 @@ func (h *Handler) fetchMaterial(ctx context.Context, commandID string, p HostApp
 // material_error and is not retried. On success the caller owns the value and
 // must zero it.
 func (h *Handler) openMaterial(recipient *ecdh.PrivateKey, commandID string, binding MaterialBinding, a MaterialAnswer) ([]byte, Outcome, bool) {
+	if a.RecipientKeySHA256 != "" {
+		sum := sha256.Sum256([]byte(EncodeRecipientPublicKey(recipient.PublicKey())))
+		if hex.EncodeToString(sum[:]) != a.RecipientKeySHA256 {
+			h.logf("secretdelivery: command %s: signed sealed material is bound to another recipient key (rpk_mismatch), not used", commandID)
+			return nil, outcome(CodeMaterialError, ErrRecipientKeyMismatch.Error()), false
+		}
+	}
 	value, err := OpenHostMaterial(recipient, h.agentID, commandID, binding, a.Material)
 	if err != nil {
 		h.logf("secretdelivery: command %s: sealed material could not be used", commandID)
@@ -592,6 +611,14 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	case <-ctx.Done():
 		return false
 	}
+}
+
+// InFlight reports how many deliveries are running right now (the update drain
+// waits for it to reach zero).
+func (h *Handler) InFlight() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.inFlight)
 }
 
 // DeliverMaterial hands a secret_material or secret_material_refused frame to

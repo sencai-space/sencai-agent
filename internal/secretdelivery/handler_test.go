@@ -9,6 +9,7 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -820,6 +821,71 @@ func TestHandlerRefusesMaterialThatIsNotForThisCommand(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A signed secret_material names the recipient key it was issued for. Material issued
+// for ANOTHER request's key is not opened, even though it is genuinely sealed.
+func TestHandlerRefusesSignedMaterialForAnotherRecipientKey(t *testing.T) {
+	p := hdFileApply(hdInj(1), hdPath, 3, 7)
+	right := MaterialBinding{InjectionID: p.SecretInjectionID, Target: p.Target(), ValueVersion: 3, Generation: 7}
+	value := []byte("sencai-rpk-material-canary")
+	rpkHash := func(req MaterialRequestFrame) string {
+		sum := sha256.Sum256([]byte(req.RecipientPublicKey))
+		return hex.EncodeToString(sum[:])
+	}
+	run := func(t *testing.T, bind func(req MaterialRequestFrame) string) (ResultFrame, *fakeDeliverer) {
+		host := &fakeDeliverer{}
+		_, gw, _ := newTestHandler(t, host, usablePolicy())
+		gw.answer = func(_ int, req MaterialRequestFrame) (MaterialAnswer, bool) {
+			a := gw.seal(req, goldenAgentID, req.CommandID, right, value)
+			a.RecipientKeySHA256 = bind(req)
+			return a, true
+		}
+		gw.dispatch(hdCmd(1), CommandTypeApply, p, value)
+		return gw.waitResult(t, hdCmd(1)), host
+	}
+	t.Run("matching hash is used", func(t *testing.T) {
+		r, host := run(t, rpkHash)
+		wantResultCode(t, r, CodeAppliedCreated)
+		if host.countCalls("apply") != 1 {
+			t.Fatalf("apply calls %d", host.countCalls("apply"))
+		}
+	})
+	t.Run("another request's hash is refused", func(t *testing.T) {
+		r, host := run(t, func(MaterialRequestFrame) string {
+			return "0000000000000000000000000000000000000000000000000000000000000000"
+		})
+		wantResultCode(t, r, CodeMaterialError)
+		if r.Message != "material_error: "+ErrRecipientKeyMismatch.Error() || host.countCalls("apply") != 0 {
+			t.Fatalf("message %q, apply calls %d: foreign material must not be applied", r.Message, host.countCalls("apply"))
+		}
+	})
+	t.Run("no hash (legacy frame) behaves as before", func(t *testing.T) {
+		r, _ := run(t, func(MaterialRequestFrame) string { return "" })
+		wantResultCode(t, r, CodeAppliedCreated)
+	})
+}
+
+func TestHandlerInFlightCountsRunningDeliveries(t *testing.T) {
+	release := make(chan struct{})
+	host := &fakeDeliverer{prepare: func(HostApplyPayload) (Outcome, bool) {
+		<-release
+		return outcome(CodeAlreadyCurrent, "nothing to do"), true
+	}}
+	h, gw, _ := newTestHandler(t, host, usablePolicy())
+	if h.InFlight() != 0 {
+		t.Fatal("idle handler")
+	}
+	gw.dispatch(hdCmd(1), CommandTypeApply, hdFileApply(hdInj(1), hdPath, 1, 1), []byte("v"))
+	deadline := time.Now().Add(2 * time.Second)
+	for h.InFlight() != 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if h.InFlight() != 1 {
+		t.Fatalf("InFlight = %d while a delivery runs", h.InFlight())
+	}
+	close(release)
+	gw.waitResult(t, hdCmd(1))
 }
 
 func TestHandlerStopsAtItsBudget(t *testing.T) {
