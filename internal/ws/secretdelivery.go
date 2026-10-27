@@ -54,9 +54,7 @@ func (c *Client) writeFrame(msg any) error {
 // It takes capsMu because secret delivery goroutines read the set while the
 // read loop may be replacing it.
 func (c *Client) capabilityGranted(item string) bool {
-	c.capsMu.RLock()
-	defer c.capsMu.RUnlock()
-	return hasCapability(c.cfg.Capabilities, item)
+	return hasCapability(c.effectiveCaps(), item)
 }
 
 // proofSigner returns the RSA key of the agent's mTLS certificate, or nil

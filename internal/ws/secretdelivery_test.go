@@ -184,6 +184,13 @@ type wsPair struct {
 
 func newWSPair(t *testing.T, caps []string, host secretdelivery.Deliverer, policy secretdelivery.PolicySource) *wsPair {
 	t.Helper()
+	return newWSPairWith(t, caps, host, policy, nil)
+}
+
+// newWSPairWith is newWSPair with a hook that configures the Client before its read
+// loop starts (the signed command tests install their own verifier there).
+func newWSPairWith(t *testing.T, caps []string, host secretdelivery.Deliverer, policy secretdelivery.PolicySource, setup func(*Client)) *wsPair {
+	t.Helper()
 	srvConns := make(chan *websocket.Conn, 1)
 	upgrader := websocket.Upgrader{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -210,6 +217,11 @@ func newWSPair(t *testing.T, caps []string, host secretdelivery.Deliverer, polic
 		agentVersion: "0.9.0-ws-test",
 		conn:         clientConn,
 		configPath:   filepath.Join(t.TempDir(), "config.yaml"),
+	}
+	if setup != nil {
+		setup(c)
+	} else {
+		c.fleet = legacyAutoFleet(t)
 	}
 	c.setProofSigner(wsTestKey(t))
 	c.secretDelivery = c.newSecretDeliveryHandler(host, policy)
@@ -432,6 +444,7 @@ func TestRevokeCleansUpSecretDeliveriesBeforeWipingState(t *testing.T) {
 			caps = append(caps, "secret:deliver")
 		}
 		c := &Client{cfg: &config.Config{AgentID: wsAgentID, Capabilities: caps}}
+		c.fleet = legacyAutoFleet(t)
 		host := &wsFakeHost{events: record}
 		c.secretDelivery = c.newSecretDeliveryHandler(host, usableWSPolicy())
 		c.removeDataDir = func(path string) error {

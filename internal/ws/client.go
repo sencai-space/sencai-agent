@@ -19,12 +19,14 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/sencai/sencai-agent/internal/cis"
 	"github.com/sencai/sencai-agent/internal/config"
+	"github.com/sencai/sencai-agent/internal/fleetsig"
 	"github.com/sencai/sencai-agent/internal/inventory"
 	"github.com/sencai/sencai-agent/internal/metrics"
 	"github.com/sencai/sencai-agent/internal/outcap"
@@ -134,6 +136,23 @@ type Client struct {
 	// the host's systemd.
 	removeDataDir func(path string) error
 	stopService   func()
+
+	// fleet verifies signed commands (internal/fleetsig). It is nil only in tests
+	// that build a Client literal: readLoop then refuses every privileged frame.
+	fleet      *fleetsig.Verifier
+	fleetStore *fleetsig.FileStore
+
+	// workN counts running privileged work (exec, runbook, patches); an update
+	// drains until it is zero. drainUntil (unix nanos, 0 = not draining) makes the
+	// verifier refuse new privileged work with agent_updating.
+	workN      atomic.Int64
+	drainUntil atomic.Int64
+
+	// statusKick asks runStatusLoop for a command_status report soon.
+	statusKick chan struct{}
+
+	// warnedCaps remembers which non-whitelisted capability names were already logged.
+	warnedCaps sync.Map
 }
 
 // New creates a client over the given configuration and the version of the
@@ -142,12 +161,20 @@ type Client struct {
 // If the SENCAI_PUSHGATEWAY_URL env var is set, it also initializes a
 // Pushgateway client to push host metrics.
 func New(cfg *config.Config, agentVersion string) *Client {
+	return NewAt(cfg, agentVersion, config.DefaultConfigPath)
+}
+
+// NewAt is New for a config file at configPath: the persisted command state and the
+// signing latch live in the same directory.
+func NewAt(cfg *config.Config, agentVersion, configPath string) *Client {
 	c := &Client{
 		cfg:              cfg,
 		agentVersion:     agentVersion,
-		configPath:       config.DefaultConfigPath,
+		configPath:       configPath,
 		restartRequested: make(chan struct{}, 1),
+		statusKick:       make(chan struct{}, 1),
 	}
+	c.initFleet()
 	// Host secret delivery is inert until the host's own policy file enables
 	// it AND secret:deliver is granted; constructing it touches nothing.
 	c.secretDelivery = c.newSecretDeliveryHandler(secretdelivery.NewHost(), secretdelivery.NewPolicyLoader())
@@ -413,13 +440,34 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer, wsURL st
 
 	errCh := make(chan error, 2)
 
+	// runOnce must not return while a goroutine of this session still runs: a read
+	// loop of the previous connection that lingers beside the next one would be a
+	// second reader of the command state. The deferred cleanup below closes the
+	// connection, cancels the session and waits for all of them.
+	var sessWG sync.WaitGroup
+	defer func() {
+		// Deferred last, so it runs first: end the session (close the connection to
+		// unblock the read, cancel the context), then wait for every goroutine.
+		cancel()
+		c.mu.Lock()
+		if c.conn != nil {
+			_ = c.conn.Close()
+		}
+		c.mu.Unlock()
+		sessWG.Wait()
+	}()
+
 	// Heartbeat goroutine.
+	sessWG.Add(1)
 	go func() {
+		defer sessWG.Done()
 		errCh <- c.heartbeatLoop(sessCtx, conn)
 	}()
 
 	// Read goroutine.
+	sessWG.Add(1)
 	go func() {
+		defer sessWG.Done()
 		errCh <- c.readLoop(sessCtx, conn)
 	}()
 
@@ -427,8 +475,19 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer, wsURL st
 	// §5.3): 5 s after connecting, every 5 min, and after each delivery. Its
 	// failures never end the session, so it is not part of errCh.
 	if c.secretDelivery != nil {
-		go c.secretDelivery.RunReportLoop(sessCtx)
+		sessWG.Add(1)
+		go func() {
+			defer sessWG.Done()
+			c.secretDelivery.RunReportLoop(sessCtx)
+		}()
 	}
+
+	// command_status: tells the backend what this agent verified and refused.
+	sessWG.Add(1)
+	go func() {
+		defer sessWG.Done()
+		c.runStatusLoop(sessCtx)
+	}()
 
 	select {
 	case <-ctx.Done():
@@ -515,8 +574,13 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 			return fmt.Errorf("read message: %w", err)
 		}
 
-		var msg serverMsg
-		if err := json.Unmarshal(data, &msg); err != nil {
+		// Only the type is read from an unverified frame. A signed_command goes to the
+		// verifier, which decodes it with its own strict decoder; nothing else about
+		// it is trusted before the signature checked out.
+		var probeType struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(data, &probeType); err != nil {
 			if sensitiveFrame(data) {
 				// A JSON error can quote part of the input, and a secret
 				// delivery frame's input is sealed material or a payload.
@@ -524,6 +588,30 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 			} else {
 				log.Printf("ws: ignoring malformed server message: %v", err)
 			}
+			continue
+		}
+		if probeType.Type == "signed_command" {
+			if err := c.handleSignedFrame(ctx, data); err != nil {
+				return err
+			}
+			continue
+		}
+
+		var msg serverMsg
+		if err := json.Unmarshal(data, &msg); err != nil {
+			if sensitiveFrame(data) {
+				log.Printf("ws: ignoring malformed host secret delivery frame")
+			} else {
+				log.Printf("ws: ignoring malformed server message: %v", err)
+			}
+			continue
+		}
+
+		// Unsigned frames: a privileged type is refused once the agent enforces signed
+		// commands (and always when there is no verifier). Never the type's content is logged.
+		if c.gateLegacy(msg.Type) == fleetsig.GateRefuse {
+			log.Printf("fleetsig rejected reason=%s type=%q", fleetsig.UnsignedRefused, trimLog(msg.Type))
+			c.kickStatus()
 			continue
 		}
 
@@ -674,14 +762,16 @@ func (c *Client) handleExecuteRunbook(ctx context.Context, msg serverMsg) {
 	// whitelist). This also protects against the case where the gateway channel is
 	// compromised and sends the agent an execute_runbook without the
 	// corresponding grant.
-	if !hasCapability(c.cfg.Capabilities, "runbook:execute") {
+	if !hasCapability(c.effectiveCaps(), "runbook:execute") {
 		log.Printf("ws: execute_runbook: execution_id=%s denied — agent lacks runbook:execute capability",
 			msg.ExecutionID)
 		c.sendRunbookDenied(msg.ExecutionID, msg.Actions, msg.DryRun)
 		return
 	}
 
+	done := c.workStart()
 	go func() {
+		defer done()
 		log.Printf("ws: execute_runbook: execution_id=%s actions=%d dry_run=%v",
 			msg.ExecutionID, len(msg.Actions), msg.DryRun)
 
@@ -767,7 +857,7 @@ func (c *Client) handleExec(ctx context.Context, msg serverMsg) {
 		return
 	}
 
-	if !hasCapability(c.cfg.Capabilities, "exec") {
+	if !hasCapability(c.effectiveCaps(), "exec") {
 		log.Printf("ws: exec: result_id=%s denied — agent lacks exec capability", msg.ResultID)
 		c.sendExecResult(msg.ResultID, -1, "", "denied: agent lacks exec capability grant", 0, "blocked")
 		return
@@ -787,7 +877,9 @@ func (c *Client) handleExec(ctx context.Context, msg serverMsg) {
 		timeout = maxExecTimeout
 	}
 
+	done := c.workStart()
 	go func() {
+		defer done()
 		log.Printf("ws: exec: result_id=%s command=%q timeout=%s", msg.ResultID, msg.Command, timeout)
 
 		execCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -869,7 +961,7 @@ func (c *Client) sendExecResult(resultID string, exitCode int, stdout, stderr st
 func (c *Client) handleQuarantine(reason string) {
 	log.Printf("ws: quarantine requested (reason=%q)", reason)
 
-	if !hasCapability(c.cfg.Capabilities, "quarantine:isolate") {
+	if !hasCapability(c.effectiveCaps(), "quarantine:isolate") {
 		log.Printf("ws: quarantine: denied — agent lacks quarantine:isolate capability")
 		c.sendQuarantineAck("quarantine", false, "denied: agent lacks quarantine:isolate capability grant")
 		return
@@ -894,7 +986,7 @@ func (c *Client) handleQuarantine(reason string) {
 func (c *Client) handleQuarantineRelease(reason string) {
 	log.Printf("ws: quarantine_release requested (reason=%q)", reason)
 
-	if !hasCapability(c.cfg.Capabilities, "quarantine:release") {
+	if !hasCapability(c.effectiveCaps(), "quarantine:release") {
 		log.Printf("ws: quarantine_release: denied — agent lacks quarantine:release capability")
 		c.sendQuarantineAck("quarantine_release", false, "denied: agent lacks quarantine:release capability grant")
 		return
@@ -998,7 +1090,7 @@ func (c *Client) handleUpdateAvailable(msg serverMsg) {
 		return
 	}
 
-	if !hasCapability(c.cfg.Capabilities, "agent:update") {
+	if !hasCapability(c.effectiveCaps(), "agent:update") {
 		log.Printf("ws: update_available: version=%s denied — agent lacks agent:update capability", msg.Version)
 		c.sendUpdateResult("blocked", c.agentVersion, msg.Version, "denied: agent lacks agent:update capability grant")
 		return
@@ -1094,7 +1186,7 @@ func (c *Client) handleApplyPatches(ctx context.Context, msg serverMsg) {
 		return
 	}
 
-	if !hasCapability(c.cfg.Capabilities, "patch_management:apply") {
+	if !hasCapability(c.effectiveCaps(), "patch_management:apply") {
 		log.Printf("ws: apply_patches: result_id=%s denied — agent lacks patch_management:apply capability", msg.ResultID)
 		c.sendPatchApplyResult(msg.ResultID, "blocked", 0, "", "denied: agent lacks patch_management:apply capability grant")
 		return
@@ -1106,7 +1198,9 @@ func (c *Client) handleApplyPatches(ctx context.Context, msg serverMsg) {
 		return
 	}
 
+	done := c.workStart()
 	go func() {
+		defer done()
 		log.Printf("ws: apply_patches: result_id=%s starting (maintenance_windows=%v)", msg.ResultID, msg.MaintenanceWindows)
 
 		scanResult := patch.Scan(ctx)
@@ -1137,7 +1231,7 @@ func (c *Client) handleApplyPatches(ctx context.Context, msg serverMsg) {
 // discipline: an agent with no grant scans locally but never uploads
 // results anywhere).
 func (c *Client) SendPatchScanResult(result patch.ScanResult) {
-	if !hasCapability(c.cfg.Capabilities, "patch_management:scan") {
+	if !hasCapability(c.effectiveCaps(), "patch_management:scan") {
 		log.Printf("ws: patch scan result not sent — agent lacks patch_management:scan capability")
 		return
 	}
@@ -1153,7 +1247,7 @@ func (c *Client) SendPatchScanResult(result patch.ScanResult) {
 // F6.FLEET.01 B15). Gated by the "inventory:scan" capability — same
 // deny-by-default discipline as SendPatchScanResult above.
 func (c *Client) SendInventoryResult(result inventory.ScanResult) {
-	if !hasCapability(c.cfg.Capabilities, "inventory:scan") {
+	if !hasCapability(c.effectiveCaps(), "inventory:scan") {
 		log.Printf("ws: inventory result not sent — agent lacks inventory:scan capability")
 		return
 	}
@@ -1170,7 +1264,7 @@ func (c *Client) SendInventoryResult(result inventory.ScanResult) {
 // deny-by-default discipline as SendPatchScanResult/SendInventoryResult
 // above.
 func (c *Client) SendCISScanResult(result cis.ScanResult) {
-	if !hasCapability(c.cfg.Capabilities, "cis:scan") {
+	if !hasCapability(c.effectiveCaps(), "cis:scan") {
 		log.Printf("ws: cis scan result not sent — agent lacks cis:scan capability")
 		return
 	}
@@ -1260,8 +1354,8 @@ func selectDueProbes(caps []string, defs []probe.ProbeDefinition, lastRun map[st
 // just its reporting).
 func (c *Client) RunDueProbes(ctx context.Context) {
 	c.probesMu.Lock()
-	defs := append([]probe.ProbeDefinition(nil), c.cfg.Probes...)
-	caps := append([]string(nil), c.cfg.Capabilities...)
+	defs := c.effectiveProbes()
+	caps := c.effectiveCaps()
 	if c.probeLastRun == nil {
 		c.probeLastRun = make(map[string]time.Time)
 	}
