@@ -158,6 +158,55 @@ func New(currentVersion, agentID string) *Updater {
 // POST-replace healthcheck then fails, Rollback restores the previous binary
 // and CheckAndApply returns an error (not a partial/ambiguous success).
 func (u *Updater) CheckAndApply(ctx context.Context, targetVersion string, ring int) (bool, string, error) {
+	return u.checkAndApply(ctx, targetVersion, ring, nil)
+}
+
+// PinnedRelease is what a signed `update` command pins about the release it orders.
+type PinnedRelease struct {
+	// SHA256 is the expected SHA-256 (hex) of the binary for THIS architecture. The
+	// downloaded file must match it exactly; checksums.txt alone, which comes from
+	// the same bucket as the binary, is not enough for a commanded update.
+	SHA256 string
+	// MinVersion is the agent's persisted anti-downgrade floor. A target at or
+	// below it is refused (unless the local operator allowed a downgrade).
+	MinVersion string
+}
+
+// ErrHashMismatch is returned when the downloaded binary is not the one the
+// signed update command pinned.
+var ErrHashMismatch = errors.New("the downloaded binary does not match the SHA-256 pinned by the signed update command")
+
+// ErrBinaryDirReadOnly is returned when the directory of the running binary
+// cannot be written, so a self-update cannot possibly work (typically a systemd
+// unit with ProtectSystem=full and no ReadWritePaths for the binary directory).
+var ErrBinaryDirReadOnly = errors.New("the directory of the agent binary is read-only")
+
+// CheckAndApplyPinned is CheckAndApply for a COMMANDED update: the target SHA-256
+// comes from the signed envelope, and the persisted minimum version is enforced.
+// Every other check of CheckAndApply still applies (path-safe version, semver
+// order, checksums.txt, mandatory release signature, healthchecks, rollback).
+func (u *Updater) CheckAndApplyPinned(ctx context.Context, targetVersion string, ring int, pin PinnedRelease) (bool, string, error) {
+	return u.checkAndApply(ctx, targetVersion, ring, &pin)
+}
+
+// CheckBinaryDirWritable verifies, before a drain starts, that an update has any
+// chance of replacing the binary.
+func CheckBinaryDirWritable() error {
+	execPath, err := resolveExecPath()
+	if err != nil {
+		return fmt.Errorf("get executable path: %w", err)
+	}
+	dir := filepath.Dir(execPath)
+	f, err := os.CreateTemp(dir, ".sencai-agent-writable-*")
+	if err != nil {
+		return fmt.Errorf("%w (%s): %v", ErrBinaryDirReadOnly, dir, err)
+	}
+	name := f.Name()
+	_ = f.Close()
+	return os.Remove(name)
+}
+
+func (u *Updater) checkAndApply(ctx context.Context, targetVersion string, ring int, pin *PinnedRelease) (bool, string, error) {
 	if targetVersion == "" {
 		log.Printf("update: no target version supplied (ring %d%%) — nothing to check", ring)
 		return false, u.currentVersion, nil
@@ -181,6 +230,17 @@ func (u *Updater) CheckAndApply(ctx context.Context, targetVersion string, ring 
 		}
 	} else {
 		log.Printf("update: running version %q is not a release version, so the update order cannot be checked — continuing to %s", u.currentVersion, targetVersion)
+	}
+
+	// Anti-downgrade floor persisted by the agent (raised once a build proved itself
+	// by verifying a signed envelope). Not movable by any message.
+	if pin != nil && pin.MinVersion != "" && !u.AllowDowngrade {
+		if floor, ok := parseSemver(pin.MinVersion); ok {
+			if c := compareSemver(target, floor); c <= 0 {
+				return false, u.currentVersion, fmt.Errorf("%w: %s is not above the minimum version %s",
+					ErrDowngrade, targetVersion, pin.MinVersion)
+			}
+		}
 	}
 
 	execPath, err := resolveExecPath()
@@ -208,6 +268,18 @@ func (u *Updater) CheckAndApply(ctx context.Context, targetVersion string, ring 
 	checksumsPath := filepath.Join(tmpDir, "checksums.txt")
 	if err := u.downloadFile(ctx, versionBaseURL+"/checksums.txt", checksumsPath); err != nil {
 		return false, u.currentVersion, fmt.Errorf("download checksums manifest: %w", err)
+	}
+
+	// A commanded update pins the exact bytes: this runs first, on the file as
+	// downloaded, before anything else is looked at or executed.
+	if pin != nil {
+		if len(pin.SHA256) != 64 {
+			return false, u.currentVersion, fmt.Errorf("%w: the command carries no SHA-256 for %s", ErrHashMismatch, binaryName)
+		}
+		if err := VerifyChecksum(tmpBinaryPath, pin.SHA256); err != nil {
+			return false, u.currentVersion, fmt.Errorf("%w: %v", ErrHashMismatch, err)
+		}
+		log.Printf("update: the binary matches the SHA-256 pinned by the signed command")
 	}
 
 	expectedHex, err := findChecksum(checksumsPath, binaryName)
@@ -360,13 +432,13 @@ func (u *Updater) checkReleaseSignature(ctx context.Context, versionBaseURL, bin
 }
 
 // healthcheckBinary runs `<binPath> --version` and confirms it exits 0 and
-// reports expectedVersion in its output — cheap proof the binary actually
-// starts and self-identifies as the version we think we just
-// downloaded/replaced, before (pre-replace) or after (post-replace,
-// triggering Rollback on failure) trusting it. Cobra's built-in --version
-// flag (wired via rootCmd.Version = AgentVersion, cmd/root.go) prints
-// "<name> version <version>\n" by default — expectedVersion is checked as a
-// substring so this does not depend on cobra's exact template wording.
+// reports EXACTLY expectedVersion — cheap proof the binary actually starts and
+// self-identifies as the version we think we just downloaded/replaced, before
+// (pre-replace) or after (post-replace, triggering Rollback on failure) trusting
+// it. Cobra's built-in --version flag (rootCmd.Version = AgentVersion, cmd/root.go)
+// prints "<name> version <version>"; the token after the word "version" must equal
+// the expected version (a leading "v" is not significant). A substring match would
+// accept "1.2.30" for "1.2.3".
 func healthcheckBinary(ctx context.Context, binPath, expectedVersion string) error {
 	hctx, cancel := context.WithTimeout(ctx, healthcheckTimeout)
 	defer cancel()
@@ -378,10 +450,22 @@ func healthcheckBinary(ctx context.Context, binPath, expectedVersion string) err
 	if err != nil {
 		return fmt.Errorf("run %s --version: %w: %s", binPath, err, strings.TrimSpace(string(out)))
 	}
-	if !strings.Contains(string(out), expectedVersion) {
-		return fmt.Errorf("version mismatch: expected output to contain %q, got %q", expectedVersion, strings.TrimSpace(string(out)))
+	if got, ok := reportedVersion(string(out)); !ok || strings.TrimPrefix(got, "v") != strings.TrimPrefix(expectedVersion, "v") {
+		return fmt.Errorf("version mismatch: expected %q, got %q", expectedVersion, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// reportedVersion extracts the token that follows the word "version" in the
+// output of `<binary> --version`.
+func reportedVersion(out string) (string, bool) {
+	f := strings.Fields(out)
+	for i := 0; i+1 < len(f); i++ {
+		if f[i] == "version" {
+			return f[i+1], true
+		}
+	}
+	return "", false
 }
 
 // VerifyChecksum verifies that the file at path matches the expected SHA256 hex.

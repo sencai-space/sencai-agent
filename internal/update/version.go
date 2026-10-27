@@ -149,3 +149,15 @@ func comparePreIdentifier(a, b string) int {
 	}
 	return strings.Compare(a, b)
 }
+
+// CompareVersions orders two release versions (-1, 0, 1). ok is false when either
+// is not a valid release version (a development build such as "0.1.0-dev" is
+// a valid prerelease; an arbitrary string is not).
+func CompareVersions(a, b string) (cmp int, ok bool) {
+	sa, oka := parseSemver(a)
+	sb, okb := parseSemver(b)
+	if !oka || !okb {
+		return 0, false
+	}
+	return compareSemver(sa, sb), true
+}
