@@ -21,8 +21,12 @@ source <(awk '/^verify_release_signature\(\) \{/,/^}/' install.sh)
 declare -F verify_release_signature >/dev/null || { echo "FAIL: verify_release_signature not found in install.sh"; exit 1; }
 
 # This test is about the openssl path; do not let a cosign on PATH change that.
+# HIDE_TOOLS lists the tools `command -v` reports as missing (padded with spaces).
 cosign() { return 127; }
-command() { if [ "${1:-}" = "-v" ] && [ "${2:-}" = "cosign" ]; then return 1; fi; builtin command "$@"; }
+HIDE_TOOLS=" cosign "
+command() { if [ "${1:-}" = "-v" ] && [[ "${HIDE_TOOLS}" == *" ${2:-} "* ]]; then return 1; fi; builtin command "$@"; }
+# Read by verify_release_signature, which is sourced from install.sh above.
+export INSECURE_UNSIGNED=false
 
 D=internal/update/testdata
 tmp="$(mktemp -d)"; trap 'rm -rf "${tmp}"' EXIT
@@ -47,5 +51,22 @@ cat "internal/update/cosign.pub" "${D}/cosign-test.pub" > "${tmp}/two-keys.pub"
 verify_release_signature "${D}/blob.bin" "${D}/blob.bin.sig" "${tmp}/two-keys.pub"; check "any key of a multi-key file may verify" 0 $?
 cat "${D}/cosign-test.pub" "internal/update/cosign.pub" > "${tmp}/two-keys-reversed.pub"
 verify_release_signature "${D}/blob.bin" "${D}/blob.bin.sig" "${tmp}/two-keys-reversed.pub"; check "key order does not matter" 0 $?
+
+# No verifier on the host (neither cosign nor openssl): the checksum alone does not say who
+# built the binary, so the function refuses, unless the operator opted in explicitly. The
+# opt-in only covers "no verifier"; it never turns a signature that FAILS into a pass.
+HIDE_TOOLS=" cosign openssl "
+INSECURE_UNSIGNED=false
+verify_release_signature "${D}/blob.bin" "${D}/blob.bin.sig" "${D}/cosign-test.pub"; check "no verifier: refused" 1 $?
+unset INSECURE_UNSIGNED
+verify_release_signature "${D}/blob.bin" "${D}/blob.bin.sig" "${D}/cosign-test.pub"; check "no verifier, flag unset: refused" 1 $?
+INSECURE_UNSIGNED=true
+verify_release_signature "${D}/blob.bin" "${D}/blob.bin.sig" "${D}/cosign-test.pub"; check "no verifier + --insecure-unsigned: allowed" 0 $?
+
+# Back to a host with openssl: --insecure-unsigned does not skip a signature that fails.
+HIDE_TOOLS=" cosign "
+printf 'tampered\n' > "${tmp}/blob2.bin"
+verify_release_signature "${tmp}/blob2.bin" "${D}/blob.bin.sig" "${D}/cosign-test.pub"; check "--insecure-unsigned does not excuse a failing signature" 1 $?
+verify_release_signature "${D}/blob.bin" "${D}/blob.bin.sig" "${D}/cosign-test.pub"; check "--insecure-unsigned with a verifier still verifies" 0 $?
 
 [ "${fails}" -eq 0 ] || exit 1

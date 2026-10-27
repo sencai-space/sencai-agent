@@ -25,6 +25,12 @@
 # say --insecure-tofu (or SENCAI_INSECURE_TOFU=true) and accept that the
 # enrollment connection is not authenticated.
 #
+# A downloaded binary is installed only after its release signature has been
+# verified against the key pinned in this script. A host with neither cosign
+# nor openssl (+ base64) cannot verify it, and the installer REFUSES there,
+# unless you say --insecure-unsigned (or SENCAI_INSECURE_UNSIGNED=true) and
+# accept that only the SHA-256 checksum from the download location is checked.
+#
 set -euo pipefail
 
 INSTALL_DIR="/usr/local/bin"
@@ -67,6 +73,11 @@ Required (environment variables; the command printed by the platform sets them):
 Optional:
   --insecure-tofu              enroll WITHOUT verifying the gateway certificate
   SENCAI_INSECURE_TOFU=true    same as --insecure-tofu
+  --insecure-unsigned          install a downloaded binary on the SHA-256 checksum alone when
+                               the host has no signature verifier (neither cosign nor
+                               openssl+base64). Without it the installer REFUSES in that case.
+                               It never skips a signature that fails to verify.
+  SENCAI_INSECURE_UNSIGNED=true  same as --insecure-unsigned
   SENCAI_COSIGN_PUBKEY_FILE    path to a PEM public key to verify release signatures
                                against INSTEAD of the key pinned in this script
                                (key rotation only; a key is never downloaded)
@@ -86,6 +97,7 @@ EOF
 ARG_TOKEN=""
 ARG_TOKEN_FILE=""
 ARG_INSECURE_TOFU=false
+ARG_INSECURE_UNSIGNED=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --token-file)
@@ -100,6 +112,8 @@ while [ "$#" -gt 0 ]; do
       ARG_TOKEN="${1#--token=}"; shift ;;
     --insecure-tofu)
       ARG_INSECURE_TOFU=true; shift ;;
+    --insecure-unsigned)
+      ARG_INSECURE_UNSIGNED=true; shift ;;
     -h | --help)
       usage; exit 0 ;;
     *)
@@ -155,6 +169,12 @@ if [ "${SENCAI_INSECURE_TOFU:-}" = "true" ]; then
   INSECURE_TOFU=true
 fi
 
+# Install without a signature verifier on the host (see verify_release_signature).
+INSECURE_UNSIGNED="${ARG_INSECURE_UNSIGNED}"
+if [ "${SENCAI_INSECURE_UNSIGNED:-}" = "true" ]; then
+  INSECURE_UNSIGNED=true
+fi
+
 if [ -z "${SENCAI_GATEWAY_URL}" ] || [ -z "${SENCAI_TOKEN_VALUE}" ]; then
   err "missing required environment variables"
   usage
@@ -169,6 +189,21 @@ if [ -z "${SENCAI_GATEWAY_FINGERPRINT}" ] && [ "${INSECURE_TOFU}" != "true" ]; t
   err "SENCAI_GATEWAY_FINGERPRINT is not set — refusing to enroll without a way to authenticate the gateway."
   err "Ask whoever issued the enrollment token for the gateway certificate fingerprint, or accept the"
   err "man-in-the-middle risk explicitly with --insecure-tofu (SENCAI_INSECURE_TOFU=true)."
+  exit 1
+fi
+
+# No verifier, no download — decided BEFORE anything is fetched or installed, for the
+# same reason as the fingerprint above: a refused run leaves the host untouched.
+# The local-binary path (install.sh as a real file next to a `sencai-agent` binary,
+# dev/CI) is not downloaded and not verified; it is not affected.
+if [ "${INSECURE_UNSIGNED}" != "true" ] \
+  && ! { [ -n "${SCRIPT_DIR}" ] && [ -x "${SCRIPT_DIR}/sencai-agent" ]; } \
+  && ! command -v cosign &>/dev/null \
+  && ! { command -v openssl &>/dev/null && command -v base64 &>/dev/null; }; then
+  err "neither cosign nor openssl (with base64) is installed — this host cannot verify the release signature,"
+  err "and the SHA-256 checksum from the download location does not prove who built the binary."
+  err "Install cosign or openssl and re-run, or accept the risk explicitly with --insecure-unsigned"
+  err "(SENCAI_INSECURE_UNSIGNED=true). Nothing has been downloaded or installed."
   exit 1
 fi
 
@@ -240,8 +275,12 @@ PINNED_KEY_EOF
 # else openssl       -> the same ECDSA/SHA-256 check with `openssl dgst -verify`
 #                       (cosign's .sig is the base64 of a DER ECDSA signature),
 #                       MANDATORY: a failure aborts.
-# neither            -> loud warning, the sha256 check is all there is.
-# Returns 0 = verified or no verifier available, 1 = verification failed.
+# neither            -> REFUSES (return 1): the SHA-256 checksum comes from the
+#                       same download location as the binary, so it only proves
+#                       the download was not corrupted, not who made it. Unless
+#                       INSECURE_UNSIGNED=true (--insecure-unsigned), then a loud
+#                       warning and the checksum is all there is.
+# Returns 0 = verified (or explicitly allowed unverified), 1 = refused.
 verify_release_signature() {
   local file="$1" sig="$2" keys="$3"
   local verifier=""
@@ -249,15 +288,22 @@ verify_release_signature() {
     verifier="cosign"
   elif command -v openssl &>/dev/null && command -v base64 &>/dev/null; then
     verifier="openssl"
-  else
+  elif [ "${INSECURE_UNSIGNED:-false}" = "true" ]; then
     warn "=============================================================="
-    warn "  NO SIGNATURE VERIFICATION: neither cosign nor openssl is installed."
-    warn "  Only the SHA-256 checksum from the same download location was"
-    warn "  checked, which does not protect against a tampered download"
-    warn "  location. Install cosign (or openssl) and re-run to verify the"
-    warn "  KMS-signed release against the key pinned in this installer."
+    warn "  NO SIGNATURE VERIFICATION (--insecure-unsigned): neither cosign"
+    warn "  nor openssl is installed. Only the SHA-256 checksum from the same"
+    warn "  download location was checked, which does not protect against a"
+    warn "  tampered download location. This binary runs as root. Install"
+    warn "  cosign (or openssl) and re-run without --insecure-unsigned to"
+    warn "  verify the KMS-signed release against the key pinned here."
     warn "=============================================================="
     return 0
+  else
+    err "cannot verify the release signature: neither cosign nor openssl (with base64) is installed."
+    err "The SHA-256 checksum comes from the same location as the binary and does not prove who built it,"
+    err "so the installer refuses to install a binary it cannot verify. Install cosign or openssl and re-run,"
+    err "or accept the risk explicitly with --insecure-unsigned (SENCAI_INSECURE_UNSIGNED=true)."
+    return 1
   fi
 
   local work

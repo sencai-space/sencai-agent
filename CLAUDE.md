@@ -695,10 +695,19 @@ cosign verify-blob \
   sencai-agent-linux-amd64
 ```
 
-`install.sh` performs this verification automatically if `cosign` is
-installed — it's a supplement to the mandatory sha256 checksum check,
-not a replacement; without `cosign` on the host, the step is simply
-skipped with a message.
+`install.sh` performs this verification itself, against the key pinned
+inside the script, and it is mandatory: with `cosign` on the host it
+runs `cosign verify-blob`, otherwise the same ECDSA/SHA-256 check with
+`openssl dgst -verify` (needs `openssl` and `base64`); a missing or
+failing signature aborts the install. A host with neither verifier is
+**refused before anything is downloaded** (the checksum comes from the
+same bucket as the binary, so it does not prove who built it) unless
+the operator says `--insecure-unsigned` (or `SENCAI_INSECURE_UNSIGNED=true`),
+which prints a loud warning and installs on the checksum alone. That
+flag only covers "no verifier"; it never excuses a signature that fails.
+The script itself is still fetched with `curl | bash` from the same
+bucket, so the root of trust for the pinned key is the download
+location of `install.sh`.
 
 ### Self-update with ring rollout
 
