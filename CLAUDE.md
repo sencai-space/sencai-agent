@@ -825,9 +825,10 @@ holds is decided by capabilities that arrive from agent-gateway in the
 enrollment response and in `capabilities_update` frames without a
 signature. Whoever controls the gateway or the backend can therefore grant
 `exec` and run anything; the package comment used to claim the opposite.
-Signed commands and capabilities are the open fleet-signing work, and
-`FLEET_DISPATCH_ENABLED` staying closed in production is what compensates
-until then.
+Signed commands and capabilities (see "Signed commands" below) are the answer;
+they are in this agent, but the backend does not sign yet and the compiled-in
+keys are test keys, so until both exist `FLEET_DISPATCH_ENABLED` staying closed
+in production is what compensates.
 
 **`probe` differs from `patch_management:scan`/`inventory:scan`/`cis:scan`
 above:** for those, the local scan always runs — the capability only
@@ -1143,7 +1144,7 @@ Seventeen targeted mutations each made their test fail.
 
 What is **not** established: none of this has run against a real agent-gateway,
 sencai-backend or systemd host. Under the shipped unit (`ProtectSystem=full`,
-`ReadWritePaths=/etc/sencai-agent`), `/run` and `/var` stay writable; the default
+`ReadWritePaths=/etc/sencai-agent /usr/local/bin`), `/run` and `/var` stay writable; the default
 prefix, `/run/sencai-agent/env` and `/run/systemd/system` rely on that. This is
 reasoned from systemd's documented semantics, not measured on a host.
 
@@ -1192,6 +1193,47 @@ backend before acting on it, through a signed request like the material request.
 Until then, do not describe the proof as covering command integrity.
 
 ---
+
+## Signed commands (`internal/fleetsig`)
+
+Everything privileged a gateway can ask of this agent is accepted only inside a
+`signed_command` frame. The package is a pure library (clock, store and keys injected, no
+global state); `internal/ws/fleet.go` is the glue. Read the package comment, then
+`verify.go` (the algorithm, steps numbered as in the design), `filestore_linux.go` (the state
+file) and `internal/fleetsig/testdata/fleet-vectors-v1.json` (the normative vectors,
+`vectorsSHA256` in `vectors_test.go`; the same file is copied into the gateway and backend
+repositories and the three must stay identical).
+
+**Flow in `readLoop`.** Only `type` is read from an unverified frame. `signed_command` goes to
+`Verifier.Process` (strict decode, key lookup, signature in the domain of the key's class, only
+then the body; target, time, replay/version; the decision is written, then the handler runs).
+Any other frame goes through `Verifier.Gate`: a privileged unsigned type is refused once the
+agent enforces signed commands (or when the `Client` has no verifier at all — only tests build
+such a `Client`). `ws.Client.dispatchSigned` rebuilds the `serverMsg` from the VERIFIED args
+(`exec` and `runbook`: `cid` becomes `result_id`/`execution_id`) and calls the unchanged
+handlers; their local capability gates stay as the second layer.
+
+**Rules that are easy to break:**
+- `Config.Capabilities`/`Config.Probes` are read only through `effectiveCaps()`/`effectiveProbes()`
+  (a tripwire test lists the few legacy exceptions; add to it only with a justification).
+- A rejected or unwritable decision never runs the command; accepted means "on disk" (degraded mode
+  excepted, see CHANGELOG). Do not move the commit after the handler.
+- The latch (`command-signing.lock`) is separate from the state file on purpose and is created only
+  after a successfully committed non-trust envelope; nothing remote removes it.
+- Never log text taken from an envelope unquoted or untruncated (`%q`, `trimLog`): `by.sub` may
+  contain spaces and `=`.
+- `internal/update/cosign.pub` (release) and the fleet keys are disjoint; `check-fleet-keys.sh` and a test enforce it.
+- The embedded keys are TEST keys until production keys exist. `EmbeddedHasTestKeys()` drives the
+  startup warning, `signing status`, the `enroll` default (`auto` for a test-key build) and the
+  release guard. A build whose keys are test keys cannot verify anything real.
+- `autoSunsetUnixStr` is set only by `-ldflags -X` in `release.yml`; `0` means no sunset.
+- `min_version` rises when the running build verifies a signed envelope; it is the anti-downgrade
+  floor of the commanded update. It is not a substitute for the planned `update-pending` marker.
+
+**Not implemented here (from the same design, deferred):** the second trust-update channel (hourly
+download from locations independent of the gateway), `update-pending` + return to `.bak` +
+selftest inside the update healthchecks, `jti` in result frames, `fleet-trust` tooling, the
+backend signer and the gateway relay.
 
 ## Tech stack
 
@@ -1542,7 +1584,7 @@ Certs in `/etc/sencai-agent/certs/` (directory `0700`, `key.pem`
   mTLS (a silent downgrade to an unauthenticated connection).
 - **Runs as root** — gopsutil needs root for system metrics; the
   systemd unit runs as `root` with `CAP_NET_ADMIN` (for future network
-  capabilities) and `ReadWritePaths=/etc/sencai-agent`.
+  capabilities) and `ReadWritePaths=/etc/sencai-agent /usr/local/bin`.
 - **Revoke doesn't exit the process from inside the library** —
   `internal/ws` never calls `os.Exit`; it returns the sentinel
   `errRevoked` up to `cmd/start`, which then exits 0.

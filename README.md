@@ -30,6 +30,7 @@ and an alert-triggered runbook executor in the background — all behind a deny-
 - [Configuration](#configuration)
 - [Build from source](#build-from-source)
 - [Docker build](#docker-build)
+- [Signed commands](#signed-commands)
 - [systemd](#systemd)
 - [How it works](#how-it-works)
 - [Security / Supply-chain](#security--supply-chain)
@@ -509,6 +510,38 @@ injected via `-ldflags -X`; `Dockerfile.k8sagent` has
 
 ---
 
+## Signed commands
+
+The agent executes privileged commands from agent-gateway (`exec`, runbooks, patches,
+quarantine, updates, secret delivery, revoke, capabilities, probes) only inside a
+`signed_command` envelope signed by a key it trusts, so the gateway, the network and the
+shared service secret are carriers, not authorities. Format, algorithm and the reason
+codes are specified by the golden vectors in `internal/fleetsig/testdata/`.
+
+| Setting | Meaning |
+|---|---|
+| `command_signing: required` in `config.yaml` | unsigned privileged frames are refused from the first moment (default for new enrollments of a build with production keys) |
+| `command_signing: auto` (or unset) | unsigned frames still work until the first signed envelope is accepted; then the one-way latch `command-signing.lock` is created and they are refused for good; after the build's compiled-in sunset (build date + 30 days) `auto` behaves like `required` |
+| anything else | behaves as `required` (there is no `off`) |
+
+State lives in `/etc/sencai-agent/command-state.json` (fixed size, written in place),
+`command-signing.lock` and `command-state.flock`. Commands:
+
+```bash
+sencai-agent signing status           # mode, latch, trusted keys, verified capabilities
+sencai-agent signing selftest         # can this build verify a signed command at all?
+sudo systemctl stop sencai-agent
+sudo sencai-agent signing reset --yes # clear replay memory/leases/fence; keeps revocations and the latch
+```
+
+`SENCAI_AGENT_ALLOW_EXTRA_KEYS=true` in the service environment (development hosts only,
+`install.sh --extra-keys-dir`) makes the agent also trust `extra-roots.pub` and
+`extra-command-keys.pub` from the config directory. The keys compiled into this repository
+are currently the published TEST keys; a release tag is refused until production keys replace
+them (`scripts/check-fleet-keys.sh --release`). Details: `CLAUDE.md`, "Signed commands".
+
+---
+
 ## systemd
 
 The unit file is at `systemd/sencai-agent.service`. Manual install:
@@ -524,8 +557,11 @@ systemctl status sencai-agent
 
 The service runs as `root` (required for host-level metrics) with
 `CAP_NET_ADMIN`, `NoNewPrivileges`, and `ProtectSystem=full`. That makes `/usr`,
-`/boot` and `/etc` read-only for the agent, except `/etc/sencai-agent`
-(`ReadWritePaths`). `/run` and `/var` stay writable, and host secret delivery
+`/boot` and `/etc` read-only for the agent, except `/etc/sencai-agent` and
+`/usr/local/bin` (`ReadWritePaths`; the second one lets a self-update replace the
+binary — before signed commands it was missing, so a self-update under the shipped
+unit most likely failed with a read-only file system, which was never checked on a
+host). `/run` and `/var` stay writable, and host secret delivery
 relies on that: the default prefix is `/run/sencai-secrets/`, env files live
 under `/run/sencai-agent/env/`, and drop-ins under `/run/systemd/system/`. (This
 paragraph used to say only `/etc/sencai-agent` was writable, which is not what
