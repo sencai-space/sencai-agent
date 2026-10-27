@@ -8,6 +8,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Security (2026-10-27 — the whitelist comment no longer overstates what it protects)
+
+- **`internal/whitelist` no longer claims that it "prevents arbitrary code execution even if the control plane is compromised".** The list contains `exec` (root remote exec, as its own entry already said), `runbook:execute`, `probe` and `secret:deliver`, and the capabilities that enable them arrive from the gateway unsigned (enrollment response and `capabilities_update` frames), so the list limits the vocabulary of a compromised control plane, not what it can run. The package comment and `CLAUDE.md` now say that; no behaviour change. The claim becomes true only with signed commands and capabilities (separate work); until then `FLEET_DISPATCH_ENABLED` staying closed in production is the compensating control.
+- Verified: `go vet` and `go test ./internal/whitelist/` via `scripts/go-docker.sh`, `gofmt -l` clean.
+
 ### Security (2026-10-27 — install.sh refuses to install what it cannot verify)
 
 - **`install.sh` no longer installs on the checksum alone when the host has no signature verifier.** The signature check was mandatory only when `cosign` or `openssl` (with `base64`) was installed; with neither, it printed a warning and installed a binary verified by a SHA-256 checksum that comes from the same bucket as the binary, i.e. one that proves nothing about who built it, and ran it as root. Now the installer exits with status 1 BEFORE downloading anything (the same place that refuses enrollment without a fingerprint, so a refused run leaves the host untouched) and `verify_release_signature` refuses as well when it is reached without a verifier. The explicit opt-in is `--insecure-unsigned` (or `SENCAI_INSECURE_UNSIGNED=true`): a bordered warning on stderr and the old behaviour. The opt-in covers only "no verifier"; a signature that fails to verify still aborts the install. The local-binary path (`install.sh` as a real file next to a `sencai-agent` binary, for dev/CI) is not downloaded and is unaffected. A platform-generated command on a host with openssl (practically every Linux host) is unaffected; minimal containers and appliances without `openssl` need the flag or an `apt/apk install openssl`.

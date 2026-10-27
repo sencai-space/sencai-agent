@@ -1,6 +1,19 @@
-// Package whitelist implements a deny-by-default command whitelist for agent operations.
-// Only commands explicitly listed here may be executed by the agent.
-// This prevents arbitrary code execution even if the control plane is compromised.
+// Package whitelist implements a deny-by-default list of the command and capability
+// names the agent will act on. A name that is not listed here is refused, whatever the
+// control plane sends, so the agent's surface is a named set that can be reviewed.
+//
+// What it does NOT do is stop a compromised control plane from running code on the host.
+// The list itself holds entries that are code execution by design: "exec" is root remote
+// exec (see its entry), "runbook:execute" and "probe" run operator-defined actions, and
+// "secret:deliver" writes files and service environments. Whether the agent runs one of
+// them depends on the capabilities it holds, and today those arrive from the control
+// plane (agent-gateway) in the enrollment response and in "capabilities_update" frames,
+// without a signature. So this list limits the VOCABULARY the control plane can use, not
+// its AUTHORITY: whoever controls the gateway or the backend can grant "exec" and run
+// anything. The narrower checks live next to each entry's implementation (the argument
+// policy in internal/probe, the action types in internal/runbook, the path policy in
+// internal/secretdelivery); the claim that a compromised control plane cannot run
+// arbitrary code needs signed commands and capabilities, which do not exist yet.
 package whitelist
 
 import (

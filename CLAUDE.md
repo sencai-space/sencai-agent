@@ -817,6 +817,18 @@ secret:deliver
 Everything else is implicitly denied. Extending the whitelist requires a
 security review.
 
+**What the whitelist does not protect against.** It limits the
+*vocabulary* the control plane can use, not its *authority*. Several
+entries are code execution by design (`exec` is root remote exec,
+`runbook:execute`, `probe`, `secret:deliver`), and which of them the agent
+holds is decided by capabilities that arrive from agent-gateway in the
+enrollment response and in `capabilities_update` frames without a
+signature. Whoever controls the gateway or the backend can therefore grant
+`exec` and run anything; the package comment used to claim the opposite.
+Signed commands and capabilities are the open fleet-signing work, and
+`FLEET_DISPATCH_ENABLED` staying closed in production is what compensates
+until then.
+
 **`probe` differs from `patch_management:scan`/`inventory:scan`/`cis:scan`
 above:** for those, the local scan always runs — the capability only
 gates whether the result gets sent. For `probe`, the capability gates
