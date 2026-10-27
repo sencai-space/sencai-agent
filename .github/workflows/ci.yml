@@ -24,10 +24,15 @@ jobs:
       # real keys. release.yml additionally compares them with the KMS export.
       - name: Pinned signing key is consistent
         run: bash scripts/check-pinned-key.sh
+      # The fleet command keys (internal/fleetsig/*.pub) decide which signed commands the
+      # agent obeys: real P-256 keys, at least two roots, never the release key, never a
+      # key twice. The published TEST keys are tolerated here (reported), not in a release.
+      - name: Fleet command keys are consistent
+        run: bash scripts/check-fleet-keys.sh
       - name: install.sh signature verification (openssl path, real cosign fixture)
         run: bash scripts/test-install-verify.sh
       - name: shellcheck
-        run: shellcheck install.sh scripts/check-pinned-key.sh scripts/test-install-verify.sh
+        run: shellcheck install.sh scripts/check-pinned-key.sh scripts/check-fleet-keys.sh scripts/test-install-verify.sh
       # internal/secretdelivery has root-only negative tests (files owned by
       # another uid, symlink and permission refusals) that SKIP for the
       # unprivileged runner user -- so the step above runs them as skips and
@@ -37,8 +42,10 @@ jobs:
       # GOCACHE is moved off the runner's cache so root does not leave
       # root-owned files in it; the module cache is only read (the previous
       # step already downloaded it).
-      - name: go test (secretdelivery, as root)
-        run: sudo -E env "PATH=$PATH" GOCACHE=/tmp/go-build-root SENCAI_REQUIRE_ROOT_TESTS=1 go test ./internal/secretdelivery/... -count=1 -timeout 120s
+      # Same for the fleet signing state: key files must be root-owned and the local
+      # `signing reset` needs root, so those checks only run for root.
+      - name: go test (secretdelivery, fleetsig, cmd, as root)
+        run: sudo -E env "PATH=$PATH" GOCACHE=/tmp/go-build-root SENCAI_REQUIRE_ROOT_TESTS=1 go test ./internal/secretdelivery/... ./internal/fleetsig/... ./cmd/... -count=1 -timeout 120s
 
       - name: Install govulncheck
         # Pinned ON PURPOSE, and it stays pinned. govulncheck tracks the

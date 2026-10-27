@@ -1,8 +1,8 @@
 [Unit]
 Description=Sencai Agent
 Documentation=https://doc.sencai.space
-After=network-online.target
-Wants=network-online.target
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
 
 [Service]
 Type=simple
@@ -13,7 +13,7 @@ User=root
 AmbientCapabilities=CAP_NET_ADMIN
 NoNewPrivileges=true
 ProtectSystem=full
-ReadWritePaths=/etc/sencai-agent
+ReadWritePaths=/etc/sencai-agent /usr/local/bin
 
 [Install]
 WantedBy=multi-user.target

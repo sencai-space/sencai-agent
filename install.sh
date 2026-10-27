@@ -81,6 +81,14 @@ Optional:
   SENCAI_COSIGN_PUBKEY_FILE    path to a PEM public key to verify release signatures
                                against INSTEAD of the key pinned in this script
                                (key rotation only; a key is never downloaded)
+  --command-signing MODE       "required": refuse every unsigned privileged command from the
+                               first moment. "auto": accept unsigned ones until the first signed
+                               command arrives. Default (SENCAI_COMMAND_SIGNING): the agent
+                               decides: "required" for a build with production fleet keys.
+  --extra-keys-dir DIR         DEVELOPMENT ONLY: copy extra-roots.pub and extra-command-keys.pub
+                               from DIR to /etc/sencai-agent and let the service trust them
+                               (SENCAI_AGENT_ALLOW_EXTRA_KEYS=true). Never on a production host.
+  SENCAI_EXTRA_KEYS_DIR        same as --extra-keys-dir
 
 When run from a pipe, pass options after `bash -s --`:
   curl -fsSL <install.sh url> | SENCAI_GATEWAY_URL=... SENCAI_GATEWAY_FINGERPRINT=... \
@@ -98,6 +106,8 @@ ARG_TOKEN=""
 ARG_TOKEN_FILE=""
 ARG_INSECURE_TOFU=false
 ARG_INSECURE_UNSIGNED=false
+ARG_COMMAND_SIGNING=""
+ARG_EXTRA_KEYS_DIR=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --token-file)
@@ -114,6 +124,16 @@ while [ "$#" -gt 0 ]; do
       ARG_INSECURE_TOFU=true; shift ;;
     --insecure-unsigned)
       ARG_INSECURE_UNSIGNED=true; shift ;;
+    --command-signing)
+      [ "$#" -ge 2 ] || { err "--command-signing needs auto or required"; exit 2; }
+      ARG_COMMAND_SIGNING="$2"; shift 2 ;;
+    --command-signing=*)
+      ARG_COMMAND_SIGNING="${1#--command-signing=}"; shift ;;
+    --extra-keys-dir)
+      [ "$#" -ge 2 ] || { err "--extra-keys-dir needs a directory"; exit 2; }
+      ARG_EXTRA_KEYS_DIR="$2"; shift 2 ;;
+    --extra-keys-dir=*)
+      ARG_EXTRA_KEYS_DIR="${1#--extra-keys-dir=}"; shift ;;
     -h | --help)
       usage; exit 0 ;;
     *)
@@ -122,6 +142,17 @@ while [ "$#" -gt 0 ]; do
       exit 2 ;;
   esac
 done
+
+COMMAND_SIGNING="${ARG_COMMAND_SIGNING:-${SENCAI_COMMAND_SIGNING:-}}"
+case "${COMMAND_SIGNING}" in
+  "" | auto | required) ;;
+  *) err "--command-signing must be auto or required (got: ${COMMAND_SIGNING})"; exit 2 ;;
+esac
+EXTRA_KEYS_DIR="${ARG_EXTRA_KEYS_DIR:-${SENCAI_EXTRA_KEYS_DIR:-}}"
+if [ -n "${EXTRA_KEYS_DIR}" ] && [ ! -d "${EXTRA_KEYS_DIR}" ]; then
+  err "--extra-keys-dir ${EXTRA_KEYS_DIR}: not a directory"
+  exit 2
+fi
 
 # --- preflight ---------------------------------------------------------------
 
@@ -420,8 +451,8 @@ else
 [Unit]
 Description=Sencai Agent
 Documentation=https://doc.sencai.space
-After=network-online.target
-Wants=network-online.target
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
 
 [Service]
 Type=simple
@@ -432,10 +463,29 @@ User=root
 AmbientCapabilities=CAP_NET_ADMIN
 NoNewPrivileges=true
 ProtectSystem=full
-ReadWritePaths=/etc/sencai-agent
+ReadWritePaths=/etc/sencai-agent /usr/local/bin
 
 [Install]
 WantedBy=multi-user.target
+EOF
+fi
+
+# --- development key files (never on a production host) -------------------------
+
+if [ -n "${EXTRA_KEYS_DIR}" ]; then
+  warn "=============================================================="
+  warn "  --extra-keys-dir: this host will ALSO trust the fleet keys in"
+  warn "  ${EXTRA_KEYS_DIR}. Development hosts only."
+  warn "=============================================================="
+  for f in extra-roots.pub extra-command-keys.pub; do
+    if [ -f "${EXTRA_KEYS_DIR}/${f}" ]; then
+      install -m 0644 -o root -g root "${EXTRA_KEYS_DIR}/${f}" "${CONFIG_DIR}/${f}"
+    fi
+  done
+  install -d -m 0755 /etc/systemd/system/sencai-agent.service.d
+  cat > /etc/systemd/system/sencai-agent.service.d/extra-keys.conf <<'EOF'
+[Service]
+Environment=SENCAI_AGENT_ALLOW_EXTRA_KEYS=true
 EOF
 fi
 
@@ -464,6 +514,14 @@ else
   warn "  fingerprint and re-run with SENCAI_GATEWAY_FINGERPRINT=<sha256>."
   warn "=============================================================="
   ENROLL_ARGS+=(--insecure-tofu)
+fi
+# An agent binary that predates --command-signing simply does not get it.
+ENROLL_HELP_PRE="$("${BINARY_PATH}" enroll --help 2>&1 || true)"
+if [ -n "${COMMAND_SIGNING}" ]; then
+  case "${ENROLL_HELP_PRE}" in
+    *"--command-signing"*) ENROLL_ARGS+=(--command-signing "${COMMAND_SIGNING}") ;;
+    *) warn "this agent binary predates signed commands; --command-signing ${COMMAND_SIGNING} is ignored" ;;
+  esac
 fi
 # An agent binary that predates SENCAI_ENROLL_TOKEN (a local binary next to the
 # script, an old mirror) only knows --token; fall back to it, loudly, rather

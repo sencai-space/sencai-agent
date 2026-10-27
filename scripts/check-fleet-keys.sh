@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+#
+# Guards the PUBLIC keys that decide which signed commands this agent obeys:
+#
+#   internal/fleetsig/fleet-roots.pub    trust roots (sign trust_update only)
+#   internal/fleetsig/command-keys.pub   command keys (sign every other command)
+#   internal/update/cosign.pub           the RELEASE key -- must never be a fleet key
+#
+# Usage:
+#   scripts/check-fleet-keys.sh             # CI: structure + separation; test keys are allowed
+#                                           # but reported
+#   scripts/check-fleet-keys.sh --release   # tag build: also refuses the published TEST keys
+#                                           # (FLEET_ALLOW_TEST_KEYS=true waives that for a
+#                                           # pre-production tag only)
+#
+# A release that carried a placeholder, a typo'd key or the test keys would make every
+# agent either refuse all commands (required) or trust keys nobody can use (the test
+# keys' private halves were discarded, but a key file that "works" in tests and is
+# shipped by accident is exactly the failure this catches). Pure shell + awk.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
+
+release=false
+[ "${1:-}" = "--release" ] && release=true
+
+roots=internal/fleetsig/fleet-roots.pub
+cmds=internal/fleetsig/command-keys.pub
+cosign=internal/update/cosign.pub
+vectors=internal/fleetsig/testdata/fleet-vectors-v1.json
+
+bodies() {
+  awk '
+    /^-----BEGIN PUBLIC KEY-----/ { b = ""; inkey = 1; next }
+    /^-----END PUBLIC KEY-----/   { if (inkey) print b; inkey = 0; next }
+    inkey { gsub(/[ \t\r]/, ""); b = b $0 }
+  ' "$1"
+}
+
+fail() { echo "check-fleet-keys: $*" >&2; exit 1; }
+
+r="$(bodies "${roots}")"
+c="$(bodies "${cmds}")"
+k="$(bodies "${cosign}" | sort -u)"
+
+[ -n "${r}" ] || fail "${roots} holds no PEM public key (placeholder?)"
+[ -n "${c}" ] || fail "${cmds} holds no PEM public key (placeholder?)"
+[ "$(wc -l <<< "${r}")" -ge 2 ] || fail "${roots} needs at least two independent roots (found $(wc -l <<< "${r}"))"
+
+# Every key must look like an EC P-256 SubjectPublicKeyInfo.
+while IFS= read -r body; do
+  case "${body}" in
+    MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE*) ;;
+    *) fail "a fleet key is not an EC P-256 public key: ${body:0:24}..." ;;
+  esac
+done <<< "${r}"$'\n'"${c}"
+
+# One key, one role: no key twice (inside or across the two files)...
+dups="$(printf '%s\n%s\n' "${r}" "${c}" | sort | uniq -d)"
+[ -z "${dups}" ] || fail "a key appears more than once in the fleet key files (${dups:0:24}...)"
+# ...and the release key is never a fleet key.
+while IFS= read -r body; do
+  [ -n "${body}" ] || continue
+  if grep -Fxq "${body}" <<< "${r}"$'\n'"${c}"; then
+    fail "the release signing key (${body:0:24}...) is also a fleet key: the release key must never be able to order commands"
+  fi
+done <<< "${k}"
+
+# The published test keys (internal/fleetsig/testdata/fleet-vectors-v1.json): list their SPKI bodies.
+test_bodies="$(grep -o '"pub_pem": "[^"]*"' "${vectors}" | sed -e 's/^"pub_pem": "//' -e 's/"$//' |
+  awk '{ gsub(/\\n/, "\n"); print }' | awk '
+    /^-----BEGIN PUBLIC KEY-----/ { b = ""; inkey = 1; next }
+    /^-----END PUBLIC KEY-----/   { if (inkey) print b; inkey = 0; next }
+    inkey { gsub(/[ \t\r]/, ""); b = b $0 }')"
+found_test=false
+while IFS= read -r body; do
+  [ -n "${body}" ] || continue
+  if grep -Fxq "${body}" <<< "${r}"$'\n'"${c}"; then found_test=true; fi
+done <<< "${test_bodies}"
+
+if [ "${found_test}" = "true" ]; then
+  if [ "${release}" = "true" ] && [ "${FLEET_ALLOW_TEST_KEYS:-}" != "true" ]; then
+    fail "the fleet key files contain the published TEST keys; a release must carry production keys (FLEET_ALLOW_TEST_KEYS=true waives this for a pre-production tag only)"
+  fi
+  echo "check-fleet-keys: WARNING the fleet key files contain the published TEST keys (not a production build)"
+fi
+echo "check-fleet-keys: OK ($(wc -l <<< "${r}") root(s), $(wc -l <<< "${c}") command key(s))"

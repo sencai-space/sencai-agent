@@ -137,14 +137,24 @@ jobs:
       # A tag on a SHA whose tests never ran produced a signed release anyway.
       # Same steps as ci.yml, including the root-only secretdelivery tests under
       # sudo; any failure aborts before the build, so nothing is signed.
+      # The fleet command keys the agent obeys must be production keys. A tag cannot
+      # carry the published test keys; FLEET_ALLOW_TEST_KEYS=true (repository variable)
+      # waives that for a pre-production tag only.
+      - name: Fleet command keys are production keys
+        env:
+          FLEET_ALLOW_TEST_KEYS: ${{ vars.FLEET_ALLOW_TEST_KEYS }}
+        run: bash scripts/check-fleet-keys.sh --release
+
       - name: go vet
         run: go vet ./...
 
       - name: go test
         run: go test ./... -timeout 120s
 
-      - name: go test (secretdelivery, as root)
-        run: sudo -E env "PATH=$PATH" GOCACHE=/tmp/go-build-root SENCAI_REQUIRE_ROOT_TESTS=1 go test ./internal/secretdelivery/... -count=1 -timeout 120s
+      # Same for the fleet signing state: key files must be root-owned and the local
+      # `signing reset` needs root, so those checks only run for root.
+      - name: go test (secretdelivery, fleetsig, cmd, as root)
+        run: sudo -E env "PATH=$PATH" GOCACHE=/tmp/go-build-root SENCAI_REQUIRE_ROOT_TESTS=1 go test ./internal/secretdelivery/... ./internal/fleetsig/... ./cmd/... -count=1 -timeout 120s
 
       # --- Build ------------------------------------------------------------
       #
@@ -157,9 +167,13 @@ jobs:
           VERSION: ${{ steps.v.outputs.version }}
         run: |
           mkdir -p dist
+          # An agent in command_signing "auto" behaves like "required" from this moment on
+          # (build date + 30 days): the window in which a gateway could feed an unlatched
+          # agent unsigned commands has a fixed end that no message can move.
+          AUTO_SUNSET="$(( $(date +%s) + 30 * 86400 ))"
           for arch in amd64 arm64; do
             CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build \
-              -ldflags="-s -w -X github.com/sencai/sencai-agent/cmd.AgentVersion=${VERSION}" \
+              -ldflags="-s -w -X github.com/sencai/sencai-agent/cmd.AgentVersion=${VERSION} -X github.com/sencai/sencai-agent/internal/fleetsig.autoSunsetUnixStr=${AUTO_SUNSET}" \
               -o "dist/sencai-agent-linux-${arch}" .
           done
           ls -l dist/
