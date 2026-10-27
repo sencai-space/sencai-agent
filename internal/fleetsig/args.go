@@ -1,0 +1,195 @@
+package fleetsig
+
+import "encoding/json"
+
+// Command kinds.
+const (
+	KindExec              = "exec"
+	KindRunbook           = "runbook"
+	KindPatches           = "patches"
+	KindQuarantine        = "quarantine"
+	KindQuarantineRelease = "quarantine_release"
+	KindUpdate            = "update"
+	KindSecretDelivery    = "secret_delivery"
+	KindSecretMaterial    = "secret_material"
+	KindRevoke            = "revoke"
+	KindCaps              = "caps"
+	KindProbes            = "probes"
+	KindTrustUpdate       = "trust_update"
+)
+
+var stateKinds = map[string]bool{KindCaps: true, KindProbes: true}
+
+var commandKinds = map[string]bool{
+	KindExec: true, KindRunbook: true, KindPatches: true, KindQuarantine: true,
+	KindQuarantineRelease: true, KindUpdate: true, KindSecretDelivery: true,
+	KindSecretMaterial: true, KindRevoke: true, KindCaps: true, KindProbes: true,
+}
+
+// ttlMax is the longest allowed exp-iat per kind, seconds.
+var ttlMax = map[string]int64{
+	KindExec: 900, KindRunbook: 900, KindPatches: 900, KindQuarantine: 900,
+	KindQuarantineRelease: 900, KindUpdate: 3600, KindRevoke: 3600, KindSecretDelivery: 3600,
+	KindSecretMaterial: 300, KindCaps: leaseMax, KindProbes: leaseMax,
+}
+
+var actorTypes = map[string]bool{"user": true, "service": true, "policy": true, "apikey": true, "system": true}
+
+// argsInfo is what validateArgs extracts besides pass/fail.
+type argsInfo struct {
+	caps         []string
+	probesRaw    json.RawMessage
+	allClearDisk bool // runbook whose every action is clear_disk_space
+}
+
+// validateArgs checks args against the exact shape of a kind. Unknown members
+// are a failure.
+func validateArgs(kind string, a map[string]json.RawMessage) (argsInfo, bool) {
+	var info argsInfo
+	switch kind {
+	case KindExec:
+		if !exactKeys(a, []string{"command", "timeout_seconds"}) {
+			return info, false
+		}
+		c, ok1 := gStr(a["command"])
+		t, ok2 := gInt(a["timeout_seconds"])
+		return info, ok1 && ok2 && len(c) >= 1 && len(c) <= 16384 && !containsNUL(c) && t >= 1 && t <= 900
+	case KindRunbook:
+		if !exactKeys(a, []string{"actions", "dry_run"}) {
+			return info, false
+		}
+		if _, ok := gBool(a["dry_run"]); !ok {
+			return info, false
+		}
+		var acts []json.RawMessage
+		if len(a["actions"]) == 0 || a["actions"][0] != '[' || json.Unmarshal(a["actions"], &acts) != nil ||
+			len(acts) < 1 || len(acts) > 32 {
+			return info, false
+		}
+		info.allClearDisk = true
+		for _, ar := range acts {
+			am, err := parseObject(ar)
+			if err != nil || !exactKeys(am, []string{"type", "params"}) {
+				return info, false
+			}
+			t, ok := gStr(am["type"])
+			p, ok2 := gStrMap(am["params"])
+			if !ok || !ok2 || t == "" || len(t) > 64 || len(p) > 32 {
+				return info, false
+			}
+			for pk, pv := range p {
+				if len(pk) > 64 || len(pv) > 4096 {
+					return info, false
+				}
+			}
+			if t != "clear_disk_space" {
+				info.allClearDisk = false
+			}
+		}
+		return info, true
+	case KindPatches:
+		if !exactKeys(a, []string{"maintenance_windows"}) {
+			return info, false
+		}
+		w, ok := gStrArray(a["maintenance_windows"])
+		return info, ok && len(w) <= 8
+	case KindQuarantine, KindQuarantineRelease, KindRevoke:
+		if !exactKeys(a, []string{"reason"}) {
+			return info, false
+		}
+		r, ok := gStr(a["reason"])
+		return info, ok && len(r) <= 256 && noCtl(r)
+	case KindUpdate:
+		if !exactKeys(a, []string{"version", "ring", "sha256"}) {
+			return info, false
+		}
+		ver, ok1 := gStr(a["version"])
+		ring, ok2 := gInt(a["ring"])
+		sm, err := parseObject(a["sha256"])
+		if err != nil || !exactKeys(sm, []string{"linux-amd64", "linux-arm64"}) {
+			return info, false
+		}
+		s1, ok3 := gStr(sm["linux-amd64"])
+		s2, ok4 := gStr(sm["linux-arm64"])
+		return info, ok1 && ok2 && ok3 && ok4 && len(ver) <= 64 && reVer.MatchString(ver) && ring <= 100 &&
+			reHex64.MatchString(s1) && reHex64.MatchString(s2)
+	case KindSecretDelivery:
+		if !exactKeys(a, []string{"command_type", "payload"}) {
+			return info, false
+		}
+		ct, ok := gStr(a["command_type"])
+		pl := a["payload"]
+		if !ok || (ct != "secret_delivery.apply" && ct != "secret_delivery.delete") ||
+			len(pl) <= 1 || len(pl) > 2048 || pl[0] != '{' {
+			return info, false
+		}
+		_, err := parseObject(pl)
+		return info, err == nil
+	case KindSecretMaterial:
+		if !exactKeys(a, []string{"alg", "epk", "nonce", "ct", "value_version", "rpk_sha256"}) {
+			return info, false
+		}
+		s1, o1 := gStr(a["alg"])
+		s2, o2 := gStr(a["epk"])
+		s3, o3 := gStr(a["nonce"])
+		s4, o4 := gStr(a["ct"])
+		vv, o5 := gInt(a["value_version"])
+		s6, o6 := gStr(a["rpk_sha256"])
+		// value_version must fit the uint32 the secret delivery frame carries.
+		return info, o1 && o2 && o3 && o4 && o5 && o6 && s1 != "" && s2 != "" && s3 != "" && s4 != "" &&
+			vv <= 1<<32-1 && reHex64.MatchString(s6)
+	case KindCaps:
+		if !exactKeys(a, []string{"capabilities"}) {
+			return info, false
+		}
+		c, ok := gStrArray(a["capabilities"])
+		if !ok || len(c) > 64 {
+			return info, false
+		}
+		for i, s := range c {
+			// ascending, no duplicates, and the regexp excludes every wildcard
+			if !reCap.MatchString(s) || (i > 0 && c[i-1] >= s) {
+				return info, false
+			}
+		}
+		info.caps = c
+		return info, true
+	case KindProbes:
+		if !exactKeys(a, []string{"probes"}) {
+			return info, false
+		}
+		var ps []json.RawMessage
+		if len(a["probes"]) == 0 || a["probes"][0] != '[' || json.Unmarshal(a["probes"], &ps) != nil || len(ps) > 100 {
+			return info, false
+		}
+		prev := ""
+		for i, pr := range ps {
+			pm, err := parseObject(pr)
+			if err != nil || !exactKeys(pm, []string{"id", "name", "binary", "args", "timeout_seconds", "interval_minutes"}) {
+				return info, false
+			}
+			id, o1 := gStr(pm["id"])
+			_, o2 := gStr(pm["name"])
+			_, o3 := gStr(pm["binary"])
+			_, o4 := gStrArray(pm["args"])
+			_, o5 := gInt(pm["timeout_seconds"])
+			_, o6 := gInt(pm["interval_minutes"])
+			if !o1 || !o2 || !o3 || !o4 || !o5 || !o6 || id == "" || (i > 0 && prev >= id) {
+				return info, false
+			}
+			prev = id
+		}
+		info.probesRaw = append(json.RawMessage(nil), a["probes"]...)
+		return info, true
+	}
+	return info, false
+}
+
+func containsNUL(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == 0 {
+			return true
+		}
+	}
+	return false
+}

@@ -1,0 +1,13 @@
+# Fleet command signing: trust roots (ECDSA P-256, PEM PUBLIC KEY blocks).
+# These two blocks are TEST keys (their private halves were discarded when the
+# golden vectors were generated, so nobody can sign with them). They keep the
+# verifier compiled and usable until the production roots exist; scripts/check-fleet-keys.sh
+# refuses a release tag while any of them is present. Production needs two independent roots.
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAErOTxF+K1mUhjKj9kNFAXNqjQs/fy
+qgktsBj/QzQhSJnGJluiWNhF62sMGrjmjfZKOEgRjGb44bB5f+YUNJeTEQ==
+-----END PUBLIC KEY-----
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETRfQhGtlIBGGzxHCS7SWZqaUYWhj
+dThB04Stmk8EkHDrrdupuAv312/4Lb5Inc/yFpgEmUiFDUubPiXsarSptw==
+-----END PUBLIC KEY-----

@@ -1,0 +1,7 @@
+{
+ "comment": "Known-answer test for `sencai-agent signing selftest`: golden vector V10-caps and the TEST command key it was signed with. It is verified against this explicit key set, never against the keys the agent trusts.",
+ "agent_id": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+ "now": 1790000010,
+ "command_pem": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEL16e6OjPwRzLJR4SwOfx9Ge/jcH0\nQvSHWeGXsBId9Q6KijA0sOSV7y9KYKlbqkaR/lxjrOg9PMq4DNModjbxjg==\n-----END PUBLIC KEY-----\n",
+ "frame": "{\"type\":\"signed_command\",\"v\":1,\"kid\":\"c5539e2ade8c5a52a0efb272ef101bdd6636a1553652c5accdbc99de4ba6f817\",\"payload\":\"eyJ2IjoxLCJraW5kIjoiY2FwcyIsImtpZCI6ImM1NTM5ZTJhZGU4YzVhNTJhMGVmYjI3MmVmMTAxYmRkNjYzNmExNTUzNjUyYzVhY2NkYmM5OWRlNGJhNmY4MTciLCJhaWQiOiJhMWIyYzNkNGU1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5MCIsIm9pZCI6IjBhMWIyYzNkNGU1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5IiwiY2lkIjoiY2Fwcy0xNzkwMDAwMDAwMTIzIiwianRpIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmMwMGEiLCJpYXQiOjE3OTAwMDAwMDAsImV4cCI6MTc5MDA4NjQwMCwidmVyIjoxNzkwMDAwMDAwMTIzLCJieSI6eyJhY3QiOiJzeXN0ZW0iLCJzdWIiOiJzZW5jYWktYmFja2VuZCIsInJlcSI6IiJ9LCJ3aHkiOiIiLCJhcmdzIjp7ImNhcGFiaWxpdGllcyI6WyJleGVjIiwibW9uaXRvciIsInJ1bmJvb2s6ZXhlY3V0ZSJdfX0\",\"sig\":\"MEQCIHrdqHjW4bbnGekidSB6IgOnhA2T7LXylMJiEl2HmF2yAiAQipZlBbwwoWzaUmhKi_0HDYPUdk0jQ3ERtGNq3yau2A\"}"
+}
