@@ -37,7 +37,16 @@ func runStart(cmd *cobra.Command, args []string) error {
 
 	log.Printf("sencai-agent %s starting (agent_id=%s, gateway=%s)", AgentVersion, cfg.AgentID, cfg.GatewayURL)
 
-	client := ws.New(cfg, AgentVersion)
+	// One agent process per command state: a second one (a manual start next to the
+	// service) would race the replay memory. Taken before the client is built, which
+	// loads that state.
+	releaseState, err := ws.LockCommandState(configPath)
+	if err != nil {
+		return err
+	}
+	defer releaseState()
+
+	client := ws.NewAt(cfg, AgentVersion, configPath)
 
 	// Patch-scan goroutine: scans for available updates once every 24h.
 	go func() {
@@ -101,7 +110,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 	// single cycle (see internal/logshipper.shipOnce) — cfg is passed as a
 	// shared pointer, so a capabilities_update delivered at runtime
 	// (internal/ws) takes effect on the next cycle without restarting the agent.
-	go logshipper.RunShipper(ctx, cfg)
+	go logshipper.RunShipperWithCaps(ctx, cfg, client.EffectiveCaps)
 
 	// CIS scan goroutine: Lynis hardening audit once every 24h.
 	go func() {

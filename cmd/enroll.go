@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/sencai/sencai-agent/internal/config"
+	"github.com/sencai/sencai-agent/internal/fleetsig"
 )
 
 var (
@@ -28,6 +30,7 @@ var (
 	enrollTokenFile          string
 	enrollGatewayFingerprint string
 	enrollInsecureTOFU       bool
+	enrollCommandSigning     string
 )
 
 var enrollCmd = &cobra.Command{
@@ -47,6 +50,10 @@ func init() {
 	enrollCmd.Flags().BoolVar(&enrollInsecureTOFU, "insecure-tofu", false,
 		"allows trust-on-first-use WITHOUT verifying the gateway certificate's fingerprint (DANGEROUS — vulnerable to "+
 			"MITM during enrollment); required if --gateway-fingerprint is not provided")
+	enrollCmd.Flags().StringVar(&enrollCommandSigning, "command-signing", "",
+		"command signing mode: \"required\" (refuse every unsigned privileged frame from the first moment) or \"auto\" "+
+			"(accept unsigned frames until the first signed command). Default: the mode already in config.yaml, else "+
+			"\"required\" for a build with production fleet keys and \"auto\" for a development build")
 	_ = enrollCmd.MarkFlagRequired("gateway")
 	// --token is no longer required at the cobra level: the token may also come
 	// from --token-file or $SENCAI_ENROLL_TOKEN (resolveEnrollToken enforces that
@@ -221,6 +228,17 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("enroll response missing required fields (agent_id/cert/key)")
 	}
 
+	// The certificate must be for the agent id the gateway reports: a gateway that
+	// hands this host someone else's identity would otherwise have it accept that
+	// agent's envelopes (aid is checked against this id).
+	if err := certMatchesAgent(er.Cert, er.AgentID); err != nil {
+		return fmt.Errorf("enroll response rejected: %w", err)
+	}
+	signingMode, err := resolveCommandSigning(enrollCommandSigning, cfg)
+	if err != nil {
+		return err
+	}
+
 	// Write certificates to /etc/sencai-agent/certs (0700).
 	certsDir := filepath.Join(config.ConfigDir, "certs")
 	if err := os.MkdirAll(certsDir, 0o700); err != nil {
@@ -243,13 +261,16 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 	}
 
 	newCfg := &config.Config{
-		GatewayURL:   enrollGateway,
-		AgentID:      er.AgentID,
-		CertPath:     certPath,
-		KeyPath:      keyPath,
-		CACertPath:   caPath,
-		Capabilities: er.Capabilities,
+		GatewayURL:     enrollGateway,
+		AgentID:        er.AgentID,
+		CertPath:       certPath,
+		KeyPath:        keyPath,
+		CACertPath:     caPath,
+		Capabilities:   er.Capabilities,
+		CommandSigning: signingMode,
 	}
+	// A re-enrollment must not drop settings the response knows nothing about.
+	carryOverSettings(newCfg, cfg)
 	if err := config.Save(configPath, newCfg); err != nil {
 		return fmt.Errorf("save config: %w", err)
 	}
@@ -259,7 +280,62 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 	fmt.Printf("  gateway:                %s\n", enrollGateway)
 	fmt.Printf("  gateway_cert_fingerprint: sha256:%s\n", observedFingerprint)
 	fmt.Printf("  capabilities:           %s\n", strings.Join(er.Capabilities, ", "))
+	fmt.Printf("  command_signing:        %s\n", signingMode)
 	fmt.Printf("  config:                 %s\n", configPath)
 	fmt.Printf("\nStart the agent with: sencai-agent start\n")
+	return nil
+}
+
+// resolveCommandSigning picks the mode for a new config: the flag, else what the
+// existing config.yaml already says, else "required" for a build that carries
+// production fleet keys and "auto" for a development build (whose keys are test keys,
+// so "required" would leave the agent unable to do anything).
+func resolveCommandSigning(flag string, existing *config.Config) (string, error) {
+	switch flag {
+	case "":
+	case fleetsig.ModeAuto, fleetsig.ModeRequired:
+		return flag, nil
+	default:
+		return "", fmt.Errorf("invalid --command-signing %q: expected auto or required", flag)
+	}
+	if existing != nil && existing.CommandSigning != "" {
+		return existing.CommandSigning, nil
+	}
+	if fleetsig.EmbeddedHasTestKeys() {
+		return fleetsig.ModeAuto, nil
+	}
+	return fleetsig.ModeRequired, nil
+}
+
+// carryOverSettings copies the settings an enrollment response does not carry from the
+// config that was there before (log shipping, probes, socket path...). The command
+// state files are never touched by enrollment: when the agent id does not change they
+// stay valid, and when it does the agent clears its per-agent state on the next start.
+func carryOverSettings(dst, prev *config.Config) {
+	if prev == nil {
+		return
+	}
+	dst.LogShippingEnabled = prev.LogShippingEnabled
+	dst.LokiURL = prev.LokiURL
+	dst.LogFilePatterns = prev.LogFilePatterns
+	dst.OrgID = prev.OrgID
+	dst.DockerSocketPath = prev.DockerSocketPath
+	dst.Probes = prev.Probes
+}
+
+// certMatchesAgent checks that certPEM is a certificate whose CommonName is agentID,
+// which is how agent-gateway issues them.
+func certMatchesAgent(certPEM, agentID string) error {
+	block, _ := pem.Decode([]byte(certPEM))
+	if block == nil {
+		return fmt.Errorf("the issued certificate is not PEM")
+	}
+	c, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("the issued certificate cannot be parsed: %w", err)
+	}
+	if c.Subject.CommonName != agentID {
+		return fmt.Errorf("the issued certificate is for %q, but the gateway reported agent_id %q", c.Subject.CommonName, agentID)
+	}
 	return nil
 }

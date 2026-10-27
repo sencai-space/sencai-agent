@@ -3,9 +3,11 @@ package cmd
 import (
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/sencai/sencai-agent/internal/fleetsig"
 	"github.com/sencai/sencai-agent/internal/update"
 )
 
@@ -53,7 +55,7 @@ func runUpdate(cmd *cobra.Command, args []string) error {
 	// server-push action (runbook:execute, exec, quarantine:*): an agent
 	// without "agent:update" granted must not replace its own binary, even
 	// when explicitly asked to via --version on the local CLI.
-	if !hasLocalCapability(cfg.Capabilities, "agent:update") {
+	if !hasLocalCapability(localCapabilities(), "agent:update") {
 		return fmt.Errorf("agent lacks 'agent:update' capability — grant it before running 'sencai-agent update'")
 	}
 
@@ -79,6 +81,16 @@ func runUpdate(cmd *cobra.Command, args []string) error {
 		fmt.Printf("Already at latest version (%s)\n", newVersion)
 	}
 	return nil
+}
+
+// localCapabilities is the capability set the agent obeys: the verified, leased one
+// once signed commands are enforced, the legacy config.yaml one before that. Read
+// from the state file without touching it.
+func localCapabilities() []string {
+	if in := fleetsig.Inspect(stateDir(), cfg.CommandSigning, time.Now()); in.Enforce {
+		return in.EffectiveCaps
+	}
+	return cfg.Capabilities
 }
 
 // hasLocalCapability mirrors internal/ws's unexported hasCapability — a

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/sencai/sencai-agent/internal/fleetsig"
 )
 
 var statusCmd = &cobra.Command{
@@ -28,10 +30,16 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	fmt.Printf("agent_id:      %s\n", cfg.AgentID)
 	fmt.Printf("gateway_url:   %s\n", cfg.GatewayURL)
 	fmt.Printf("version:       %s\n", AgentVersion)
-	if len(cfg.Capabilities) > 0 {
+	if in := fleetsig.Inspect(stateDir(), cfg.CommandSigning, time.Now()); in.Enforce {
+		// Signed commands are enforced: config.yaml's list is not what the agent obeys.
+		fmt.Printf("capabilities:  %s  (verified, signed)\n", strings.Join(in.EffectiveCaps, ", "))
+		fmt.Printf("signing:       %s, enforced\n", in.Mode)
+	} else if len(cfg.Capabilities) > 0 {
 		fmt.Printf("capabilities:  %s\n", strings.Join(cfg.Capabilities, ", "))
+		fmt.Printf("signing:       %s, not yet enforced\n", in.Mode)
 	} else {
 		fmt.Printf("capabilities:  (none)\n")
+		fmt.Printf("signing:       %s, not yet enforced\n", in.Mode)
 	}
 	fmt.Printf("cert_path:     %s\n", cfg.CertPath)
 
