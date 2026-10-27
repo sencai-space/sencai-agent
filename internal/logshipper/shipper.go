@@ -205,20 +205,26 @@ func hasCapability(caps []string, item string) bool {
 //     independently of the system capability, symmetric to how
 //     "quarantine:isolate"/"quarantine:release" don't grant one another.
 func shipOnce(ctx context.Context, cfg *config.Config, lastRun time.Time) time.Time {
+	return shipOnceWithCaps(ctx, cfg, cfg.Capabilities, lastRun)
+}
+
+// shipOnceWithCaps is shipOnce with an explicit capability set (the agent passes
+// the verified one once it enforces signed commands).
+func shipOnceWithCaps(ctx context.Context, cfg *config.Config, caps []string, lastRun time.Time) time.Time {
 	if !cfg.LogShippingEnabled {
 		log.Printf("log shipping: log_shipping_enabled is false — skipping this cycle")
 		return lastRun
 	}
 
 	var entries []LogEntry
-	if hasCapability(cfg.Capabilities, "log_shipping:system") {
+	if hasCapability(caps, "log_shipping:system") {
 		journalEntries, err := CollectJournal(ctx, 5*time.Minute)
 		if err != nil {
 			log.Printf("log shipping: journal collect error: %v", err)
 		}
 		entries = append(entries, journalEntries...)
 	}
-	if hasCapability(cfg.Capabilities, "log_shipping:app") {
+	if hasCapability(caps, "log_shipping:app") {
 		fileEntries, _ := CollectFiles(ctx, cfg.LogFilePatterns, lastRun)
 		entries = append(entries, fileEntries...)
 	}
@@ -243,6 +249,12 @@ func shipOnce(ctx context.Context, cfg *config.Config, lastRun time.Time) time.T
 // (internal/ws) takes effect without restarting the agent, because cfg is a
 // shared pointer with ws.Client.
 func RunShipper(ctx context.Context, cfg *config.Config) {
+	RunShipperWithCaps(ctx, cfg, nil)
+}
+
+// RunShipperWithCaps is RunShipper with a capability source: caps is called on
+// every cycle. nil means cfg.Capabilities (the legacy, unsigned set).
+func RunShipperWithCaps(ctx context.Context, cfg *config.Config, caps func() []string) {
 	if cfg == nil || cfg.LokiURL == "" {
 		return
 	}
@@ -250,7 +262,11 @@ func RunShipper(ctx context.Context, cfg *config.Config) {
 	defer ticker.Stop()
 	var lastRun time.Time
 	for {
-		lastRun = shipOnce(ctx, cfg, lastRun)
+		current := cfg.Capabilities
+		if caps != nil {
+			current = caps()
+		}
+		lastRun = shipOnceWithCaps(ctx, cfg, current, lastRun)
 
 		select {
 		case <-ctx.Done():

@@ -29,12 +29,23 @@ const (
 
 // Config is the agent's persisted state after enrollment.
 type Config struct {
-	GatewayURL   string   `yaml:"gateway_url"`
-	AgentID      string   `yaml:"agent_id"`
-	CertPath     string   `yaml:"cert_path"`
-	KeyPath      string   `yaml:"key_path"`
-	CACertPath   string   `yaml:"ca_cert_path"`
+	GatewayURL string `yaml:"gateway_url"`
+	AgentID    string `yaml:"agent_id"`
+	CertPath   string `yaml:"cert_path"`
+	KeyPath    string `yaml:"key_path"`
+	CACertPath string `yaml:"ca_cert_path"`
+	// Capabilities is the legacy, UNSIGNED capability set (enrollment response,
+	// capabilities_update). Once the agent enforces signed commands it is not read any
+	// more: the verified set lives in command-state.json and is reached only through
+	// ws.Client.effectiveCaps (a test fails on any other read).
 	Capabilities []string `yaml:"capabilities"`
+
+	// CommandSigning is "auto" or "required" (empty = auto; there is no "off").
+	// "required" refuses every unsigned privileged frame from the first moment.
+	// "auto" does too once the first signed envelope was accepted (a one-way latch
+	// file) and after the build's compiled-in sunset. An unrecognised value behaves
+	// as "required". See internal/fleetsig.
+	CommandSigning string `yaml:"command_signing,omitempty"`
 
 	// Log shipping configuration (F2.AGT.03)
 	LogShippingEnabled bool     `yaml:"log_shipping_enabled"`
