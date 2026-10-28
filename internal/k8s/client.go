@@ -332,12 +332,22 @@ func (c *BackendClient) Register(ctx context.Context, p RegisterParams) (*Regist
 // identity is kept.
 var ErrHeartbeatTokenInvalid = errors.New("k8s-agent: heartbeat rejected — connection token invalid or agent record not found")
 
+type heartbeatUsageBody struct {
+	CPUUsageMillicores       int64 `json:"cpuUsageMillicores"`
+	CPUAllocatableMillicores int64 `json:"cpuAllocatableMillicores"`
+	MemUsageBytes            int64 `json:"memUsageBytes"`
+	MemAllocatableBytes      int64 `json:"memAllocatableBytes"`
+}
+
 type heartbeatRequestBody struct {
 	NodeCount         *int32  `json:"nodeCount,omitempty"`
 	PodCount          *int32  `json:"podCount,omitempty"`
 	NamespaceCount    *int32  `json:"namespaceCount,omitempty"`
 	AgentVersion      *string `json:"agentVersion,omitempty"`
 	KubernetesVersion *string `json:"kubernetesVersion,omitempty"`
+	// Usage is the cluster-wide utilisation (usage.go); omitted when it was not
+	// measured. An older backend decodes the heartbeat leniently and ignores it.
+	Usage *heartbeatUsageBody `json:"usage,omitempty"`
 	// SecretInjection is the capability report (capability.go). Run always
 	// sends it; an agent that omits it is "not supported" to the backend,
 	// which is exactly how older agents are told apart. An older backend
@@ -372,6 +382,12 @@ func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken 
 		PodCount:        m.PodCount,
 		NamespaceCount:  m.NamespaceCount,
 		SecretInjection: secretInjection,
+	}
+	if m.Usage != nil {
+		body.Usage = &heartbeatUsageBody{
+			CPUUsageMillicores: m.Usage.CPUUsageMillicores, CPUAllocatableMillicores: m.Usage.CPUAllocatableMillicores,
+			MemUsageBytes: m.Usage.MemUsageBytes, MemAllocatableBytes: m.Usage.MemAllocatableBytes,
+		}
 	}
 	if agentVersion != "" {
 		body.AgentVersion = &agentVersion

@@ -786,3 +786,33 @@ func TestHeartbeat_AgentIDIsPathEscaped(t *testing.T) {
 		t.Errorf("request URI = %q, want %q (agentID %q must be percent-escaped)", capturedRequestURI, wantEscaped, "a/b")
 	}
 }
+
+func TestHeartbeat_UsageSentOnlyWhenMeasured(t *testing.T) {
+	var raw map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw = nil
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	c := NewBackendClient(srv.URL, nil, "0.1.0-test")
+
+	if _, err := c.Heartbeat(context.Background(), "a", "tok", Metrics{}, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := raw["usage"]; present {
+		t.Errorf("usage present for an unmeasured heartbeat, want omitted")
+	}
+
+	m := Metrics{Usage: &Usage{CPUUsageMillicores: 1500, CPUAllocatableMillicores: 4000, MemUsageBytes: 2 << 30, MemAllocatableBytes: 8 << 30}}
+	if _, err := c.Heartbeat(context.Background(), "a", "tok", m, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	u, ok := raw["usage"].(map[string]any)
+	if !ok {
+		t.Fatalf("usage missing from body: %v", raw)
+	}
+	if u["cpuUsageMillicores"] != float64(1500) || u["cpuAllocatableMillicores"] != float64(4000) || u["memAllocatableBytes"] != float64(8<<30) {
+		t.Errorf("unexpected usage body: %v", u)
+	}
+}

@@ -20,6 +20,9 @@ type Metrics struct {
 	PodCount          *int32
 	NamespaceCount    *int32
 	KubernetesVersion string
+	// Usage is nil when utilisation could not be measured (no metrics-server,
+	// no RBAC, partial samples) — never a zero.
+	Usage *Usage
 }
 
 // Collect gathers node/pod/namespace counts and the API server version
@@ -41,6 +44,7 @@ func Collect(ctx context.Context, clientset kubernetes.Interface, logger *log.Lo
 		PodCount:          countPods(ctx, clientset, logger),
 		NamespaceCount:    countNamespaces(ctx, clientset, logger),
 		KubernetesVersion: ServerVersion(ctx, clientset, logger),
+		Usage:             collectUsage(ctx, clientset, logger),
 	}
 }
 
