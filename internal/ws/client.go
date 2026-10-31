@@ -29,6 +29,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/fleetsig"
 	"github.com/sencai/sencai-agent/internal/inventory"
 	"github.com/sencai/sencai-agent/internal/metrics"
+	"github.com/sencai/sencai-agent/internal/netproxy"
 	"github.com/sencai/sencai-agent/internal/outcap"
 	"github.com/sencai/sencai-agent/internal/patch"
 	"github.com/sencai/sencai-agent/internal/probe"
@@ -373,9 +374,9 @@ func (c *Client) Run(ctx context.Context) error {
 	// The mTLS private key is also the host secret delivery proof signer
 	// (contract §5.3, §5.6).
 	c.loadProofSigner(tlsCfg.Certificates[0].PrivateKey)
-	dialer := &websocket.Dialer{
-		TLSClientConfig:  tlsCfg,
-		HandshakeTimeout: handshakeTimeout,
+	dialer := newDialer(tlsCfg)
+	if note := proxyNote(wsURL); note != "" {
+		log.Printf("ws: %s", note)
 	}
 
 	backoff := backoffInitial
@@ -412,7 +413,9 @@ func (c *Client) Run(ctx context.Context) error {
 			backoff = backoffInitial
 		}
 
-		log.Printf("ws: connection error: %v — reconnecting in %s", err, backoff)
+		// Scrub: the error may come from a connection through a proxy whose URL
+		// carries credentials; they must not reach the log.
+		log.Printf("ws: connection error: %s — reconnecting in %s", netproxy.Scrub(err.Error()), backoff)
 		select {
 		case <-ctx.Done():
 			return cleanCtxErr(ctx.Err())

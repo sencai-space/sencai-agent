@@ -22,6 +22,7 @@ import (
 
 	"github.com/sencai/sencai-agent/internal/config"
 	"github.com/sencai/sencai-agent/internal/fleetsig"
+	"github.com/sencai/sencai-agent/internal/netproxy"
 )
 
 var (
@@ -178,24 +179,8 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 
 	var observedFingerprint string
 	client := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				InsecureSkipVerify: true, //nolint:gosec // TOFU bootstrap; pinned/gated via VerifyPeerCertificate below
-				VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-					if len(rawCerts) == 0 {
-						return fmt.Errorf("gateway presented no TLS certificate")
-					}
-					sum := sha256.Sum256(rawCerts[0])
-					observedFingerprint = hex.EncodeToString(sum[:])
-					if expectedFingerprint != "" && observedFingerprint != expectedFingerprint {
-						return fmt.Errorf("gateway certificate fingerprint mismatch: expected %s, got %s — "+
-							"possible MITM, refusing to enroll", expectedFingerprint, observedFingerprint)
-					}
-					return nil
-				},
-			},
-		},
+		Timeout:   30 * time.Second,
+		Transport: newEnrollTransport(expectedFingerprint, &observedFingerprint),
 	}
 
 	req, err := http.NewRequestWithContext(cmd.Context(), http.MethodPost, endpoint, bytes.NewReader(payload))
@@ -205,9 +190,17 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "sencai-agent/"+AgentVersion)
 
+	// Through a proxy, say so: "enroll failed" with a proxy in the way is otherwise
+	// hard to tell from a gateway that is down. Only scheme and host are printed.
+	if note := enrollProxyNote(req); note != "" {
+		fmt.Fprintln(os.Stderr, note)
+	}
+
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("enroll request to %s failed: %w", endpoint, err)
+		// Scrub: the failure may come from a connection through a proxy whose URL
+		// carries credentials.
+		return fmt.Errorf("enroll request to %s failed: %s", endpoint, netproxy.Scrub(err.Error()))
 	}
 	defer resp.Body.Close()
 
@@ -284,6 +277,49 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 	fmt.Printf("  config:                 %s\n", configPath)
 	fmt.Printf("\nStart the agent with: sencai-agent start\n")
 	return nil
+}
+
+// newEnrollTransport is the transport of the enrollment request. On first contact
+// the gateway presents a self-signed certificate, so the system CAs cannot vouch for
+// it: the connection is accepted only through VerifyPeerCertificate, which pins it
+// to expectedFingerprint when one was given (and records what was seen in observed).
+//
+// It honours HTTPS_PROXY / NO_PROXY (internal/netproxy). Through a proxy the request
+// is an HTTP CONNECT tunnel and the TLS handshake with the gateway happens inside
+// it, so the callback still sees the GATEWAY's certificate: a proxy that terminates
+// TLS itself presents a different certificate and the pin rejects it. An https://
+// proxy URL is refused by netproxy, because for such a proxy net/http would run this
+// same callback against the proxy's certificate.
+func newEnrollTransport(expectedFingerprint string, observed *string) *http.Transport {
+	return &http.Transport{
+		Proxy: netproxy.ForRequest,
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // TOFU bootstrap; pinned/gated via VerifyPeerCertificate below
+			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				if len(rawCerts) == 0 {
+					return fmt.Errorf("gateway presented no TLS certificate")
+				}
+				sum := sha256.Sum256(rawCerts[0])
+				*observed = hex.EncodeToString(sum[:])
+				if expectedFingerprint != "" && *observed != expectedFingerprint {
+					return fmt.Errorf("gateway certificate fingerprint mismatch: expected %s, got %s — "+
+						"possible MITM, refusing to enroll", expectedFingerprint, *observed)
+				}
+				return nil
+			},
+		},
+	}
+}
+
+// enrollProxyNote returns a line saying which proxy the request will use, "" when
+// it goes direct. A configuration that cannot be used is reported by the request
+// itself, so it is not repeated here.
+func enrollProxyNote(req *http.Request) string {
+	p, err := netproxy.ForRequest(req)
+	if err != nil || p == nil {
+		return ""
+	}
+	return "Connecting through the HTTP proxy " + netproxy.Describe(p) + " (HTTPS_PROXY / NO_PROXY)."
 }
 
 // resolveCommandSigning picks the mode for a new config: the flag, else what the
