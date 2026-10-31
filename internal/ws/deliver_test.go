@@ -347,9 +347,30 @@ func TestSpooledResultOfAnotherAgentIdIsDiscarded(t *testing.T) {
 
 func TestResultOverTheGatewayFrameLimitIsNeitherSentNorKept(t *testing.T) {
 	c := newSpoolClient(t)
-	c.SendInventoryResult(invResult(strings.Repeat("x", maxResultFrameBytes+1)))
+	// The inventory is brought within the limit before it gets here
+	// (EncodeInventoryResult); patch and CIS results are not shaped that way.
+	c.SendPatchScanResult(patch.ScanResult{Error: strings.Repeat("x", maxResultFrameBytes+1)})
+	c.SendCISScanResult(cis.ScanResult{Error: strings.Repeat("x", maxResultFrameBytes+1)})
 	if got := spooled(t, c); len(got) != 0 {
 		t.Errorf("an oversize result was spooled: %v (the gateway would drop the connection on every resend)", got)
+	}
+}
+
+// What the inventory encoder hands over fits the frame limit, so the spool never
+// holds an inventory the gateway would refuse.
+func TestSpooledInventoryIsWithinTheGatewayLimit(t *testing.T) {
+	c := newSpoolClient(t)
+	big := inventory.ScanResult{}
+	for i := 0; i < 60000; i++ {
+		big.Packages = append(big.Packages, inventory.Package{Name: fmt.Sprintf("pkg-%d", i), Version: "1.0-1"})
+	}
+	c.SendInventoryResult(big)
+	data, ok, err := c.spool.Get(spool.KindInventory)
+	if err != nil || !ok {
+		t.Fatalf("the inventory was not kept: ok %v err %v", ok, err)
+	}
+	if len(data) > maxResultFrameBytes {
+		t.Errorf("spooled inventory is %d bytes, over the %d byte gateway limit", len(data), maxResultFrameBytes)
 	}
 }
 
