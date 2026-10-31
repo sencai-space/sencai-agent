@@ -36,6 +36,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/quarantine"
 	"github.com/sencai/sencai-agent/internal/runbook"
 	"github.com/sencai/sencai-agent/internal/secretdelivery"
+	"github.com/sencai/sencai-agent/internal/spool"
 	"github.com/sencai/sencai-agent/internal/update"
 	"github.com/sencai/sencai-agent/internal/whitelist"
 )
@@ -153,6 +154,15 @@ type Client struct {
 
 	// warnedCaps remembers which non-whitelisted capability names were already logged.
 	warnedCaps sync.Map
+
+	// spool keeps the newest inventory / patch-scan / CIS result on disk while
+	// there is no connection (deliver.go). nil only in tests that build a Client
+	// literal: results are then dropped when offline, as before the spool existed.
+	spool *spool.Spool
+	// deliverMu serialises "send or spool a result" with the flush that follows a
+	// connect, so results of one kind go out in the order they were produced and
+	// none goes out twice. Lock order: deliverMu, then mu.
+	deliverMu sync.Mutex
 }
 
 // New creates a client over the given configuration and the version of the
@@ -175,6 +185,9 @@ func NewAt(cfg *config.Config, agentVersion, configPath string) *Client {
 		statusKick:       make(chan struct{}, 1),
 	}
 	c.initFleet()
+	// The spool lives in the state directory next to config.yaml, so revoke (which
+	// removes that directory) removes it too.
+	c.spool = spool.New(spoolPath(c.persistPath()), log.Printf)
 	// Host secret delivery is inert until the host's own policy file enables
 	// it AND secret:deliver is granted; constructing it touches nothing.
 	c.secretDelivery = c.newSecretDeliveryHandler(secretdelivery.NewHost(), secretdelivery.NewPolicyLoader())
@@ -489,6 +502,15 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer, wsURL st
 	go func() {
 		defer sessWG.Done()
 		c.runStatusLoop(sessCtx)
+	}()
+
+	// Scan results produced while there was no connection (or left over from before
+	// a restart) go out now. In its own goroutine so the read loop keeps running; a
+	// write failure just ends it, the session ends on its own error.
+	sessWG.Add(1)
+	go func() {
+		defer sessWG.Done()
+		c.flushSpool(sessCtx)
 	}()
 
 	select {
@@ -1232,12 +1254,16 @@ func (c *Client) handleApplyPatches(ctx context.Context, msg serverMsg) {
 // exec/runbook dispatch already check locally (SEC-192 deny-by-default
 // discipline: an agent with no grant scans locally but never uploads
 // results anywhere).
+//
+// A result that cannot be written (no connection, write error) is kept in the
+// on-disk spool and sent after the next successful connect; see deliver.go for
+// what "delivered" does and does not mean.
 func (c *Client) SendPatchScanResult(result patch.ScanResult) {
 	if !hasCapability(c.effectiveCaps(), "patch_management:scan") {
 		log.Printf("ws: patch scan result not sent — agent lacks patch_management:scan capability")
 		return
 	}
-	c.sendResult("patch_scan_result", patchScanResultMsg{
+	c.deliverResult(spool.KindPatchScan, patchScanResultMsg{
 		Type:       "patch_scan_result",
 		AgentID:    c.cfg.AgentID,
 		ScanResult: result,
@@ -1247,7 +1273,8 @@ func (c *Client) SendPatchScanResult(result patch.ScanResult) {
 // SendInventoryResult reports a completed software-inventory collection
 // cycle to the gateway over the current WS connection (F2.AGT.05,
 // F6.FLEET.01 B15). Gated by the "inventory:scan" capability — same
-// deny-by-default discipline as SendPatchScanResult above.
+// deny-by-default discipline as SendPatchScanResult above, and spooled the same
+// way when it cannot be written.
 func (c *Client) SendInventoryResult(result inventory.ScanResult) {
 	if !hasCapability(c.effectiveCaps(), "inventory:scan") {
 		log.Printf("ws: inventory result not sent — agent lacks inventory:scan capability")
@@ -1258,20 +1285,20 @@ func (c *Client) SendInventoryResult(result inventory.ScanResult) {
 		log.Printf("ws: inventory result not sent — %v", err)
 		return
 	}
-	c.sendResult("inventory_result", json.RawMessage(frame))
+	c.deliverResult(spool.KindInventory, json.RawMessage(frame))
 }
 
 // SendCISScanResult reports a completed Lynis CIS hardening scan to the
 // gateway over the current WS connection (F2.AGT.06, F6.FLEET.01 B15).
 // Gated by the "cis:scan" capability (internal/whitelist) — same
 // deny-by-default discipline as SendPatchScanResult/SendInventoryResult
-// above.
+// above, and spooled the same way when it cannot be written.
 func (c *Client) SendCISScanResult(result cis.ScanResult) {
 	if !hasCapability(c.effectiveCaps(), "cis:scan") {
 		log.Printf("ws: cis scan result not sent — agent lacks cis:scan capability")
 		return
 	}
-	c.sendResult("cis_scan_result", cisScanResultMsg{
+	c.deliverResult(spool.KindCISScan, cisScanResultMsg{
 		Type:       "cis_scan_result",
 		AgentID:    c.cfg.AgentID,
 		ScanResult: result,
