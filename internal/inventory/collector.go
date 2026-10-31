@@ -2,24 +2,35 @@
 package inventory
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
-	"os/exec"
 	"strings"
 	"time"
 )
 
+// FormatVersion is the inventory wire format this agent produces
+// (contract inventory-v2). A message without the key comes from a v1 agent.
+const FormatVersion = 2
+
 // Package represents an installed software package.
+//
+// Source is the package MANAGER (dpkg/rpm), never the source package; that is
+// SrcName/SrcVersion. Distributions track vulnerabilities by source package
+// (Debian: openssl, not libssl3t64), so a scanner given only the binary
+// package name finds nothing and must not read that as "clean".
 type Package struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
 	Source  string `json:"source"` // dpkg/rpm/pip/npm/manual
+
+	Arch       string `json:"arch"`            // dpkg Architecture / rpm ARCH ("" when the manager reports none)
+	SrcName    string `json:"src_name"`        // dpkg ${source:Package} / name parsed from rpm SOURCERPM
+	SrcVersion string `json:"src_version"`     // dpkg ${source:Version} / version-release parsed from rpm SOURCERPM
+	Epoch      string `json:"epoch,omitempty"` // rpm only; dpkg versions already carry the epoch
 }
 
 // EOLInfo holds end-of-life status from endoflife.date.
@@ -33,9 +44,18 @@ type EOLInfo struct {
 
 // ScanResult is the full inventory snapshot.
 type ScanResult struct {
-	CollectedAt time.Time    `json:"collected_at"`
+	// FormatVersion is 2 for this agent; absent (0) means a v1 agent.
+	FormatVersion int `json:"format_version,omitempty"`
+
+	CollectedAt time.Time `json:"collected_at"`
+
+	// Host carries the facts a vulnerability match needs besides the package
+	// list (OS release, architecture, running kernel, reboot state, k3s and
+	// containerd versions). See HostFacts.
+	Host *HostFacts `json:"host,omitempty"`
+
 	Packages    []Package    `json:"packages"`
-	EOLFindings []EOLFinding `json:"eol_findings,omitempty"`
+	EOLFindings []EOLFinding `json:"eol_findings"`
 
 	// Docker is nil when this host has no reachable Docker Engine (a
 	// normal, common state — most hosts this agent runs on are not
@@ -61,27 +81,46 @@ type EOLFinding struct {
 	Urgency string  `json:"urgency"` // critical/warning/info
 }
 
-// Collect gathers installed packages plus the container/Kubernetes BOM
-// (Docker Engine version + containers, kubelet node version).
+// Collect gathers installed packages plus the host facts and the
+// container/Kubernetes BOM (Docker Engine version + containers, kubelet node
+// version).
 // dockerSocketPath is normally cfg.DockerSocketPath ("" falls back to
 // DefaultDockerSocketPath).
 func Collect(ctx context.Context, dockerSocketPath string) ScanResult {
-	res := ScanResult{CollectedAt: time.Now()}
+	return collect(ctx, hostSys, dockerSocketPath)
+}
+
+func collect(ctx context.Context, s sys, dockerSocketPath string) ScanResult {
+	res := ScanResult{FormatVersion: FormatVersion, CollectedAt: time.Now()}
 
 	var pkgs []Package
 	// Try dpkg (Debian/Ubuntu)
-	if p, err := collectDpkg(ctx); err == nil {
-		pkgs = append(pkgs, p...)
+	dpkgPkgs, dpkgErr := collectDpkg(ctx, s)
+	if dpkgErr == nil {
+		pkgs = append(pkgs, dpkgPkgs...)
 	}
 	// Try rpm (RHEL/CentOS/Fedora/SUSE)
-	if p, err := collectRpm(ctx); err == nil {
-		pkgs = append(pkgs, p...)
+	rpmPkgs, rpmErr := collectRpm(ctx, s)
+	if rpmErr == nil {
+		pkgs = append(pkgs, rpmPkgs...)
 	}
 
 	res.Packages = pkgs
 	if len(pkgs) == 0 {
 		res.Error = "no package manager found (dpkg/rpm)"
 	}
+
+	// The host architecture is the one of the package manager that actually
+	// produced packages, so a Debian host with an empty rpm database does not
+	// report an rpm architecture.
+	manager := ""
+	switch {
+	case dpkgErr == nil && len(dpkgPkgs) > 0:
+		manager = "dpkg"
+	case rpmErr == nil && len(rpmPkgs) > 0:
+		manager = "rpm"
+	}
+	res.Host = collectHost(ctx, s, manager)
 
 	// Docker/Kubernetes BOM. A missing/unreachable Docker or absent kubelet
 	// is a normal state (nil / "", no error) — only a genuine mid-scan
@@ -112,38 +151,6 @@ func appendError(existing, addition string) string {
 		return addition
 	}
 	return existing + "; " + addition
-}
-
-func collectDpkg(ctx context.Context) ([]Package, error) {
-	out, err := exec.CommandContext(ctx, "dpkg-query", "-W", "-f=${Package}\t${Version}\n").Output()
-	if err != nil {
-		return nil, err
-	}
-	var pkgs []Package
-	scanner := bufio.NewScanner(bytes.NewReader(out))
-	for scanner.Scan() {
-		parts := strings.SplitN(scanner.Text(), "\t", 2)
-		if len(parts) == 2 {
-			pkgs = append(pkgs, Package{Name: parts[0], Version: strings.TrimSpace(parts[1]), Source: "dpkg"})
-		}
-	}
-	return pkgs, nil
-}
-
-func collectRpm(ctx context.Context) ([]Package, error) {
-	out, err := exec.CommandContext(ctx, "rpm", "-qa", "--queryformat", "%{NAME}\t%{VERSION}-%{RELEASE}\n").Output()
-	if err != nil {
-		return nil, err
-	}
-	var pkgs []Package
-	scanner := bufio.NewScanner(bytes.NewReader(out))
-	for scanner.Scan() {
-		parts := strings.SplitN(scanner.Text(), "\t", 2)
-		if len(parts) == 2 {
-			pkgs = append(pkgs, Package{Name: parts[0], Version: strings.TrimSpace(parts[1]), Source: "rpm"})
-		}
-	}
-	return pkgs, nil
 }
 
 // eolAPIBaseURL is the endoflife.date API base.

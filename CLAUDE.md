@@ -28,7 +28,7 @@ It pairs with the **agent-gateway** service (port `4400`) and with
 
 ## Architecture
 
-The CLI (cobra) has four commands:
+The CLI (cobra) has these commands:
 
 | Command | Description |
 |---------|-------------|
@@ -36,6 +36,7 @@ The CLI (cobra) has four commands:
 | `sencai-agent start` | opens a persistent WSS+mTLS connection, heartbeat loop |
 | `sencai-agent status` | prints config, certificate validity, gateway reachability |
 | `sencai-agent update` | checks for a new version and applies a signed update |
+| `sencai-agent inventory` | prints the `inventory_result` message this host would send as one JSON line (no network, no capability check, no enrolment; exit 1 when no dpkg/rpm). `cmd/inventory.go` calls `ws.EncodeInventoryResult`, the same function the agent sends with |
 
 ### Flow
 
@@ -74,7 +75,7 @@ cmd/
 internal/
   cis/                         # Lynis CIS hardening scan
   config/config.go            # Load/Save YAML, ConfigDir, DataDir
-  inventory/                  # software inventory + EOL detection + Docker/K8s-node BOM
+  inventory/                  # software inventory v2 (packages with source package, host facts, limits) + EOL detection + Docker/K8s-node BOM
   logshipper/                  # log shipping to Loki with PII redaction
   metrics/collector.go        # gopsutil collection (cpu/mem/disk/host)
   patch/                      # patch scan + apply + maintenance window
@@ -1446,6 +1447,20 @@ externally-triggered operation, just not uploading a scan that already
 ran locally). The gateway forwards these to sencai-backend's scan-report,
 inventory-report, and CIS-scan-report endpoints respectively — wired up
 on the gateway side in a later release.
+
+**`inventory_result` is format v2 (contract `inventory-v2`).** The message stays flat and v1 keys keep their
+names and meaning; new keys: `format_version` (2; absent = v1 agent), `host` (`os.{id,version_id,version_codename,pretty_name}`,
+`arch`, `kernel_release` = the RUNNING kernel, `reboot_required` (omitted when the check itself errors),
+`reboot_required_packages` (max 50), `k3s_version`, `containerd_version`), per package `arch`, `src_name`,
+`src_version` and (rpm, non-zero only) `epoch`, per container `image_id` and `repo_digests`. `packages[].source` stays
+the package MANAGER. `eol_findings` and every list are always arrays (never `null`). The canonical example is
+`testdata/inventory-v2.golden.json` (copied byte for byte, sha256 `e4e9d8e3…fd7a131`, pinned by
+`TestGoldenFixtureIsTheContractOne`); `internal/ws/inventory_test.go` proves the encoded frame equals it. Rules that
+are easy to break: only dpkg state `i` is listed (`rc`/`iU`/`iH` are not software on the disk); the k3s and
+containerd binaries are run only from fixed paths (`internal/inventory/host.go`), never via PATH or a shell;
+`inventory.Limit` (20 000 packages, 255 bytes per string, cut on a character boundary) and the 4 MiB frame fit in
+`ws.EncodeInventoryResult` are applied to what is sent, so both the agent and `sencai-agent inventory` obey them;
+Docker image inspection is capped at 200 images and 30 s per scan and a failure leaves `repo_digests: []`.
 
 **`inventory_result`'s `docker`/`kubernetes_version` fields.** `docker`
 is `null`/absent if this host has no reachable Docker Engine (a

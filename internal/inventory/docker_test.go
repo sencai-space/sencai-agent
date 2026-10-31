@@ -3,10 +3,14 @@ package inventory
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -103,8 +107,11 @@ func TestCollectDocker_LiveDaemonWithContainers(t *testing.T) {
 	if c.Image != "quay.io/keycloak/keycloak:24.0" {
 		t.Errorf("Image = %q, want quay.io/keycloak/keycloak:24.0", c.Image)
 	}
-	if c.Digest != "sha256:abc123" {
-		t.Errorf("Digest = %q, want sha256:abc123", c.Digest)
+	if c.Digest != "sha256:abc123" || c.ImageID != "sha256:abc123" {
+		t.Errorf("Digest = %q, ImageID = %q, want both sha256:abc123 (digest stays for v1 consumers)", c.Digest, c.ImageID)
+	}
+	if c.RepoDigests == nil || len(c.RepoDigests) != 0 {
+		t.Errorf("RepoDigests = %#v, want an empty non-nil list (the image cannot be inspected)", c.RepoDigests)
 	}
 	if c.Status != "Up 3 days" {
 		t.Errorf("Status = %q, want %q", c.Status, "Up 3 days")
@@ -181,5 +188,137 @@ func TestResolveDockerSocketPath_NonEmptyPassesThrough(t *testing.T) {
 	const custom = "/tmp/custom-docker.sock"
 	if got := resolveDockerSocketPath(custom); got != custom {
 		t.Fatalf("resolveDockerSocketPath(%q) = %q, want %q", custom, got, custom)
+	}
+}
+
+const (
+	imgA = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	imgB = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	imgC = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+)
+
+// imageDaemon answers /version, /containers/json (one container per entry of
+// containers, each {name, imageID}) and /images/{id}/json from images
+// (id -> RepoDigests; a missing id answers 404). hits counts image lookups
+// per id.
+func imageDaemon(t *testing.T, containers [][2]string, images map[string][]string, hits map[string]int) string {
+	t.Helper()
+	var mu sync.Mutex
+	return newFakeDockerDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/version":
+			_ = json.NewEncoder(w).Encode(map[string]string{"Version": "29.9.1"})
+		case r.URL.Path == "/containers/json":
+			var out []map[string]any
+			for _, c := range containers {
+				out = append(out, map[string]any{"Names": []string{"/" + c[0]}, "Image": "img", "ImageID": c[1], "Status": "Up"})
+			}
+			_ = json.NewEncoder(w).Encode(out)
+		case strings.HasPrefix(r.URL.Path, "/images/") && strings.HasSuffix(r.URL.Path, "/json"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/images/"), "/json")
+			mu.Lock()
+			hits[id]++
+			mu.Unlock()
+			digests, ok := images[id]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"RepoDigests": digests})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+func TestCollectDocker_RepoDigestsPerImageDeduplicated(t *testing.T) {
+	hits := map[string]int{}
+	sock := imageDaemon(t,
+		[][2]string{{"web1", imgA}, {"web2", imgA}, {"local", imgB}, {"gone", imgC}},
+		map[string][]string{
+			imgA: {"traefik@sha256:2222222222222222222222222222222222222222222222222222222222222222"},
+			imgB: nil, // locally built image: RepoDigests is null
+			// imgC: inspect answers 404
+		}, hits)
+
+	info, err := CollectDocker(context.Background(), sock)
+	if err != nil || info == nil {
+		t.Fatalf("CollectDocker() = %v, %v", info, err)
+	}
+	byName := map[string]ContainerInfo{}
+	for _, c := range info.Containers {
+		byName[c.Name] = c
+	}
+	wantA := []string{"traefik@sha256:2222222222222222222222222222222222222222222222222222222222222222"}
+	for _, n := range []string{"web1", "web2"} {
+		c := byName[n]
+		if !reflect.DeepEqual(c.RepoDigests, wantA) || c.ImageID != imgA || c.Digest != imgA {
+			t.Errorf("%s: %+v", n, c)
+		}
+	}
+	// A local image and a failed lookup both give an empty list, never null.
+	for _, n := range []string{"local", "gone"} {
+		if c := byName[n]; c.RepoDigests == nil || len(c.RepoDigests) != 0 {
+			t.Errorf("%s: RepoDigests = %#v, want an empty non-nil list", n, c.RepoDigests)
+		}
+	}
+	if hits[imgA] != 1 {
+		t.Errorf("image A inspected %d times, want once (de-duplicated)", hits[imgA])
+	}
+}
+
+func TestCollectDocker_ImageInspectionIsBounded(t *testing.T) {
+	hits := map[string]int{}
+	var containers [][2]string
+	images := map[string][]string{}
+	for i := 0; i < maxImageInspects+30; i++ {
+		id := fmt.Sprintf("sha256:%064x", i+1)
+		containers = append(containers, [2]string{fmt.Sprintf("c%d", i), id})
+		images[id] = []string{fmt.Sprintf("repo@sha256:%064x", i+1)}
+	}
+	sock := imageDaemon(t, containers, images, hits)
+
+	info, err := CollectDocker(context.Background(), sock)
+	if err != nil || info == nil {
+		t.Fatalf("CollectDocker() = %v, %v", info, err)
+	}
+	total := 0
+	for _, n := range hits {
+		total += n
+	}
+	if total != maxImageInspects {
+		t.Fatalf("image inspections = %d, want exactly %d", total, maxImageInspects)
+	}
+	if len(info.Containers) != maxImageInspects+30 {
+		t.Fatalf("containers = %d: the bound must not drop containers", len(info.Containers))
+	}
+	empty := 0
+	for _, c := range info.Containers {
+		if c.RepoDigests == nil {
+			t.Fatalf("%s has null repo_digests", c.Name)
+		}
+		if len(c.RepoDigests) == 0 {
+			empty++
+		}
+	}
+	if empty != 30 {
+		t.Errorf("containers without digests = %d, want 30", empty)
+	}
+}
+
+func TestCollectDocker_UnexpectedImageIDNeverReachesTheURL(t *testing.T) {
+	hits := map[string]int{}
+	sock := imageDaemon(t, [][2]string{{"odd", "../../containers/json"}, {"empty", ""}}, map[string][]string{}, hits)
+	info, err := CollectDocker(context.Background(), sock)
+	if err != nil || info == nil {
+		t.Fatalf("CollectDocker() = %v, %v", info, err)
+	}
+	if len(hits) != 0 {
+		t.Errorf("image lookups = %v, want none for non-sha256 ids", hits)
+	}
+	for _, c := range info.Containers {
+		if c.RepoDigests == nil || len(c.RepoDigests) != 0 {
+			t.Errorf("%s: %#v", c.Name, c.RepoDigests)
+		}
 	}
 }

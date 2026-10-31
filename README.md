@@ -218,6 +218,14 @@ sencai-agent status
 #    against the key built into this binary; a lower version is refused unless
 #    --allow-downgrade is given.
 sencai-agent update --version v0.3.0
+
+# 5) Inventory — print the software inventory message this host would send, as
+#    one line of JSON on stdout. Read-only: no network, no capability check, no
+#    enrolment needed (agent_id is empty on a host that is not enrolled), and the
+#    end-of-life findings stay empty because computing them needs the network.
+#    Exits non-zero (after printing) when neither dpkg nor rpm is found. For
+#    support, and for producing real samples.
+sencai-agent inventory | jq '.packages | length'
 ```
 
 Config and certificates live in `/etc/sencai-agent/` (config `config.yaml`,
@@ -265,6 +273,19 @@ day of week) for scheduled maintenance windows — an empty window list means
 `internal/inventory` reads installed packages via `dpkg-query` or
 `rpm -qa` and compares them against `endoflife.date/api` to detect packages
 approaching or past EOL (`critical`/`warning`/`info` urgency).
+
+The message is inventory format v2 (`"format_version": 2`). Besides the binary
+package name and version, every package carries its architecture and its
+**source package** (`src_name`/`src_version`; Debian and Red Hat track
+vulnerabilities by source package, so a list without it cannot be matched), and
+the message carries host facts: `/etc/os-release` fields, package-manager
+architecture, the running kernel, whether a reboot is pending, and the k3s and
+containerd versions. Only dpkg packages in state `installed` are listed (removed
+packages with configuration files left behind are not). Docker containers carry
+`image_id` and the registry `repo_digests` of their image (at most 200 images per
+scan). Limits: 20 000 packages, 255 bytes per string, 4 MiB per message; anything
+cut is named in the top-level `error`. A fact that cannot be read is left empty
+or omitted, never guessed. `sencai-agent inventory` prints exactly this message.
 
 ### CIS/Lynis hardening scan
 

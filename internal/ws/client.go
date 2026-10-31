@@ -313,10 +313,12 @@ type patchScanResultMsg struct {
 // inventoryResultMsg reports a completed software-inventory collection
 // cycle (F2.AGT.05, internal/inventory.Collect) back to the gateway
 // (F6.FLEET.01 B15). Wire contract: {"type":"inventory_result",
-// "agent_id":..., "collected_at":..., "packages":[...],
-// "eol_findings":[...], "error":...} — the embedded inventory.ScanResult's
-// own json tags flatten collected_at/packages/eol_findings/error onto this
-// message. Gateway is expected to relay this to sencai-backend's
+// "agent_id":..., "format_version":2, "collected_at":..., "host":{...},
+// "packages":[...], "eol_findings":[...], "docker":{...},
+// "kubernetes_version":..., "error":...} — the embedded
+// inventory.ScanResult's own json tags flatten those fields onto this
+// message (contract inventory-v2; golden fixture testdata/inventory-v2.golden.json,
+// built by EncodeInventoryResult). Gateway is expected to relay this to sencai-backend's
 // already-implemented, currently-unreached
 // POST /software-inventories/report (accessServiceSecret,
 // AGENT_GATEWAY_SECRET).
@@ -1251,11 +1253,12 @@ func (c *Client) SendInventoryResult(result inventory.ScanResult) {
 		log.Printf("ws: inventory result not sent — agent lacks inventory:scan capability")
 		return
 	}
-	c.sendResult("inventory_result", inventoryResultMsg{
-		Type:       "inventory_result",
-		AgentID:    c.cfg.AgentID,
-		ScanResult: result,
-	})
+	frame, err := EncodeInventoryResult(c.cfg.AgentID, result)
+	if err != nil {
+		log.Printf("ws: inventory result not sent — %v", err)
+		return
+	}
+	c.sendResult("inventory_result", json.RawMessage(frame))
 }
 
 // SendCISScanResult reports a completed Lynis CIS hardening scan to the

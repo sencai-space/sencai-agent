@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -48,9 +49,30 @@ type DockerInfo struct {
 type ContainerInfo struct {
 	Name   string `json:"name"`
 	Image  string `json:"image"`  // Docker API "Image" field, contains repo:tag
-	Digest string `json:"digest"` // Docker API "ImageID" (sha256:...)
+	Digest string `json:"digest"` // Docker API "ImageID" (sha256:...); same value as ImageID, kept for v1 consumers
 	Status string `json:"status"`
+
+	// ImageID is the Docker API "ImageID" (sha256:...).
+	ImageID string `json:"image_id"`
+	// RepoDigests are the registry digests of the container's image
+	// (GET /images/{id}/json), the value to compare with a registry. Empty
+	// (never null) for a locally built image and whenever the lookup failed
+	// or was skipped by the bounds below.
+	RepoDigests []string `json:"repo_digests"`
 }
+
+const (
+	// maxImageInspects bounds how many distinct images are inspected per scan.
+	maxImageInspects = 200
+	// imageInspectBudget bounds the time spent on all image inspections of a
+	// scan together; the rest keep an empty repo_digests list.
+	imageInspectBudget = 30 * time.Second
+)
+
+// imageIDPattern is the only image reference put into a request path. The ID
+// comes from the daemon, but it is still validated: nothing else is allowed
+// to reach the URL.
+var imageIDPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 // dockerVersionResponse is the subset of GET /version this package needs.
 type dockerVersionResponse struct {
@@ -152,13 +174,61 @@ func dockerContainers(ctx context.Context, client *http.Client) ([]ContainerInfo
 			status = rc.State
 		}
 		containers = append(containers, ContainerInfo{
-			Name:   name,
-			Image:  rc.Image,
-			Digest: rc.ImageID,
-			Status: status,
+			Name:        name,
+			Image:       rc.Image,
+			Digest:      rc.ImageID,
+			Status:      status,
+			ImageID:     rc.ImageID,
+			RepoDigests: []string{},
 		})
 	}
+	fillRepoDigests(ctx, client, containers)
 	return containers, nil
+}
+
+// dockerImageResponse is the subset of GET /images/{id}/json this package needs.
+type dockerImageResponse struct {
+	RepoDigests []string `json:"RepoDigests"`
+}
+
+// fillRepoDigests sets RepoDigests on every container from the image
+// inspection of its image, once per distinct image, at most maxImageInspects
+// images and imageInspectBudget in total. A failed or skipped lookup leaves
+// the empty list and never fails the scan; it is reported in one log line.
+func fillRepoDigests(ctx context.Context, client *http.Client, containers []ContainerInfo) {
+	ctx, cancel := context.WithTimeout(ctx, imageInspectBudget)
+	defer cancel()
+
+	byImage := make(map[string][]string)
+	inspected, failed, skipped := 0, 0, 0
+	for i := range containers {
+		id := containers[i].ImageID
+		if digests, seen := byImage[id]; seen {
+			containers[i].RepoDigests = digests
+			continue
+		}
+		digests := []string{}
+		switch {
+		case !imageIDPattern.MatchString(id):
+			skipped++
+		case inspected >= maxImageInspects || ctx.Err() != nil:
+			skipped++
+		default:
+			inspected++
+			var img dockerImageResponse
+			if err := dockerGetJSON(ctx, client, "http://unix/images/"+id+"/json", &img); err != nil {
+				failed++
+			} else if img.RepoDigests != nil {
+				digests = img.RepoDigests
+			}
+		}
+		byImage[id] = digests
+		containers[i].RepoDigests = digests
+	}
+	if failed > 0 || skipped > 0 {
+		log.Printf("inventory: docker image digests: %d inspected, %d failed, %d skipped (limit %d images / %s)",
+			inspected, failed, skipped, maxImageInspects, imageInspectBudget)
+	}
 }
 
 // dockerGetJSON issues a GET request over the (already Unix-socket-dialing)
