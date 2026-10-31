@@ -79,6 +79,8 @@ internal/
   logshipper/                  # log shipping to Loki with PII redaction
   metrics/collector.go        # gopsutil collection (cpu/mem/disk/host)
   patch/                      # patch scan + apply + maintenance window
+  netproxy/                   # HTTPS_PROXY / NO_PROXY for the gateway link and enrollment (http:// proxies only), credential scrubbing; proxytest/ = test CONNECT proxy + CA
+  spool/                      # on-disk newest-per-kind spool of scan results kept while offline (root-safe: O_NOFOLLOW, owner/mode checks, 8 MiB)
   outcap/                     # bounded output capture for exec / runbook subprocesses
   probe/                      # custom probes: hardcoded binary allowlist + per-binary argument policy (argpolicy.go) + rate-limited exec
   pushgateway/                # Prometheus Pushgateway push client
@@ -1461,6 +1463,43 @@ containerd binaries are run only from fixed paths (`internal/inventory/host.go`)
 `inventory.Limit` (20 000 packages, 255 bytes per string, cut on a character boundary) and the 4 MiB frame fit in
 `ws.EncodeInventoryResult` are applied to what is sent, so both the agent and `sencai-agent inventory` obey them;
 Docker image inspection is capped at 200 images and 30 s per scan and a failure leaves `repo_digests: []`.
+
+**Offline spool (`internal/spool`, `internal/ws/deliver.go`).** `SendInventoryResult`,
+`SendPatchScanResult` and `SendCISScanResult` go through `Client.deliverResult`: write the frame, and
+when that fails (`errNotConnected`, write error) keep it in `<state dir>/spool/<kind>.json`
+(`/etc/sencai-agent/spool/`, next to `config.yaml`, so revoke removes it). Only the newest result of a
+kind is kept (rename over the old file); `runOnce` starts `flushSpool` after every connect, which sends
+what is there oldest first (by mtime, ties in `spool.Kinds` order) and removes each file after a
+successful write. `Client.deliverMu` (lock order `deliverMu`, then `mu`) makes "send live and drop the
+older spooled one" and the flush exclusive, so a result is never sent twice and an older one never goes
+out after a newer one; the scan goroutines of `cmd/start.go` can finish at any instant of a reconnect.
+**No end-to-end acknowledgement** exists in this wave (the gateway relays fire-and-forget): a
+successful `WriteMessage` counts as delivered, and a result lost after that is not resent. Before a
+spooled result is sent it must still pass the capability for its kind, carry this agent's `agent_id`
+and fit the 4 MiB gateway frame (`maxResultFrameBytes`); otherwise it is discarded, because it would
+fail the same way on every reconnect. The agent runs as root, so the spool is defensive: plain
+`Mkdir` (never `MkdirAll`: a revoked agent must not recreate `/etc/sencai-agent`), the directory is
+opened with `O_NOFOLLOW|O_DIRECTORY` and everything is done relative to that descriptor, it must be
+owned by the agent user with no group/other bits, its parent must not be group/other writable, a file
+must be a single-linked regular file owned by the agent user with mode at most 0600 and at most 8 MiB
+holding a JSON object of its own kind; anything else is unlinked (the link, never the target) and logged.
+`spool_other.go` makes the spool a no-op off Linux. A `Client` built as a literal (older tests) has no
+spool and drops offline results as before.
+
+**Proxy (`internal/netproxy`).** The WebSocket dialer (`ws.newDialer`) and the enrollment transport
+(`cmd.newEnrollTransport`) use `netproxy.ForRequest`, i.e. `http.ProxyFromEnvironment`: `HTTPS_PROXY`,
+`NO_PROXY`, lower-case spellings, and Go's rule that loopback is never proxied. Only an `http://` proxy URL
+is accepted (HTTP CONNECT): net/http runs the TLS handshake with an `https://` proxy using the same
+`tls.Config`, so the pinned-fingerprint callback of enrollment would check the PROXY's certificate. TLS
+to the gateway (mTLS, `ca.pem`, the pin) happens inside the tunnel and is unchanged. Credentials in the
+proxy URL are never logged: `netproxy.Describe` prints scheme and host, `netproxy.Scrub` removes the
+environment's proxy credentials from error text before `Run` logs it and before `enroll` prints it.
+`netproxy.FromEnvironment` is a variable only because net/http reads the environment once per process
+and tests need to change it (`proxytest.UseEnv`); nothing else assigns it. `internal/netproxy/proxytest`
+(CONNECT proxy, certificate authority) is imported by tests only. Test against `gateway.test`, never
+`127.0.0.1`: requests to a loopback address bypass any proxy. **Known gap:** `internal/quarantine`
+adds its firewall exception for the gateway's address only, so isolating a host that reaches the
+gateway through a proxy cuts the control channel (see README, "Behind a proxy").
 
 **`inventory_result`'s `docker`/`kubernetes_version` fields.** `docker`
 is `null`/absent if this host has no reachable Docker Engine (a

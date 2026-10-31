@@ -294,6 +294,33 @@ or omitted, never guessed. `sencai-agent inventory` prints exactly this message.
 and parses the hardening score (0–100), test count, warnings, and recommendations from
 the stdout output.
 
+### Delivery of scan results while offline
+
+The patch scan, the software inventory and the CIS scan run once a day. A result that
+cannot be written because there is no connection to the gateway (or the write fails)
+is no longer dropped: it is kept in `/etc/sencai-agent/spool/` and sent right after the
+next successful connect, oldest first. Only the **newest** result of each kind is
+kept, so a long outage leaves at most three small files, and a newer scan replaces an
+older spooled one. A result sent live also removes an older spooled one of the same
+kind, so an older result is never delivered after a newer one.
+
+The agent runs as root, so the spool is strict about what it trusts: the directory must
+be a real directory (not a symbolic link) owned by the agent user with mode `0700`,
+`/etc/sencai-agent` itself must not be writable by group or others, files are `0600`,
+written to a temporary file and renamed into place, and at most 8 MiB. A file that is
+a link, has another owner or mode, is hard-linked, is not a regular file, is too large or
+is not the JSON the agent wrote is **discarded with a log line**; it is never sent and
+never stops the agent. A spooled result is also checked again before it is sent: the
+matching capability must still be granted and it must carry this agent's id. Revoking the
+agent removes the directory with the rest of `/etc/sencai-agent`.
+
+**There is no end-to-end acknowledgement.** The gateway passes a result on to the
+backend without answering the agent, so the agent can only know that the WebSocket write
+succeeded, and that is what it treats as delivered. A result lost after that point (the
+gateway or the backend down at that instant) is not resent; the next daily scan replaces
+it. A crash between the write and removing the file sends the same result once more after
+the restart.
+
 ### Log shipping (Loki)
 
 `internal/logshipper` reads the systemd journal (`journalctl --output=short-iso`)
@@ -444,6 +471,42 @@ and each `binary` is checked against a fixed compile-time set,
 
 Prometheus Pushgateway export is configured exclusively via the environment
 variable `SENCAI_PUSHGATEWAY_URL` (it is not in `config.yaml`).
+
+### Behind a proxy
+
+`sencai-agent enroll` and `sencai-agent start` honour `HTTPS_PROXY` and `NO_PROXY` (and the
+lower-case spellings), the same way other Go programs do (`http.ProxyFromEnvironment`). The
+update download, the Loki and Pushgateway clients and the end-of-life lookup use Go's default
+transport and therefore already did.
+
+```bash
+# enrollment: the variables are read from your shell
+HTTPS_PROXY=http://proxy.corp:3128 NO_PROXY=.corp \
+  sencai-agent enroll --gateway https://fleet.sencai.space:4400 --token-file /root/token \
+  --gateway-fingerprint <sha256>
+
+# the service: put them in the unit's environment, not in config.yaml
+systemctl edit sencai-agent        # then add:
+#   [Service]
+#   Environment=HTTPS_PROXY=http://proxy.corp:3128
+#   Environment=NO_PROXY=.corp
+systemctl restart sencai-agent
+```
+
+The gateway link is TLS between the agent and the gateway **inside** an HTTP `CONNECT`
+tunnel: the proxy sees the gateway's host name and port, not the traffic. The pinned
+gateway fingerprint of enrollment and the mTLS handshake (server certificate checked
+against `ca.pem`, client certificate presented) are exactly the same as without a proxy,
+and a proxy that answers `CONNECT` and then terminates TLS itself is rejected by them.
+
+Rules: the proxy URL must be `http://` (an `https://` or `socks5://` proxy is refused with
+a message saying so); credentials may be given as `http://user:password@host:3128` and are
+never logged (the log says only `http://host:3128`); Go never proxies `localhost` or a
+loopback address whatever `NO_PROXY` says. **Quarantine behind a proxy:** the firewall
+exception that keeps the control channel alive during network isolation covers only the
+gateway's address, not the proxy's, so isolating a host that reaches the gateway through a
+proxy cuts that channel and `quarantine_release` cannot arrive; the `iptables` rules tagged
+`sencai-quarantine-<agent id>` then have to be removed on the host by hand.
 
 ### Kubernetes agent — environment variables only
 
