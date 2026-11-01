@@ -689,8 +689,14 @@ allowlists:
   `system:masters`; the four default broad-group bindings (`system:basic-user`, `system:discovery`,
   `system:public-info-viewer`, `system:service-account-issuer-discovery`) only while their role has no risk tag; any other
   `system:x` binding whose roleRef carries that name only without anonymous/broad subjects **and** with every subject a
-  system identity (User/Group `system:*`, or a ServiceAccount of `kube-system`), so a human added to `system:node` or
-  `cluster-admin` bound to `system:authenticated` is reported. A deliberately mimicked bootstrap binding stays invisible
+  system identity (`systemIdentity`): a ServiceAccount of `kube-system` (also spelled as User
+  `system:serviceaccount:kube-system:<name>`; the same spelling for any other namespace is NOT one), one of the three
+  component Users `system:kube-scheduler`, `system:kube-controller-manager`, `system:kube-proxy`, or Group `system:masters`,
+  `system:nodes`, `system:bootstrappers` and `system:bootstrappers:<...>`. **A name that merely starts with `system:` is
+  none of these** (`system:foo`, `system:ci-admins`, `system:serviceaccount:app:evil` are all reported), so a human added to
+  `system:node` or `cluster-admin` bound to `system:authenticated` is reported. The three Users and the Groups are from the
+  Kubernetes documentation, not read from a live cluster (design UNVERIFIED 19): a distribution with other default
+  identities (k3s' own users, GKE's) is reported as noise until a name is added, never hidden. A deliberately mimicked bootstrap binding stays invisible
   (accepted in the contract: that actor already owns the cluster). Subjects of an excluded namespace are masked
   (`{kind, namespace: "excluded", name: "excluded"}`), and so are the two spellings that carry a namespace inside the NAME
   (Group `system:serviceaccounts:<ns>`, User `system:serviceaccount:<ns>:<name>`, masked to name `excluded`); duplicates collapse after
