@@ -699,18 +699,28 @@ allowlists:
   (`record_invalid`) so a dropped binding never reads as a clean one. Names of cluster-scoped objects (ClusterRole,
   ClusterRoleBinding, roleRef) are sent as they are, also when they contain the name of a denied namespace.
 
-The argo collector is still a stub (`inventory_argo_stub.go`, status `disabled`) until VM-303; a section configured on is listed
-`enabled` in the heartbeat report but sent as `disabled`. The chart/manifest side (the optional second ClusterRole, values) lives
-in `k8s-agent` (chart 0.8.0).
+- `argo` (`inventory_argo.go`, opt-in, VM-303): Argo CD Applications of `argoproj.io/v1alpha1`. Decoded: name, namespace,
+  `spec.project`, the first source (`spec.source`, else `spec.sources[0]`) `repoURL`/`targetRevision`/`path`,
+  `spec.destination.namespace`, whether `spec.syncPolicy.automated` exists (`objectPresent`, a bool), `status.sync.{status,revision}`
+  and `status.health.status` (outside Argo CD's vocabulary: `Unknown`). **Never decoded:** `helm` (values, valuesObject,
+  parameters), `kustomize`, `plugin` env, `directory`/jsonnet, later sources, annotations, `status.resources`, `operationState`
+  (`TestArgoNeverDecodesHelmValues` plants canaries in all of it). `repo` goes through `sanitizeRepoURL`: scheme, user info, query and
+  fragment removed (`git.example/x.git`), and it **fails closed** - when the user info cannot be located (a raw `/`, `?` or `#` in
+  the password) the repository is omitted, never guessed. A destination namespace the filter excludes is sent as `excluded`; an
+  Application in an excluded namespace is not a record. A 404 on the list path is `not_installed` (a missing CRD: complete, no
+  records), a 403 `forbidden:applications`.
+
+All seven sections now have a real collector. The chart/manifest side (the optional second ClusterRole, values) lives in
+`k8s-agent` (chart 0.8.0).
 
 Tests: `inventory_wire_test.go` (golden round trip, hash, limits, field-name golden), `inventory_image_test.go` (shared
 vectors), `inventory_config_test.go`, `inventory_project_test.go`, `inventory_collect_test.go` (derivations, merge rules,
 filters, platform), `inventory_kube_test.go` (pager against a real client-go REST client), `inventory_chunk_test.go`,
 `inventory_runner_test.go` (every reaction row), `inventory_leak_test.go`, `inventory_run_test.go` (heartbeat report and a
-whole `Run`), `inventory_scale_test.go` (10 000 pods; skipped with `-short`). VM-302 adds `inventory_netpol_test.go` (default-deny table, one record per
+whole `Run`), `inventory_scale_test.go` (10 000 pods; skipped with `-short`). VM-302/VM-303 add `inventory_netpol_test.go` (default-deny table, one record per
 namespace, list plan, failures, 410 restart, the projection walk), `inventory_ingress_test.go` and `inventory_rbac_test.go` (every risk tag, the bootstrap
 filter in both directions, masking, the 50-subject cut, every list must succeed), the fixtures `testdata/kubeapi/{networkpolicies,ingresses,clusterroles,clusterrolebindings,roles,rolebindings}.json`
-with `CANARY-` strings in every field the allowlist must not reach, and the same canaries in `TestProjectionNeverLeaks` / `TestProjectionIgnoresInjectedKeys`.
+(and `argo-applications.json` for `inventory_argo_test.go`) with `CANARY-` strings in every field the allowlist must not reach, and the same canaries in `TestProjectionNeverLeaks` / `TestProjectionIgnoresInjectedKeys`.
 
 ### Testing
 
