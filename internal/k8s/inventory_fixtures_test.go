@@ -309,6 +309,7 @@ var invExtraLists = map[string]string{
 	"/apis/rbac.authorization.k8s.io/v1/clusterrolebindings": "clusterrolebindings.json",
 	"/apis/rbac.authorization.k8s.io/v1/roles":               "roles.json",
 	"/apis/rbac.authorization.k8s.io/v1/rolebindings":        "rolebindings.json",
+	"/apis/argoproj.io/v1alpha1/applications":                "argo-applications.json",
 }
 
 func invExtraListPaths() []string {

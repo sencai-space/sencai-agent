@@ -28,10 +28,10 @@ type invPipelineOutput struct {
 	Outcome cycleOutcome
 }
 
-// invSectionsWithRBAC is the default section set plus the opt-in rbac section: the leak tests run every projection that
-// is not behind a missing permission.
+// invSectionsWithRBAC is the default section set plus the two opt-in sections (rbac and argo): the leak tests run every
+// projection that is not behind a missing permission. (The name is older than the argo section.)
 func invSectionsWithRBAC() []string {
-	return append(append([]string(nil), defaultInventorySections...), secRBAC)
+	return append(append([]string(nil), defaultInventorySections...), secRBAC, secArgo)
 }
 
 func invRunPipeline(t *testing.T, api *invKubeAPI, filter nsFilter, dryRun string) invPipelineOutput {
@@ -102,6 +102,11 @@ func TestProjectionNeverLeaks(t *testing.T) {
 		// RBAC (VM-302)
 		"RBAC-UID", "RBAC-LABEL", "RBAC-ANNOTATION", "RBAC-LASTAPPLIED", "RBAC-RESOURCENAME", "RBAC-AGGREGATE", "RBAC-DENIED-SA", "RBAC-DENIED-USER",
 		"RBAC-HARMLESS", "DENIED-ROLE", "DENIED-RB",
+		// Argo CD (VM-303)
+		"ARGO-UID", "ARGO-LABEL", "ARGO-ANNOTATION", "ARGO-LASTAPPLIED", "ARGO-SYNCOPTION", "ARGO-COMPAREDTO", "ARGO-HEALTH-MESSAGE", "ARGO-RESOURCE",
+		"ARGO-OPERATION", "ARGO-SUMMARY-IMAGE", "ARGO-REPO-PASSWORD", "ARGO-REPO-QUERY", "ARGO-REPO-FRAGMENT", "ARGO-HELM-VALUES", "ARGO-HELM-VALUESOBJECT",
+		"ARGO-HELM-PARAMETER", "ARGO-HELM-VALUEFILE", "ARGO-KUSTOMIZE-PREFIX", "ARGO-KUSTOMIZE-ANNOTATION", "ARGO-PLUGIN-NAME", "ARGO-PLUGIN-ENV",
+		"ARGO-JSONNET", "ARGO-BOGUS-SYNC", "ARGO-BOGUS-HEALTH", "ARGO-MULTI-VALUES", "ARGO-SECOND-SOURCE", "ARGO-SECOND-REV", "ARGO-SECOND-PATH", "DENIED-ARGO",
 	} {
 		found := false
 		for _, c := range canaries {
@@ -175,6 +180,11 @@ func TestProjectionNeverLeaks(t *testing.T) {
 		`{"kind":"ServiceAccount","namespace":"inv-app","name":"deployer"}`, `{"kind":"User","name":"ops@example.test"}`,
 		`"name":"secret-readers","roleKind":"ClusterRole","roleName":"secret-reader-cr","roleRisks":["secrets_read"]`,
 		`"scope":"namespace","namespace":"inv-app","name":"api-secrets-reader","roleKind":"Role","roleName":"secret-reader","roleRisks":["secrets_read"]`,
+		// Argo CD: the repository without scheme, credentials, query or fragment; multi-source reads the first source; unknown
+		// statuses are Unknown; a destination in an excluded namespace is masked
+		`{"namespace":"argocd","name":"inv-app","project":"default","sync":"OutOfSync","health":"Healthy","revision":"0123456789abcdef0123456789abcdef01234567","targetRevision":"main","repo":"git.example.test/team/deploy","path":"envs/prod","destNamespace":"inv-app","autoSync":true}`,
+		`{"namespace":"argocd","name":"multi","project":"default","sync":"Unknown","health":"Unknown","revision":"0123456789abcdef0123456789abcdef01234567","targetRevision":"v1","repo":"git.example.test/team/multi.git","path":"chart","destNamespace":"inv-app","autoSync":false}`,
+		`"name":"deploys-to-denied"`, `"destNamespace":"excluded"`,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("the allowed field %s is missing from the chunks", want)

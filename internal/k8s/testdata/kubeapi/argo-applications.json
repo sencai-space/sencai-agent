@@ -1,0 +1,306 @@
+{
+  "kind": "ApplicationList",
+  "apiVersion": "argoproj.io/v1alpha1",
+  "metadata": {
+    "resourceVersion": "321"
+  },
+  "items": [
+    {
+      "metadata": {
+        "name": "inv-app",
+        "namespace": "argocd",
+        "uid": "CANARY-ARGO-UID-1",
+        "labels": {
+          "team": "CANARY-ARGO-LABEL-1"
+        },
+        "annotations": {
+          "notifications.argoproj.io/subscribe.slack": "CANARY-ARGO-ANNOTATION-1",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"spec\":{\"source\":{\"helm\":{\"values\":\"CANARY-ARGO-LASTAPPLIED-1\"}}}}"
+        },
+        "finalizers": [
+          "resources-finalizer.argocd.argoproj.io"
+        ]
+      },
+      "spec": {
+        "project": "default",
+        "destination": {
+          "server": "https://kubernetes.default.svc",
+          "namespace": "inv-app"
+        },
+        "source": {
+          "repoURL": "https://deploy-bot:CANARY-ARGO-REPO-PASSWORD@git.example.test/team/deploy?token=CANARY-ARGO-REPO-QUERY#CANARY-ARGO-REPO-FRAGMENT",
+          "targetRevision": "main",
+          "path": "envs/prod",
+          "helm": {
+            "values": "db:\n  password: CANARY-ARGO-HELM-VALUES\n",
+            "valuesObject": {
+              "apiKey": "CANARY-ARGO-HELM-VALUESOBJECT"
+            },
+            "parameters": [
+              {
+                "name": "token",
+                "value": "CANARY-ARGO-HELM-PARAMETER"
+              }
+            ],
+            "valueFiles": [
+              "CANARY-ARGO-HELM-VALUEFILE.yaml"
+            ]
+          },
+          "kustomize": {
+            "namePrefix": "CANARY-ARGO-KUSTOMIZE-PREFIX-",
+            "commonAnnotations": {
+              "k": "CANARY-ARGO-KUSTOMIZE-ANNOTATION"
+            }
+          },
+          "plugin": {
+            "name": "CANARY-ARGO-PLUGIN-NAME",
+            "env": [
+              {
+                "name": "TOKEN",
+                "value": "CANARY-ARGO-PLUGIN-ENV"
+              }
+            ]
+          },
+          "directory": {
+            "recurse": true,
+            "jsonnet": {
+              "extVars": [
+                {
+                  "name": "k",
+                  "value": "CANARY-ARGO-JSONNET"
+                }
+              ]
+            }
+          }
+        },
+        "syncPolicy": {
+          "automated": {},
+          "syncOptions": [
+            "CANARY-ARGO-SYNCOPTION-1"
+          ]
+        }
+      },
+      "status": {
+        "sync": {
+          "status": "OutOfSync",
+          "revision": "0123456789abcdef0123456789abcdef01234567",
+          "comparedTo": {
+            "source": {
+              "repoURL": "https://CANARY-ARGO-COMPAREDTO-1.example.test/x"
+            }
+          }
+        },
+        "health": {
+          "status": "Healthy",
+          "message": "CANARY-ARGO-HEALTH-MESSAGE-1"
+        },
+        "resources": [
+          {
+            "kind": "Secret",
+            "name": "CANARY-ARGO-RESOURCE-1",
+            "namespace": "inv-app"
+          }
+        ],
+        "operationState": {
+          "phase": "Succeeded",
+          "message": "CANARY-ARGO-OPERATION-1"
+        },
+        "summary": {
+          "images": [
+            "CANARY-ARGO-SUMMARY-IMAGE-1.example.test/app:1"
+          ]
+        }
+      }
+    },
+    {
+      "metadata": {
+        "name": "multi",
+        "namespace": "argocd",
+        "uid": "CANARY-ARGO-UID-2",
+        "labels": {
+          "team": "CANARY-ARGO-LABEL-2"
+        },
+        "annotations": {
+          "notifications.argoproj.io/subscribe.slack": "CANARY-ARGO-ANNOTATION-2",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"spec\":{\"source\":{\"helm\":{\"values\":\"CANARY-ARGO-LASTAPPLIED-2\"}}}}"
+        },
+        "finalizers": [
+          "resources-finalizer.argocd.argoproj.io"
+        ]
+      },
+      "spec": {
+        "project": "default",
+        "destination": {
+          "server": "https://kubernetes.default.svc",
+          "namespace": "inv-app"
+        },
+        "sources": [
+          {
+            "repoURL": "git@git.example.test:team/multi.git",
+            "targetRevision": "v1",
+            "path": "chart",
+            "helm": {
+              "values": "CANARY-ARGO-MULTI-VALUES-0"
+            }
+          },
+          {
+            "repoURL": "https://CANARY-ARGO-SECOND-SOURCE.example.test/second",
+            "targetRevision": "CANARY-ARGO-SECOND-REV",
+            "path": "CANARY-ARGO-SECOND-PATH"
+          }
+        ]
+      },
+      "status": {
+        "sync": {
+          "status": "CANARY-ARGO-BOGUS-SYNC",
+          "revision": "0123456789abcdef0123456789abcdef01234567",
+          "comparedTo": {
+            "source": {
+              "repoURL": "https://CANARY-ARGO-COMPAREDTO-2.example.test/x"
+            }
+          }
+        },
+        "health": {
+          "status": "CANARY-ARGO-BOGUS-HEALTH",
+          "message": "CANARY-ARGO-HEALTH-MESSAGE-2"
+        },
+        "resources": [
+          {
+            "kind": "Secret",
+            "name": "CANARY-ARGO-RESOURCE-2",
+            "namespace": "inv-app"
+          }
+        ],
+        "operationState": {
+          "phase": "Succeeded",
+          "message": "CANARY-ARGO-OPERATION-2"
+        },
+        "summary": {
+          "images": [
+            "CANARY-ARGO-SUMMARY-IMAGE-2.example.test/app:1"
+          ]
+        }
+      }
+    },
+    {
+      "metadata": {
+        "name": "deploys-to-denied",
+        "namespace": "argocd",
+        "uid": "CANARY-ARGO-UID-3",
+        "labels": {
+          "team": "CANARY-ARGO-LABEL-3"
+        },
+        "annotations": {
+          "notifications.argoproj.io/subscribe.slack": "CANARY-ARGO-ANNOTATION-3",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"spec\":{\"source\":{\"helm\":{\"values\":\"CANARY-ARGO-LASTAPPLIED-3\"}}}}"
+        },
+        "finalizers": [
+          "resources-finalizer.argocd.argoproj.io"
+        ]
+      },
+      "spec": {
+        "project": "default",
+        "destination": {
+          "server": "https://kubernetes.default.svc",
+          "namespace": "canary-denied-ns"
+        },
+        "source": {
+          "repoURL": "https://git.example.test/team/private",
+          "targetRevision": "main",
+          "path": "."
+        }
+      },
+      "status": {
+        "sync": {
+          "status": "Synced",
+          "revision": "0123456789abcdef0123456789abcdef01234567",
+          "comparedTo": {
+            "source": {
+              "repoURL": "https://CANARY-ARGO-COMPAREDTO-3.example.test/x"
+            }
+          }
+        },
+        "health": {
+          "status": "Healthy",
+          "message": "CANARY-ARGO-HEALTH-MESSAGE-3"
+        },
+        "resources": [
+          {
+            "kind": "Secret",
+            "name": "CANARY-ARGO-RESOURCE-3",
+            "namespace": "canary-denied-ns"
+          }
+        ],
+        "operationState": {
+          "phase": "Succeeded",
+          "message": "CANARY-ARGO-OPERATION-3"
+        },
+        "summary": {
+          "images": [
+            "CANARY-ARGO-SUMMARY-IMAGE-3.example.test/app:1"
+          ]
+        }
+      }
+    },
+    {
+      "metadata": {
+        "name": "CANARY-DENIED-ARGO-APP",
+        "namespace": "canary-denied-ns",
+        "uid": "CANARY-ARGO-UID-4",
+        "labels": {
+          "team": "CANARY-ARGO-LABEL-4"
+        },
+        "annotations": {
+          "notifications.argoproj.io/subscribe.slack": "CANARY-ARGO-ANNOTATION-4",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"spec\":{\"source\":{\"helm\":{\"values\":\"CANARY-ARGO-LASTAPPLIED-4\"}}}}"
+        },
+        "finalizers": [
+          "resources-finalizer.argocd.argoproj.io"
+        ]
+      },
+      "spec": {
+        "project": "default",
+        "destination": {
+          "server": "https://kubernetes.default.svc",
+          "namespace": "canary-denied-ns"
+        },
+        "source": {
+          "repoURL": "https://CANARY-DENIED-ARGO-REPO.example.test/x",
+          "targetRevision": "main",
+          "path": "."
+        }
+      },
+      "status": {
+        "sync": {
+          "status": "Synced",
+          "revision": "0123456789abcdef0123456789abcdef01234567",
+          "comparedTo": {
+            "source": {
+              "repoURL": "https://CANARY-ARGO-COMPAREDTO-4.example.test/x"
+            }
+          }
+        },
+        "health": {
+          "status": "Healthy",
+          "message": "CANARY-ARGO-HEALTH-MESSAGE-4"
+        },
+        "resources": [
+          {
+            "kind": "Secret",
+            "name": "CANARY-ARGO-RESOURCE-4",
+            "namespace": "canary-denied-ns"
+          }
+        ],
+        "operationState": {
+          "phase": "Succeeded",
+          "message": "CANARY-ARGO-OPERATION-4"
+        },
+        "summary": {
+          "images": [
+            "CANARY-ARGO-SUMMARY-IMAGE-4.example.test/app:1"
+          ]
+        }
+      }
+    }
+  ]
+}
