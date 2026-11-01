@@ -322,12 +322,35 @@ var defaultBroadBindings = map[string]bool{
 	"system:service-account-issuer-discovery": true,
 }
 
-// systemIdentity reports whether a subject is the kind of identity Kubernetes' own bootstrap bindings name: a User or
-// Group called system:*, or a ServiceAccount of kube-system.
+// systemUsers are the Users Kubernetes' own default bindings name (core component roles in the Kubernetes RBAC
+// documentation; written from documentation, not read from a live cluster, like defaultBroadBindings).
+var systemUsers = map[string]bool{
+	"system:kube-scheduler":          true,
+	"system:kube-controller-manager": true,
+	"system:kube-proxy":              true,
+}
+
+// systemGroups are the Groups Kubernetes' own bootstrap bindings name besides the broad ones (system:authenticated and
+// the like are handled by subjectFlags, never skipped here). `system:bootstrappers` and `system:bootstrappers:<token>`
+// are matched as a name or a `system:bootstrappers:` prefix, not as a bare string prefix.
+func systemGroup(name string) bool {
+	return name == groupMasters || name == "system:nodes" || name == "system:bootstrappers" ||
+		strings.HasPrefix(name, "system:bootstrappers:")
+}
+
+// systemIdentity reports whether a subject is an identity Kubernetes' own bootstrap bindings name: a ServiceAccount of
+// kube-system (also in its User spelling `system:serviceaccount:kube-system:<name>`), one of the component Users of
+// systemUsers, or one of the Groups of systemGroup. A name that merely starts with `system:` is none of these (§4.5.4:
+// nothing is skipped on the strength of a `system:` prefix alone), nor is a ServiceAccount of any other namespace.
 func systemIdentity(s *subjectProj) bool {
 	switch s.Kind {
-	case subjectUser, subjectGroup:
-		return strings.HasPrefix(s.Name, "system:")
+	case subjectUser:
+		if ns, ok := embeddedNamespace(s); ok {
+			return ns == namespaceKubeSystem
+		}
+		return systemUsers[s.Name]
+	case subjectGroup:
+		return systemGroup(s.Name)
 	case subjectServiceAccount:
 		return s.Namespace == namespaceKubeSystem
 	}

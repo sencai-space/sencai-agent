@@ -419,6 +419,74 @@ func TestRBACSomethingAddedToADefaultBindingIsReported(t *testing.T) {
 	}
 }
 
+// A subject name that merely starts with `system:` is not a Kubernetes system identity (§4.5.4: nothing is skipped on the
+// strength of a `system:` prefix alone). Every binding here has the bootstrap SHAPE (name `system:*`, roleRef of the same
+// name) and a role with risk tags, so the only thing that can hide it is the subject test.
+func TestRBACBootstrapSkipNeedsRealSystemIdentities(t *testing.T) {
+	w := invRbacWorld{
+		clusterRoles: []any{
+			invRoleObj("", "system:node", invNodeRole),
+			invRoleObj("", "system:controller:x", invWildcardAll),
+			invRoleObj("", "system:controller:y", invWildcardAll),
+			invRoleObj("", "system:controller:z", invWildcardAll),
+			invRoleObj("", "system:controller:v", invWildcardAll),
+			invRoleObj("", "system:controller:w", invWildcardAll),
+			invRoleObj("", "system:controller:ok1", invWildcardAll),
+			invRoleObj("", "system:controller:ok2", invWildcardAll),
+			invRoleObj("", "system:kube-scheduler", invSecretsRead),
+			invRoleObj("", "system:kube-controller-manager", invSecretsRead),
+			invRoleObj("", "system:node-proxier", invSecretsRead),
+			invRoleObj("", "foo", invSecretsRead),
+			invRoleObj("", "cluster-admin", invWildcardAll),
+		},
+		clusterBindings: []any{
+			// --- the evasions: each of these must be reported
+			invBindingObj("", "system:node", kindClusterRole, "system:node", invSubj{subjectUser, "system:foo", ""}),
+			invBindingObj("", "system:controller:x", kindClusterRole, "system:controller:x", invSubj{subjectUser, "system:serviceaccount:app:evil", ""}),
+			invBindingObj("", "system:controller:y", kindClusterRole, "system:controller:y",
+				invSubj{subjectServiceAccount, "default", "kube-system"}, invSubj{subjectGroup, "system:ci-admins", ""}),
+			invBindingObj("", "system:controller:z", kindClusterRole, "system:controller:z", invSubj{subjectGroup, "system:bootstrappersX", ""}),
+			invBindingObj("", "system:controller:v", kindClusterRole, "system:controller:v", invSubj{subjectUser, "system:serviceaccount:", ""}),
+			// a ServiceAccount of another namespace on a default binding
+			invBindingObj("", "system:controller:w", kindClusterRole, "system:controller:w", invSubj{subjectServiceAccount, "x-controller", "app"}),
+			// the bootstrap shape with a risky role bound to Group system:authenticated
+			invBindingObj("", "system:kube-scheduler", kindClusterRole, "system:kube-scheduler", invSubj{subjectGroup, "system:authenticated", ""}),
+			// the binding name is system:foo, the roleRef is another name: no bootstrap shape, whoever the subject is
+			invBindingObj("", "system:foo", kindClusterRole, "foo", invSubj{subjectUser, "system:kube-scheduler", ""}),
+
+			// --- the real thing, nothing added: skipped
+			invBindingObj("", "system:controller:ok1", kindClusterRole, "system:controller:ok1",
+				invSubj{subjectServiceAccount, "ok-controller", "kube-system"}, invSubj{subjectUser, "system:serviceaccount:kube-system:other-controller", ""}),
+			invBindingObj("", "system:controller:ok2", kindClusterRole, "system:controller:ok2",
+				invSubj{subjectGroup, "system:masters", ""}, invSubj{subjectGroup, "system:nodes", ""},
+				invSubj{subjectGroup, "system:bootstrappers", ""}, invSubj{subjectGroup, "system:bootstrappers:kubeadm:default-node-token", ""}),
+			invBindingObj("", "system:kube-controller-manager", kindClusterRole, "system:kube-controller-manager", invSubj{subjectUser, "system:kube-controller-manager", ""}),
+			invBindingObj("", "system:node-proxier", kindClusterRole, "system:node-proxier", invSubj{subjectUser, "system:kube-proxy", ""}),
+		},
+		// A ServiceAccount of a namespace other than kube-system on a NAMESPACED default-shaped binding is reported too.
+		roles:    []any{invRoleObj("web", "system:node", invNodeRole)},
+		bindings: []any{invBindingObj("web", "system:node", kindRole, "system:node", invSubj{subjectServiceAccount, "n", "web"})},
+	}
+
+	got := w.byName(t, nsFilter{})
+	for _, name := range []string{
+		"system:node", "system:controller:x", "system:controller:y", "system:controller:z", "system:controller:v", "system:controller:w",
+		"system:kube-scheduler", "system:foo",
+	} {
+		if _, ok := got["cluster//"+name]; !ok {
+			t.Errorf("cluster binding %s must be reported", name)
+		}
+	}
+	if _, ok := got["namespace/web/system:node"]; !ok {
+		t.Errorf("a ServiceAccount of a non-kube-system namespace on a default-shaped binding must be reported")
+	}
+	for _, name := range []string{"system:controller:ok1", "system:controller:ok2", "system:kube-controller-manager", "system:node-proxier"} {
+		if r, ok := got["cluster//"+name]; ok {
+			t.Errorf("%s is Kubernetes' own binding with real system identities and must be skipped, got %+v", name, r)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Subjects
 // ---------------------------------------------------------------------------------------------------------------------
