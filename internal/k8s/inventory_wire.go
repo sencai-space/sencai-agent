@@ -1,6 +1,6 @@
 package k8s
 
-// The wire contract of the cluster inventory (cluster-inventory-design.md §4.6, VM-301).
+// The wire contract of the cluster inventory (cluster-inventory contract §4.6, VM-301).
 //
 // Everything the agent ever sends about a cluster is one of the types in this file. They are defined once, for
 // ALL seven sections, so VM-302/VM-303 (which add the netpol/ingress/rbac/argo collectors) never touch a wire

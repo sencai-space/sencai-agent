@@ -1,6 +1,6 @@
 package k8s
 
-// Snapshot assembly: limits, sorting, the in-memory budget and size-capped chunks (cluster-inventory-design.md §4.6,
+// Snapshot assembly: limits, sorting, the in-memory budget and size-capped chunks (cluster-inventory contract §4.6,
 // decision D-05). Records are marshalled ONCE into their compact JSON; chunk bodies are then concatenated from those
 // bytes, so the size accounting is exact and a record is never split across chunks.
 

@@ -1,6 +1,6 @@
 package k8s
 
-// Image reference parsing and digest resolution (cluster-inventory-design.md §4.5.2, decision D-14).
+// Image reference parsing and digest resolution (cluster-inventory contract §4.5.2, decision D-14).
 //
 // The agent only sees runtime strings: the `image` of a container spec as written, and the `imageID` the runtime put
 // in the container status. Both sides of the wire run the same algorithm and the same vectors

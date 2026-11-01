@@ -1,6 +1,6 @@
 package k8s
 
-// Inventory configuration (cluster-inventory-design.md §4.2). Six environment variables, all optional; the feature is
+// Inventory configuration (cluster-inventory contract §4.2). Six environment variables, all optional; the feature is
 // off unless SENCAI_INVENTORY_ENABLED is exactly a true boolean, and a bad value NEVER crashes the agent: inventory
 // stays off, the reason goes to the heartbeat report's configError, monitoring continues (same discipline as
 // parseSecretInjectionConfig). The k8s-agent chart mirrors this grammar at render time.

@@ -1,6 +1,6 @@
 package k8s
 
-// Allowlist projection of the Kubernetes objects the inventory reads (cluster-inventory-design.md §4.4, decision D-02).
+// Allowlist projection of the Kubernetes objects the inventory reads (cluster-inventory contract §4.4, decision D-02).
 //
 // A LIST of pods returns full Pod objects: env values, args, volumes, secret references, annotations (and with
 // kubectl apply the whole applied manifest in kubectl.kubernetes.io/last-applied-configuration). The boundary that
