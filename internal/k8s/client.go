@@ -353,6 +353,9 @@ type heartbeatRequestBody struct {
 	// which is exactly how older agents are told apart. An older backend
 	// decodes the heartbeat leniently and ignores the field.
 	SecretInjection *SecretInjectionReport `json:"secretInjection,omitempty"`
+	// Inventory is the cluster-inventory capability report (inventory.go). An agent that knows the feature always sends
+	// it, also when the feature is off; an older backend decodes the heartbeat leniently and ignores the field.
+	Inventory *InventoryReport `json:"inventory,omitempty"`
 }
 
 // Heartbeat calls POST /api/v1/k8s-agents/{agentID}/heartbeat with
@@ -376,12 +379,14 @@ type heartbeatRequestBody struct {
 //
 // secretInjection is the Secret Injection capability report; nil omits the
 // field (which the backend reads as "this agent does not support it").
-func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken string, m Metrics, agentVersion string, secretInjection *SecretInjectionReport) ([]AgentCommand, error) {
+// inventory is the cluster-inventory capability report, with the same rule.
+func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken string, m Metrics, agentVersion string, secretInjection *SecretInjectionReport, inventory *InventoryReport) ([]AgentCommand, error) {
 	body := heartbeatRequestBody{
 		NodeCount:       m.NodeCount,
 		PodCount:        m.PodCount,
 		NamespaceCount:  m.NamespaceCount,
 		SecretInjection: secretInjection,
+		Inventory:       inventory,
 	}
 	if m.Usage != nil {
 		body.Usage = &heartbeatUsageBody{

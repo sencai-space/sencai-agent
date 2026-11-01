@@ -243,7 +243,7 @@ func TestHeartbeat_TokenHeaderNeverRegistrationToken(t *testing.T) {
 
 	c := NewBackendClient(srv.URL, nil, "0.1.0-test")
 	nodeCount := int32(5)
-	_, err := c.Heartbeat(context.Background(), "agent-doc-id", "the-connection-token", Metrics{NodeCount: &nodeCount}, "0.1.0-test", nil)
+	_, err := c.Heartbeat(context.Background(), "agent-doc-id", "the-connection-token", Metrics{NodeCount: &nodeCount}, "0.1.0-test", nil, nil)
 	if err != nil {
 		t.Fatalf("Heartbeat() unexpected error: %v", err)
 	}
@@ -277,7 +277,7 @@ func TestHeartbeat_OnlyMeasuredFieldsSent(t *testing.T) {
 	// NodeCount/NamespaceCount deliberately nil — simulating a partial
 	// collection failure (see collector.go) — must NOT appear as 0 on
 	// the wire, must be entirely absent.
-	_, err := c.Heartbeat(context.Background(), "agent-doc-id", "tok", Metrics{PodCount: &podCount}, "", nil)
+	_, err := c.Heartbeat(context.Background(), "agent-doc-id", "tok", Metrics{PodCount: &podCount}, "", nil, nil)
 	if err != nil {
 		t.Fatalf("Heartbeat() unexpected error: %v", err)
 	}
@@ -315,7 +315,7 @@ func TestHeartbeat_404_401_403_AllMapToTokenInvalid(t *testing.T) {
 			defer srv.Close()
 
 			c := NewBackendClient(srv.URL, nil, "0.1.0-test")
-			_, err := c.Heartbeat(context.Background(), "agent-doc-id", "stale-token", Metrics{}, "", nil)
+			_, err := c.Heartbeat(context.Background(), "agent-doc-id", "stale-token", Metrics{}, "", nil, nil)
 			if !errors.Is(err, ErrHeartbeatTokenInvalid) {
 				t.Errorf("Heartbeat() error = %v, want ErrHeartbeatTokenInvalid for status %d", err, status)
 			}
@@ -340,7 +340,7 @@ func TestHeartbeat_ForeignAnswerIsNotTokenInvalid(t *testing.T) {
 			defer srv.Close()
 
 			c := NewBackendClient(srv.URL, nil, "0.1.0-test")
-			_, err := c.Heartbeat(context.Background(), "agent-doc-id", "good-token", Metrics{}, "", nil)
+			_, err := c.Heartbeat(context.Background(), "agent-doc-id", "good-token", Metrics{}, "", nil, nil)
 			if errors.Is(err, ErrHeartbeatTokenInvalid) {
 				t.Fatalf("Heartbeat() = ErrHeartbeatTokenInvalid for a %d %q that is not the backend's", tt.status, tt.contentType)
 			}
@@ -365,7 +365,7 @@ func TestHeartbeat_HTMLSuccessIsNotAnAcknowledgement(t *testing.T) {
 	defer srv.Close()
 
 	c := NewBackendClient(srv.URL, nil, "0.1.0-test")
-	_, err := c.Heartbeat(context.Background(), "agent-doc-id", "tok", Metrics{}, "", nil)
+	_, err := c.Heartbeat(context.Background(), "agent-doc-id", "tok", Metrics{}, "", nil, nil)
 	if !errors.Is(err, ErrNotFromBackend) {
 		t.Fatalf("Heartbeat() error = %v, want ErrNotFromBackend for a 200 web page", err)
 	}
@@ -380,7 +380,7 @@ func TestHeartbeat_OtherErrorsAreNotTokenInvalid(t *testing.T) {
 			defer srv.Close()
 
 			c := NewBackendClient(srv.URL, nil, "0.1.0-test")
-			_, err := c.Heartbeat(context.Background(), "agent-doc-id", "tok", Metrics{}, "", nil)
+			_, err := c.Heartbeat(context.Background(), "agent-doc-id", "tok", Metrics{}, "", nil, nil)
 			if err == nil {
 				t.Fatalf("Heartbeat() error = nil, want error for status %d", status)
 			}
@@ -525,7 +525,7 @@ func TestHeartbeat_RefusesCrossHostRedirectAndNeverForwardsToken(t *testing.T) {
 	})}
 	c := NewBackendClient("http://origin.example", caller, "0.1.0-test")
 
-	_, err := c.Heartbeat(context.Background(), "agent-1", connectionToken, Metrics{}, "", nil)
+	_, err := c.Heartbeat(context.Background(), "agent-1", connectionToken, Metrics{}, "", nil, nil)
 	if err == nil {
 		t.Fatal("Heartbeat() error = nil, want a refused-redirect error")
 	}
@@ -617,7 +617,7 @@ func TestNewBackendClient_RefusesRedirectOnDefaultClientToo(t *testing.T) {
 	defer srv.Close()
 
 	c := NewBackendClient(srv.URL, nil, "0.1.0-test")
-	_, err := c.Heartbeat(context.Background(), "agent-1", "tok", Metrics{}, "", nil)
+	_, err := c.Heartbeat(context.Background(), "agent-1", "tok", Metrics{}, "", nil, nil)
 	if !errors.Is(err, ErrRedirectRefused) {
 		t.Errorf("Heartbeat() error = %v, want ErrRedirectRefused", err)
 	}
@@ -644,7 +644,7 @@ func TestHeartbeat_ErrorBodyRedactsReflectedToken(t *testing.T) {
 	defer srv.Close()
 
 	c := NewBackendClient(srv.URL, nil, "0.1.0-test")
-	_, err := c.Heartbeat(context.Background(), "agent-1", connectionToken, Metrics{}, "", nil)
+	_, err := c.Heartbeat(context.Background(), "agent-1", connectionToken, Metrics{}, "", nil, nil)
 	if err == nil {
 		t.Fatal("Heartbeat() error = nil, want an error for 502")
 	}
@@ -715,7 +715,7 @@ func TestErrorText_NeverContainsBaseURLPassword(t *testing.T) {
 	})
 
 	t.Run("heartbeat", func(t *testing.T) {
-		_, err := c.Heartbeat(ctx, "agent-1", "tok", Metrics{}, "", nil)
+		_, err := c.Heartbeat(ctx, "agent-1", "tok", Metrics{}, "", nil, nil)
 		if err == nil {
 			t.Fatal("Heartbeat() error = nil, want a dial failure")
 		}
@@ -780,7 +780,7 @@ func TestHeartbeat_AgentIDIsPathEscaped(t *testing.T) {
 	// raw, un-decoded request target as sent by the client (net/http
 	// decodes "%2F" back into "/" in r.URL.Path itself, which would make
 	// an assertion against that field pass regardless of escaping).
-	_, _ = c.Heartbeat(context.Background(), "a/b", "tok", Metrics{}, "", nil)
+	_, _ = c.Heartbeat(context.Background(), "a/b", "tok", Metrics{}, "", nil, nil)
 	const wantEscaped = "/api/v1/k8s-agents/a%2Fb/heartbeat"
 	if capturedRequestURI != wantEscaped {
 		t.Errorf("request URI = %q, want %q (agentID %q must be percent-escaped)", capturedRequestURI, wantEscaped, "a/b")
@@ -797,7 +797,7 @@ func TestHeartbeat_UsageSentOnlyWhenMeasured(t *testing.T) {
 	defer srv.Close()
 	c := NewBackendClient(srv.URL, nil, "0.1.0-test")
 
-	if _, err := c.Heartbeat(context.Background(), "a", "tok", Metrics{}, "", nil); err != nil {
+	if _, err := c.Heartbeat(context.Background(), "a", "tok", Metrics{}, "", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, present := raw["usage"]; present {
@@ -805,7 +805,7 @@ func TestHeartbeat_UsageSentOnlyWhenMeasured(t *testing.T) {
 	}
 
 	m := Metrics{Usage: &Usage{CPUUsageMillicores: 1500, CPUAllocatableMillicores: 4000, MemUsageBytes: 2 << 30, MemAllocatableBytes: 8 << 30}}
-	if _, err := c.Heartbeat(context.Background(), "a", "tok", m, "", nil); err != nil {
+	if _, err := c.Heartbeat(context.Background(), "a", "tok", m, "", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	u, ok := raw["usage"].(map[string]any)

@@ -29,7 +29,7 @@ func TestHeartbeatReturnsCommandsFromTheResponse(t *testing.T) {
 	defer srv.Close()
 
 	c := NewBackendClient(srv.URL, srv.Client(), "0.1.0-test")
-	got, err := c.Heartbeat(context.Background(), "agent-1", "tok", Metrics{}, "0.1.0-test", nil)
+	got, err := c.Heartbeat(context.Background(), "agent-1", "tok", Metrics{}, "0.1.0-test", nil, nil)
 	if err != nil {
 		t.Fatalf("heartbeat: %v", err)
 	}
@@ -57,7 +57,7 @@ func TestHeartbeatSurvivesAnUndecodableBody(t *testing.T) {
 			_, _ = io.WriteString(w, body)
 		}))
 		c := NewBackendClient(srv.URL, srv.Client(), "0.1.0-test")
-		got, err := c.Heartbeat(context.Background(), "agent-1", "tok", Metrics{}, "", nil)
+		got, err := c.Heartbeat(context.Background(), "agent-1", "tok", Metrics{}, "", nil, nil)
 		srv.Close()
 		if err != nil {
 			t.Errorf("body %q must not fail the heartbeat, got: %v", body, err)

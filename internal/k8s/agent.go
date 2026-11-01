@@ -134,6 +134,13 @@ type Deps struct {
 	// (capability.go). Run builds it from Config when nil; tests set it
 	// directly.
 	secretInjection *secretInjectionState
+
+	// creds is where Run publishes (agentId, connectionToken) for the inventory
+	// runner (inventory.go). Run builds it when nil; tests set it directly.
+	creds *credentialHolder
+	// inventory is the cluster-inventory runner. Run builds it from Config when
+	// nil (and starts it only when the feature is enabled); tests set it directly.
+	inventory *inventoryRunner
 }
 
 // Run performs the full register→heartbeat lifecycle described in this
@@ -157,6 +164,17 @@ func Run(ctx context.Context, d Deps) error {
 	if d.secretInjection == nil {
 		d.secretInjection = newSecretInjectionState(d.Config, d.Logger)
 	}
+
+	// The inventory runner is built always (its capability report goes on every heartbeat, also when the feature is off)
+	// but started only when SENCAI_INVENTORY_ENABLED is true: with the feature off there is no goroutine and no request.
+	// It has its own goroutine and never touches Health (inventory.go).
+	if d.creds == nil {
+		d.creds = &credentialHolder{}
+	}
+	if d.inventory == nil {
+		d.inventory = newInventoryRunnerFromDeps(d)
+	}
+	d.inventory.Start(ctx)
 
 	registerParams := RegisterParams{
 		RegistrationToken: d.Config.RegistrationToken,
@@ -192,6 +210,7 @@ func Run(ctx context.Context, d Deps) error {
 
 	if identity != nil {
 		agentID, connectionToken = identity.AgentID, identity.ConnectionToken
+		d.creds.Set(agentID, connectionToken)
 		d.Logger.Printf("reusing persisted identity: agent_id=%s (skipping registration)", agentID)
 		// A reused identity is just as much "this agent has an identity"
 		// as a fresh registration is — readiness must not stay false for
@@ -206,6 +225,7 @@ func Run(ctx context.Context, d Deps) error {
 			return fmt.Errorf("initial registration failed: %w", err)
 		}
 		agentID, connectionToken = result.AgentID, result.ConnectionToken
+		d.creds.Set(agentID, connectionToken)
 		d.Health.MarkRegistered()
 		d.Logger.Printf("registered: agent_id=%s cluster=%s", agentID, result.ClusterName)
 		if serr := SaveIdentity(ctx, d.Clientset, ns, d.Config.IdentitySecretName, Identity{AgentID: agentID, ConnectionToken: connectionToken}); serr != nil {
@@ -253,7 +273,7 @@ func Run(ctx context.Context, d Deps) error {
 			// budget (capability.go), so it cannot hold the heartbeat back
 			// for longer than that.
 			report := d.secretInjection.Report(ctx, d.Clientset)
-			commands, hbErr := d.Backend.Heartbeat(ctx, agentID, connectionToken, m, d.AgentVersion, report)
+			commands, hbErr := d.Backend.Heartbeat(ctx, agentID, connectionToken, m, d.AgentVersion, report, d.inventory.Report())
 			// Record the real outcome — including ErrHeartbeatTokenInvalid
 			// and any other failure — before the switch below decides what
 			// to do about it. Readiness must reflect "the backend accepted
@@ -344,6 +364,30 @@ func Run(ctx context.Context, d Deps) error {
 			}
 		}
 	}
+}
+
+// newInventoryRunnerFromDeps builds the inventory runner from what Run already has. A clientset without a REST transport
+// (client-go's fake) yields a runner with no Kubernetes reader, which reports itself as failed instead of collecting.
+func newInventoryRunnerFromDeps(d Deps) *inventoryRunner {
+	var kr kubeReader
+	if d.Config.Inventory.Enabled {
+		var err error
+		if kr, err = newRESTKubeReader(d.Clientset); err != nil {
+			d.Logger.Printf("inventory: %v", err)
+			kr = nil
+		}
+	}
+	return newInventoryRunner(inventoryDeps{
+		Config:       d.Config.Inventory,
+		APIURL:       d.Config.APIURL,
+		AgentVersion: d.AgentVersion,
+		Creds:        d.creds,
+		Kube:         kr,
+		KubeVersion: func(ctx context.Context) string {
+			return ServerVersion(ctx, d.Clientset, d.Logger)
+		},
+		Logger: d.Logger,
+	})
 }
 
 func fmtCount(n *int32) string {
