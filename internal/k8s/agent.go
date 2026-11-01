@@ -348,6 +348,9 @@ func Run(ctx context.Context, d Deps) error {
 					continue
 				}
 				agentID, connectionToken = newResult.AgentID, newResult.ConnectionToken
+				// The inventory runner reads its credentials from this holder for every request: without this the
+				// runner would keep sending the dead token until the pod restarts.
+				d.creds.Set(agentID, connectionToken)
 				d.Health.MarkRegistered()
 				d.Logger.Printf("re-registered: agent_id=%s", agentID)
 				if serr := SaveIdentity(ctx, d.Clientset, ns, d.Config.IdentitySecretName, Identity{AgentID: agentID, ConnectionToken: connectionToken}); serr != nil {

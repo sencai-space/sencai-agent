@@ -185,6 +185,71 @@ func TestRun_ReRegistersOnTokenInvalid(t *testing.T) {
 	}
 }
 
+// A heartbeat-triggered re-registration replaces the agent id and the connection token. The inventory runner reads
+// them from the shared holder for every request, so Run must publish the NEW pair there as well — otherwise the runner
+// keeps sending the dead token and every upload is refused until the pod restarts (design 4.7, section 8 row
+// "credentials rotated (re-registration)").
+func TestRun_ReRegistrationPublishesCredentialsToInventory(t *testing.T) {
+	withFastBackoff(t)
+	withFastReRegistrationCooldown(t, time.Millisecond)
+
+	var registerCalls int32
+	var heartbeatCalls int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/register"):
+			n := atomic.AddInt32(&registerCalls, 1)
+			w.WriteHeader(http.StatusCreated)
+			// Every registration issues a distinguishable id and token, so the holder can only match the second one
+			// when Run published the second registration.
+			_, _ = w.Write([]byte(`{"data":{"agentId":"agent-` + strconv.Itoa(int(n)) + `","connectionToken":"conn-tok-` + strconv.Itoa(int(n)) + `","clusterName":"c"}}`))
+		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			if atomic.AddInt32(&heartbeatCalls, 1) == 1 {
+				// The backend deleted or rotated the record: the first heartbeat is told its token is dead.
+				writeBackendError(w, http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	creds := &credentialHolder{}
+	cfg := &Config{
+		APIURL:             srv.URL,
+		ClusterName:        "my-cluster",
+		RegistrationToken:  "reg-tok",
+		IdentitySecretName: testIdentitySecretName,
+		HeartbeatInterval:  10 * time.Millisecond,
+	}
+	deps := Deps{
+		Config:       cfg,
+		Backend:      NewBackendClient(srv.URL, nil, "0.1.0-test"),
+		Clientset:    fake.NewSimpleClientset(),
+		AgentVersion: "0.1.0-test",
+		Logger:       discardLogger(),
+		creds:        creds,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	if err := Run(ctx, deps); err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+
+	if got := atomic.LoadInt32(&registerCalls); got != 2 {
+		t.Fatalf("register calls = %d, want exactly 2 (initial + re-register after the 404)", got)
+	}
+	id, token, ok := creds.Get()
+	if !ok || id != "agent-2" || token != "conn-tok-2" {
+		t.Errorf("credential holder = (%q, %q, ok=%v) after the re-registration, want (agent-2, conn-tok-2, true): the inventory runner would keep the dead credentials", id, token, ok)
+	}
+}
+
 func TestRun_PermanentRegistrationFailureReturnsError(t *testing.T) {
 	withFastBackoff(t)
 
