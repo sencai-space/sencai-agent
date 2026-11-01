@@ -659,17 +659,58 @@ namespaceFilter{mode,allowCount,denyCount}, dryRun, configError, last{result,at,
 `timeout`, or `workloads:forbidden:pods` when a cycle was sent but a section was not complete. `BackendClient.Heartbeat`
 gained one parameter for it; an older backend decodes the heartbeat leniently and ignores the member.
 
-**Interim state (until VM-302/VM-303 land):** the netpol/ingress/rbac/argo collectors are **stubs** (`inventory_*_stub.go`,
-status `disabled`). Their sections are listed `enabled` in the heartbeat report when configured but sent as `disabled`. The
-real owner deletes the stub in the same commit that adds the real collector; if both files exist the package does not
-compile, which is the signal. The chart/manifest side (RBAC, values) is VM-302 in `k8s-agent`; without the extra
-ClusterRole the new sections would answer `forbidden`, which is correct and visible.
+**Network policies, ingresses and RBAC bindings (VM-302).** Three more collectors, same rules as the first three:
+`listAll` only (a direct `ListPages` call fails `TestInventoryCollectorsDoNotCallListPagesDirectly`), a failed list sends
+no record, a missing permission is `forbidden:<resource>`, the namespace filter is applied by the list plan
+(`inventory_nslist.go`: one list per allowed namespace for an exact allow list, `metadata.namespace!=x` selectors for exact
+deny entries) **and** again on every object client-side. The projection structs live in the collector's own file and are
+allowlists:
+
+- `networkPolicies` (`inventory_netpol.go`): ONE record per inventoried namespace, `policies: 0` for a namespace with no
+  policy, so "none" is distinguishable from "not looked at". It therefore lists namespaces too (`/api/v1/namespaces`,
+  names only, already granted) and a failure of that list fails the section. Decoded: `metadata.namespace`, whether
+  `podSelector.matchLabels`/`matchExpressions` are empty (`objectCount`/`countOnly`: a number, never the keys or values),
+  `policyTypes`, and the LENGTH of `ingress`/`egress`. Never the name, labels, annotations, CIDRs, ports or selectors.
+  Default-deny: an all-selecting policy with `Ingress` (resp. `Egress`) among its types (policyTypes empty = `Ingress`, plus
+  `Egress` when it has egress rules) and no ingress (resp. egress) rule. Whether the CNI enforces policies is not claimed.
+- `ingresses` (`inventory_ingress.go`): namespace, name, `spec.ingressClassName` (the legacy `kubernetes.io/ingress.class`
+  annotation is NOT read), de-duplicated hostnames, and TLS entries with their hosts and the secret NAME. No annotations
+  (they carry snippets and auth URLs), paths, backends or status; no Secret is read. Lists are bounded while built (one past
+  the limit is kept so `applyLimits` omits the record and marks the section partial; a host list is never shortened).
+- `rbac` (`inventory_rbac.go`, opt-in): all four lists must succeed (a binding's tags come from the role it references).
+  A role's `rules` are decoded **straight into a set of risk tags** (`roleRisks`, a bit set) and are not retained;
+  `resourceNames` is reduced to its length; labels, annotations and `aggregationRule` are never decoded. Tags per §4.5.4
+  (`wildcard_all`, `wildcard_verbs`, `wildcard_resources`, `secrets_read`, `pods_exec`, `impersonate_escalate`,
+  `nodes_proxy`, `cluster_admin`, `anonymous_subject`, `broad_group_subject`); `wildcard_all` does NOT hide `secrets_read`
+  and `pods_exec` (they are independent conditions on the same rule). Two spellings beyond the contract's table are matched
+  because Kubernetes' own matcher accepts them: `*/exec`, `*/attach` (as `pods/exec`, `pods/attach`) and `*/proxy` (as
+  `nodes/proxy`). A binding is reported only with a tag other than `broad_group_subject`. **Nothing is skipped on the
+  strength of a `system:` prefix alone** (`isBootstrapBinding`): `cluster-admin` only while its one subject is Group
+  `system:masters`; the four default broad-group bindings (`system:basic-user`, `system:discovery`,
+  `system:public-info-viewer`, `system:service-account-issuer-discovery`) only while their role has no risk tag; any other
+  `system:x` binding whose roleRef carries that name only without anonymous/broad subjects **and** with every subject a
+  system identity (User/Group `system:*`, or a ServiceAccount of `kube-system`), so a human added to `system:node` or
+  `cluster-admin` bound to `system:authenticated` is reported. A deliberately mimicked bootstrap binding stays invisible
+  (accepted in the contract: that actor already owns the cluster). Subjects of an excluded namespace are masked
+  (`{kind, namespace: "excluded", name: "excluded"}`), and so are the two spellings that carry a namespace inside the NAME
+  (Group `system:serviceaccounts:<ns>`, User `system:serviceaccount:<ns>:<name>`, masked to name `excluded`); duplicates collapse after
+  masking; at most 50 subjects, sorted before the cut, `subjectsTruncated` when more or when a subject had to be dropped.
+  A binding that cannot be one (bad `roleRef` kind, no name) is dropped and makes the section `partial`
+  (`record_invalid`) so a dropped binding never reads as a clean one. Names of cluster-scoped objects (ClusterRole,
+  ClusterRoleBinding, roleRef) are sent as they are, also when they contain the name of a denied namespace.
+
+The argo collector is still a stub (`inventory_argo_stub.go`, status `disabled`) until VM-303; a section configured on is listed
+`enabled` in the heartbeat report but sent as `disabled`. The chart/manifest side (the optional second ClusterRole, values) lives
+in `k8s-agent` (chart 0.8.0).
 
 Tests: `inventory_wire_test.go` (golden round trip, hash, limits, field-name golden), `inventory_image_test.go` (shared
 vectors), `inventory_config_test.go`, `inventory_project_test.go`, `inventory_collect_test.go` (derivations, merge rules,
 filters, platform), `inventory_kube_test.go` (pager against a real client-go REST client), `inventory_chunk_test.go`,
 `inventory_runner_test.go` (every reaction row), `inventory_leak_test.go`, `inventory_run_test.go` (heartbeat report and a
-whole `Run`), `inventory_scale_test.go` (10 000 pods; skipped with `-short`).
+whole `Run`), `inventory_scale_test.go` (10 000 pods; skipped with `-short`). VM-302 adds `inventory_netpol_test.go` (default-deny table, one record per
+namespace, list plan, failures, 410 restart, the projection walk), `inventory_ingress_test.go` and `inventory_rbac_test.go` (every risk tag, the bootstrap
+filter in both directions, masking, the 50-subject cut, every list must succeed), the fixtures `testdata/kubeapi/{networkpolicies,ingresses,clusterroles,clusterrolebindings,roles,rolebindings}.json`
+with `CANARY-` strings in every field the allowlist must not reach, and the same canaries in `TestProjectionNeverLeaks` / `TestProjectionIgnoresInjectedKeys`.
 
 ### Testing
 
