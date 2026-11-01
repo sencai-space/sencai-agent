@@ -275,7 +275,7 @@ var canaryRe = regexp.MustCompile(`CANARY-[A-Za-z0-9_-]+`)
 func invFixtureCanaries(t testing.TB) []string {
 	t.Helper()
 	seen := map[string]bool{}
-	for _, f := range []string{"pods.json", "nodes.json", "namespaces.json", "namespace-kube-system.json"} {
+	for _, f := range append([]string{"pods.json", "nodes.json", "namespaces.json", "namespace-kube-system.json"}, invExtraListFiles()...) {
 		for _, m := range canaryRe.FindAll(invFixture(t, f), -1) {
 			seen[string(m)] = true
 		}
@@ -296,6 +296,61 @@ type invKubeAPI struct {
 	requests []string
 	gone     map[string]int // path -> number of remaining 410 answers for a continue request
 	status   map[string]int // path -> forced status
+	// lists are the cluster-wide lists of the namespaced and RBAC kinds, by collection path. A request below
+	// /namespaces/<ns>/ is answered from the same list narrowed to that namespace, like a real API server does.
+	lists map[string][]json.RawMessage
+}
+
+// invExtraLists maps the collection path of every kind beyond pods/nodes/namespaces to its fixture file.
+var invExtraLists = map[string]string{
+	"/apis/networking.k8s.io/v1/networkpolicies":             "networkpolicies.json",
+	"/apis/networking.k8s.io/v1/ingresses":                   "ingresses.json",
+	"/apis/rbac.authorization.k8s.io/v1/clusterroles":        "clusterroles.json",
+	"/apis/rbac.authorization.k8s.io/v1/clusterrolebindings": "clusterrolebindings.json",
+	"/apis/rbac.authorization.k8s.io/v1/roles":               "roles.json",
+	"/apis/rbac.authorization.k8s.io/v1/rolebindings":        "rolebindings.json",
+}
+
+func invExtraListPaths() []string {
+	out := make([]string, 0, len(invExtraLists))
+	for p := range invExtraLists {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func invExtraListFiles() []string {
+	out := make([]string, 0, len(invExtraLists))
+	for _, f := range invExtraLists {
+		out = append(out, f)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// invExtraItems loads the fixture lists of invExtraLists.
+func invExtraItems(t testing.TB) map[string][]json.RawMessage {
+	t.Helper()
+	out := map[string][]json.RawMessage{}
+	for path, file := range invExtraLists {
+		out[path] = invListItems(t, file)
+	}
+	return out
+}
+
+// invNamespacedPath splits /apis/<g>/<v>/namespaces/<ns>/<resource> into its cluster-wide collection path and the
+// namespace; ok is false for any other path.
+func invNamespacedPath(p string) (collection, ns string, ok bool) {
+	i := strings.Index(p, "/namespaces/")
+	if i < 0 || !strings.HasPrefix(p, "/apis/") {
+		return "", "", false
+	}
+	rest := strings.SplitN(p[i+len("/namespaces/"):], "/", 2)
+	if len(rest) != 2 || rest[0] == "" || rest[1] == "" {
+		return "", "", false
+	}
+	return p[:i] + "/" + rest[1], rest[0], true
 }
 
 func invListItems(t testing.TB, file string) []json.RawMessage {
@@ -317,7 +372,7 @@ func newInvKubeAPI(t testing.TB) *invKubeAPI {
 // newInvKubeAPIFrom serves the given lists (the property test serves a copy with injected keys).
 func newInvKubeAPIFrom(t testing.TB, pods, nodes, nss []json.RawMessage, kubeSystem []byte) *invKubeAPI {
 	t.Helper()
-	api := &invKubeAPI{gone: map[string]int{}, status: map[string]int{}}
+	api := &invKubeAPI{gone: map[string]int{}, status: map[string]int{}, lists: invExtraItems(t)}
 	api.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		api.mu.Lock()
 		api.requests = append(api.requests, r.URL.Path+"?"+r.URL.RawQuery)
@@ -362,8 +417,30 @@ func newInvKubeAPIFrom(t testing.TB, pods, nodes, nss []json.RawMessage, kubeSys
 				}
 			}
 		default:
-			invStatus(w, 404, "NotFound")
-			return
+			api.mu.Lock()
+			list, ok := api.lists[r.URL.Path]
+			if coll, ns, nsd := invNamespacedPath(r.URL.Path); !ok && nsd {
+				if all, found := api.lists[coll]; found {
+					for _, it := range all {
+						var m struct {
+							Metadata struct {
+								Namespace string `json:"namespace"`
+							} `json:"metadata"`
+						}
+						_ = json.Unmarshal(it, &m)
+						if m.Metadata.Namespace == ns {
+							list = append(list, it)
+						}
+					}
+					ok = true
+				}
+			}
+			api.mu.Unlock()
+			if !ok {
+				invStatus(w, 404, "NotFound")
+				return
+			}
+			items = list
 		}
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		start, _ := strconv.Atoi(r.URL.Query().Get("continue"))

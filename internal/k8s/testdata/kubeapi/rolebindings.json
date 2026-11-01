@@ -1,0 +1,90 @@
+{
+  "kind": "RoleBindingList",
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "metadata": {
+    "resourceVersion": "314"
+  },
+  "items": [
+    {
+      "metadata": {
+        "name": "api-secrets-reader",
+        "namespace": "inv-app",
+        "uid": "CANARY-RBAC-UID-31",
+        "labels": {
+          "team": "CANARY-RBAC-LABEL-31",
+          "kubernetes.io/bootstrapping": "rbac-defaults"
+        },
+        "annotations": {
+          "owner": "CANARY-RBAC-ANNOTATION-31",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"rules\":[{\"resourceNames\":[\"CANARY-RBAC-LASTAPPLIED-31\"]}]}"
+        }
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "Role",
+        "name": "secret-reader"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "api",
+          "namespace": "inv-app"
+        }
+      ]
+    },
+    {
+      "metadata": {
+        "name": "uses-cluster-role",
+        "namespace": "inv-app",
+        "uid": "CANARY-RBAC-UID-32",
+        "labels": {
+          "team": "CANARY-RBAC-LABEL-32",
+          "kubernetes.io/bootstrapping": "rbac-defaults"
+        },
+        "annotations": {
+          "owner": "CANARY-RBAC-ANNOTATION-32",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"rules\":[{\"resourceNames\":[\"CANARY-RBAC-LASTAPPLIED-32\"]}]}"
+        }
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "secret-reader-cr"
+      },
+      "subjects": [
+        {
+          "kind": "User",
+          "name": "bob@example.test",
+          "apiGroup": "rbac.authorization.k8s.io"
+        }
+      ]
+    },
+    {
+      "metadata": {
+        "name": "CANARY-DENIED-RB",
+        "namespace": "canary-denied-ns",
+        "uid": "CANARY-RBAC-UID-33",
+        "labels": {
+          "team": "CANARY-RBAC-LABEL-33",
+          "kubernetes.io/bootstrapping": "rbac-defaults"
+        },
+        "annotations": {
+          "owner": "CANARY-RBAC-ANNOTATION-33",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"rules\":[{\"resourceNames\":[\"CANARY-RBAC-LASTAPPLIED-33\"]}]}"
+        }
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "Role",
+        "name": "CANARY-DENIED-ROLE"
+      },
+      "subjects": [
+        {
+          "kind": "ServiceAccount",
+          "name": "CANARY-RBAC-DENIED-RB-SA",
+          "namespace": "canary-denied-ns"
+        }
+      ]
+    }
+  ]
+}

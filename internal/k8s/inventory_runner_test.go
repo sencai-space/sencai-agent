@@ -124,13 +124,17 @@ func invRunner(t testing.TB, backendURL string, kr kubeReader, mod func(*Invento
 	return r, creds, &logs
 }
 
-// invFixtureKube is a fakeKube holding the three fixture lists (no canary filtering: that is the runner's job).
+// invFixtureKube is a fakeKube holding the fixture lists (no canary filtering: that is the runner's job). The
+// network policy and ingress lists are there because those sections are collected by default; rbac and argo are
+// opt-in and their paths are only served where a test asks for them (invFixtureKubeRBAC).
 func invFixtureKube(t testing.TB) *fakeKube {
 	return newFakeKube().
 		raw("/api/v1/nodes", invFixture(t, "nodes.json")).
 		raw("/api/v1/namespaces", invFixture(t, "namespaces.json")).
 		raw("/api/v1/pods", invFixture(t, "pods.json")).
-		raw("/api/v1/namespaces/kube-system", invFixture(t, "namespace-kube-system.json"))
+		raw("/api/v1/namespaces/kube-system", invFixture(t, "namespace-kube-system.json")).
+		raw("/apis/networking.k8s.io/v1/networkpolicies", invFixture(t, "networkpolicies.json")).
+		raw("/apis/networking.k8s.io/v1/ingresses", invFixture(t, "ingresses.json"))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -161,8 +165,9 @@ func TestRunnerSendsBeginChunksCommit(t *testing.T) {
 	if begin.Cluster.UID != "11111111-2222-3333-4444-555555555555" || begin.Cluster.KubernetesVersion != "v1.30.4+k3s1" || begin.Agent.Version != "0.2.0-test" {
 		t.Errorf("cluster/agent: %+v %+v", begin.Cluster, begin.Agent)
 	}
-	if begin.Sections.Netpol().Status != invDisabled || begin.Sections.Ingresses.Status != invDisabled {
-		t.Errorf("until VM-302 lands the netpol/ingress stubs report disabled: %+v", begin.Sections)
+	if begin.Sections.Netpol().Status != invOK || begin.Sections.Ingresses.Status != invOK ||
+		begin.Sections.RBAC.Status != invDisabled || begin.Sections.Argo.Status != invDisabled {
+		t.Errorf("netpol and ingresses are collected by default, rbac and argo are opt-in: %+v", begin.Sections)
 	}
 	for i, req := range reqs {
 		if req.Token != "tok-1" || !strings.Contains(req.Path, "/agent-1/inventory") {

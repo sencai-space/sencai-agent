@@ -1,0 +1,209 @@
+{
+  "kind": "ClusterRoleBindingList",
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "metadata": {
+    "resourceVersion": "312"
+  },
+  "items": [
+    {
+      "metadata": {
+        "name": "ops-admins",
+        "uid": "CANARY-RBAC-UID-11",
+        "labels": {
+          "team": "CANARY-RBAC-LABEL-11",
+          "kubernetes.io/bootstrapping": "rbac-defaults"
+        },
+        "annotations": {
+          "owner": "CANARY-RBAC-ANNOTATION-11",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"rules\":[{\"resourceNames\":[\"CANARY-RBAC-LASTAPPLIED-11\"]}]}"
+        }
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "cluster-admin"
+      },
+      "subjects": [
+        {
+          "kind": "User",
+          "name": "ops@example.test",
+          "apiGroup": "rbac.authorization.k8s.io"
+        },
+        {
+          "kind": "ServiceAccount",
+          "name": "deployer",
+          "namespace": "inv-app"
+        },
+        {
+          "kind": "ServiceAccount",
+          "name": "CANARY-RBAC-DENIED-SA",
+          "namespace": "canary-denied-ns"
+        },
+        {
+          "kind": "Group",
+          "name": "system:serviceaccounts:canary-denied-ns",
+          "apiGroup": "rbac.authorization.k8s.io"
+        },
+        {
+          "kind": "User",
+          "name": "system:serviceaccount:canary-denied-ns:CANARY-RBAC-DENIED-USER",
+          "apiGroup": "rbac.authorization.k8s.io"
+        }
+      ]
+    },
+    {
+      "metadata": {
+        "name": "cluster-admin",
+        "uid": "CANARY-RBAC-UID-12",
+        "labels": {
+          "team": "CANARY-RBAC-LABEL-12",
+          "kubernetes.io/bootstrapping": "rbac-defaults"
+        },
+        "annotations": {
+          "owner": "CANARY-RBAC-ANNOTATION-12",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"rules\":[{\"resourceNames\":[\"CANARY-RBAC-LASTAPPLIED-12\"]}]}"
+        }
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "cluster-admin"
+      },
+      "subjects": [
+        {
+          "kind": "Group",
+          "name": "system:masters",
+          "apiGroup": "rbac.authorization.k8s.io"
+        }
+      ]
+    },
+    {
+      "metadata": {
+        "name": "system:basic-user",
+        "uid": "CANARY-RBAC-UID-13",
+        "labels": {
+          "team": "CANARY-RBAC-LABEL-13",
+          "kubernetes.io/bootstrapping": "rbac-defaults"
+        },
+        "annotations": {
+          "owner": "CANARY-RBAC-ANNOTATION-13",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"rules\":[{\"resourceNames\":[\"CANARY-RBAC-LASTAPPLIED-13\"]}]}"
+        }
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:basic-user"
+      },
+      "subjects": [
+        {
+          "kind": "Group",
+          "name": "system:authenticated",
+          "apiGroup": "rbac.authorization.k8s.io"
+        }
+      ]
+    },
+    {
+      "metadata": {
+        "name": "system:public-info-viewer",
+        "uid": "CANARY-RBAC-UID-14",
+        "labels": {
+          "team": "CANARY-RBAC-LABEL-14",
+          "kubernetes.io/bootstrapping": "rbac-defaults"
+        },
+        "annotations": {
+          "owner": "CANARY-RBAC-ANNOTATION-14",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"rules\":[{\"resourceNames\":[\"CANARY-RBAC-LASTAPPLIED-14\"]}]}"
+        }
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:public-info-viewer"
+      },
+      "subjects": [
+        {
+          "kind": "Group",
+          "name": "system:authenticated",
+          "apiGroup": "rbac.authorization.k8s.io"
+        },
+        {
+          "kind": "Group",
+          "name": "system:unauthenticated",
+          "apiGroup": "rbac.authorization.k8s.io"
+        }
+      ]
+    },
+    {
+      "metadata": {
+        "name": "system:node",
+        "uid": "CANARY-RBAC-UID-15",
+        "labels": {
+          "team": "CANARY-RBAC-LABEL-15",
+          "kubernetes.io/bootstrapping": "rbac-defaults"
+        },
+        "annotations": {
+          "owner": "CANARY-RBAC-ANNOTATION-15",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"rules\":[{\"resourceNames\":[\"CANARY-RBAC-LASTAPPLIED-15\"]}]}"
+        }
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "system:node"
+      }
+    },
+    {
+      "metadata": {
+        "name": "secret-readers",
+        "uid": "CANARY-RBAC-UID-16",
+        "labels": {
+          "team": "CANARY-RBAC-LABEL-16",
+          "kubernetes.io/bootstrapping": "rbac-defaults"
+        },
+        "annotations": {
+          "owner": "CANARY-RBAC-ANNOTATION-16",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"rules\":[{\"resourceNames\":[\"CANARY-RBAC-LASTAPPLIED-16\"]}]}"
+        }
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "secret-reader-cr"
+      },
+      "subjects": [
+        {
+          "kind": "Group",
+          "name": "devs",
+          "apiGroup": "rbac.authorization.k8s.io"
+        }
+      ]
+    },
+    {
+      "metadata": {
+        "name": "named-readers",
+        "uid": "CANARY-RBAC-UID-17",
+        "labels": {
+          "team": "CANARY-RBAC-LABEL-17",
+          "kubernetes.io/bootstrapping": "rbac-defaults"
+        },
+        "annotations": {
+          "owner": "CANARY-RBAC-ANNOTATION-17",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"rules\":[{\"resourceNames\":[\"CANARY-RBAC-LASTAPPLIED-17\"]}]}"
+        }
+      },
+      "roleRef": {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "named-secret-reader"
+      },
+      "subjects": [
+        {
+          "kind": "Group",
+          "name": "CANARY-RBAC-HARMLESS-GROUP",
+          "apiGroup": "rbac.authorization.k8s.io"
+        }
+      ]
+    }
+  ]
+}

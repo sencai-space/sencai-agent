@@ -1,0 +1,209 @@
+{
+  "kind": "ClusterRoleList",
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "metadata": {
+    "resourceVersion": "311"
+  },
+  "items": [
+    {
+      "metadata": {
+        "name": "cluster-admin",
+        "uid": "CANARY-RBAC-UID-1",
+        "labels": {
+          "team": "CANARY-RBAC-LABEL-1",
+          "kubernetes.io/bootstrapping": "rbac-defaults"
+        },
+        "annotations": {
+          "owner": "CANARY-RBAC-ANNOTATION-1",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"rules\":[{\"resourceNames\":[\"CANARY-RBAC-LASTAPPLIED-1\"]}]}"
+        }
+      },
+      "rules": [
+        {
+          "verbs": [
+            "*"
+          ],
+          "apiGroups": [
+            "*"
+          ],
+          "resources": [
+            "*"
+          ]
+        },
+        {
+          "verbs": [
+            "*"
+          ],
+          "nonResourceURLs": [
+            "*"
+          ]
+        }
+      ]
+    },
+    {
+      "metadata": {
+        "name": "system:basic-user",
+        "uid": "CANARY-RBAC-UID-2",
+        "labels": {
+          "team": "CANARY-RBAC-LABEL-2",
+          "kubernetes.io/bootstrapping": "rbac-defaults"
+        },
+        "annotations": {
+          "owner": "CANARY-RBAC-ANNOTATION-2",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"rules\":[{\"resourceNames\":[\"CANARY-RBAC-LASTAPPLIED-2\"]}]}"
+        }
+      },
+      "rules": [
+        {
+          "verbs": [
+            "create"
+          ],
+          "apiGroups": [
+            "authorization.k8s.io"
+          ],
+          "resources": [
+            "selfsubjectaccessreviews",
+            "selfsubjectrulesreviews"
+          ]
+        }
+      ]
+    },
+    {
+      "metadata": {
+        "name": "system:node",
+        "uid": "CANARY-RBAC-UID-3",
+        "labels": {
+          "team": "CANARY-RBAC-LABEL-3",
+          "kubernetes.io/bootstrapping": "rbac-defaults"
+        },
+        "annotations": {
+          "owner": "CANARY-RBAC-ANNOTATION-3",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"rules\":[{\"resourceNames\":[\"CANARY-RBAC-LASTAPPLIED-3\"]}]}"
+        }
+      },
+      "rules": [
+        {
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ],
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "nodes",
+            "pods"
+          ]
+        },
+        {
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ],
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "secrets",
+            "configmaps"
+          ]
+        }
+      ]
+    },
+    {
+      "metadata": {
+        "name": "system:public-info-viewer",
+        "uid": "CANARY-RBAC-UID-4",
+        "labels": {
+          "team": "CANARY-RBAC-LABEL-4",
+          "kubernetes.io/bootstrapping": "rbac-defaults"
+        },
+        "annotations": {
+          "owner": "CANARY-RBAC-ANNOTATION-4",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"rules\":[{\"resourceNames\":[\"CANARY-RBAC-LASTAPPLIED-4\"]}]}"
+        }
+      },
+      "rules": [
+        {
+          "verbs": [
+            "get"
+          ],
+          "nonResourceURLs": [
+            "/healthz",
+            "/version"
+          ]
+        }
+      ]
+    },
+    {
+      "metadata": {
+        "name": "secret-reader-cr",
+        "uid": "CANARY-RBAC-UID-5",
+        "labels": {
+          "team": "CANARY-RBAC-LABEL-5",
+          "kubernetes.io/bootstrapping": "rbac-defaults"
+        },
+        "annotations": {
+          "owner": "CANARY-RBAC-ANNOTATION-5",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"rules\":[{\"resourceNames\":[\"CANARY-RBAC-LASTAPPLIED-5\"]}]}"
+        }
+      },
+      "rules": [
+        {
+          "verbs": [
+            "get",
+            "list"
+          ],
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "secrets"
+          ]
+        }
+      ]
+    },
+    {
+      "metadata": {
+        "name": "named-secret-reader",
+        "uid": "CANARY-RBAC-UID-6",
+        "labels": {
+          "team": "CANARY-RBAC-LABEL-6",
+          "kubernetes.io/bootstrapping": "rbac-defaults"
+        },
+        "annotations": {
+          "owner": "CANARY-RBAC-ANNOTATION-6",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"rules\":[{\"resourceNames\":[\"CANARY-RBAC-LASTAPPLIED-6\"]}]}"
+        }
+      },
+      "rules": [
+        {
+          "verbs": [
+            "get"
+          ],
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "secrets"
+          ],
+          "resourceNames": [
+            "CANARY-RBAC-RESOURCENAME-1",
+            "CANARY-RBAC-RESOURCENAME-2"
+          ]
+        }
+      ],
+      "aggregationRule": {
+        "clusterRoleSelectors": [
+          {
+            "matchLabels": {
+              "rbac.example/aggregate": "CANARY-RBAC-AGGREGATE-SELECTOR"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

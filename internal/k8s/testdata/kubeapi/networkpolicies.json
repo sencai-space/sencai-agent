@@ -1,0 +1,111 @@
+{
+  "kind": "NetworkPolicyList",
+  "apiVersion": "networking.k8s.io/v1",
+  "metadata": {
+    "resourceVersion": "301"
+  },
+  "items": [
+    {
+      "metadata": {
+        "name": "CANARY-NP-NAME-DEFAULT-DENY",
+        "namespace": "inv-app",
+        "uid": "CANARY-NP-UID-1",
+        "labels": {
+          "team": "CANARY-NP-LABEL-1"
+        },
+        "annotations": {
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"spec\":{\"ingress\":[{\"from\":[{\"ipBlock\":{\"cidr\":\"CANARY-NP-LASTAPPLIED-CIDR\"}}]}]}}",
+          "owner": "CANARY-NP-ANNOTATION-1"
+        }
+      },
+      "spec": {
+        "podSelector": {},
+        "policyTypes": [
+          "Ingress"
+        ]
+      }
+    },
+    {
+      "metadata": {
+        "name": "CANARY-NP-NAME-ALLOW-WEB",
+        "namespace": "inv-app",
+        "uid": "CANARY-NP-UID-2",
+        "annotations": {
+          "owner": "CANARY-NP-ANNOTATION-2"
+        }
+      },
+      "spec": {
+        "podSelector": {
+          "matchLabels": {
+            "app": "CANARY-NP-SELECTOR-LABEL"
+          },
+          "matchExpressions": [
+            {
+              "key": "CANARY-NP-EXPR-KEY",
+              "operator": "In",
+              "values": [
+                "CANARY-NP-EXPR-VALUE"
+              ]
+            }
+          ]
+        },
+        "policyTypes": [
+          "Ingress",
+          "Egress"
+        ],
+        "ingress": [
+          {
+            "from": [
+              {
+                "ipBlock": {
+                  "cidr": "10.99.0.0/16",
+                  "except": [
+                    "CANARY-NP-EXCEPT-CIDR"
+                  ]
+                }
+              },
+              {
+                "namespaceSelector": {
+                  "matchLabels": {
+                    "name": "CANARY-NP-NS-SELECTOR"
+                  }
+                }
+              }
+            ],
+            "ports": [
+              {
+                "protocol": "TCP",
+                "port": "CANARY-NP-PORT-NAME"
+              }
+            ]
+          }
+        ],
+        "egress": [
+          {
+            "to": [
+              {
+                "ipBlock": {
+                  "cidr": "CANARY-NP-EGRESS-CIDR"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "metadata": {
+        "name": "CANARY-DENIED-NP-NAME",
+        "namespace": "canary-denied-ns",
+        "uid": "CANARY-DENIED-NP-UID"
+      },
+      "spec": {
+        "podSelector": {},
+        "policyTypes": [
+          "Ingress",
+          "Egress"
+        ]
+      }
+    }
+  ]
+}

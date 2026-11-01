@@ -1,0 +1,140 @@
+{
+  "kind": "IngressList",
+  "apiVersion": "networking.k8s.io/v1",
+  "metadata": {
+    "resourceVersion": "302"
+  },
+  "items": [
+    {
+      "metadata": {
+        "name": "api",
+        "namespace": "inv-app",
+        "uid": "CANARY-ING-UID-1",
+        "labels": {
+          "team": "CANARY-ING-LABEL-1"
+        },
+        "annotations": {
+          "kubernetes.io/ingress.class": "CANARY-ING-LEGACY-CLASS",
+          "traefik.ingress.kubernetes.io/router.middlewares": "CANARY-ING-MIDDLEWARE",
+          "nginx.ingress.kubernetes.io/auth-url": "https://CANARY-ING-AUTH-URL.example.test/verify",
+          "nginx.ingress.kubernetes.io/configuration-snippet": "CANARY-ING-SNIPPET",
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"spec\":{\"rules\":[{\"host\":\"CANARY-ING-LASTAPPLIED-HOST\"}]}}"
+        }
+      },
+      "spec": {
+        "ingressClassName": "traefik",
+        "defaultBackend": {
+          "service": {
+            "name": "CANARY-ING-DEFAULT-BACKEND",
+            "port": {
+              "number": 80
+            }
+          }
+        },
+        "rules": [
+          {
+            "host": "www.example.test",
+            "http": {
+              "paths": [
+                {
+                  "path": "/CANARY-ING-PATH-1",
+                  "pathType": "Prefix",
+                  "backend": {
+                    "service": {
+                      "name": "CANARY-ING-BACKEND-1",
+                      "port": {
+                        "name": "CANARY-ING-BACKEND-PORT-1"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "host": "api.example.test",
+            "http": {
+              "paths": [
+                {
+                  "path": "/CANARY-ING-PATH-2",
+                  "pathType": "Prefix",
+                  "backend": {
+                    "service": {
+                      "name": "CANARY-ING-BACKEND-2",
+                      "port": {
+                        "number": 8080
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "host": "api.example.test",
+            "http": {
+              "paths": []
+            }
+          },
+          {
+            "http": {
+              "paths": [
+                {
+                  "path": "/CANARY-ING-HOSTLESS-PATH",
+                  "pathType": "Prefix",
+                  "backend": {
+                    "service": {
+                      "name": "CANARY-ING-BACKEND-3",
+                      "port": {
+                        "number": 80
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "tls": [
+          {
+            "hosts": [
+              "api.example.test"
+            ],
+            "secretName": "api-tls"
+          }
+        ]
+      },
+      "status": {
+        "loadBalancer": {
+          "ingress": [
+            {
+              "ip": "CANARY-ING-LB-IP",
+              "hostname": "CANARY-ING-LB-HOSTNAME"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "metadata": {
+        "name": "CANARY-DENIED-ING-NAME",
+        "namespace": "canary-denied-ns"
+      },
+      "spec": {
+        "rules": [
+          {
+            "host": "CANARY-DENIED-ING-HOST.example.test"
+          }
+        ],
+        "tls": [
+          {
+            "hosts": [
+              "CANARY-DENIED-ING-HOST.example.test"
+            ],
+            "secretName": "CANARY-DENIED-ING-TLS-SECRET"
+          }
+        ]
+      }
+    }
+  ]
+}

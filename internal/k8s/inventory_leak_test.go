@@ -28,7 +28,18 @@ type invPipelineOutput struct {
 	Outcome cycleOutcome
 }
 
+// invSectionsWithRBAC is the default section set plus the opt-in rbac section: the leak tests run every projection that
+// is not behind a missing permission.
+func invSectionsWithRBAC() []string {
+	return append(append([]string(nil), defaultInventorySections...), secRBAC)
+}
+
 func invRunPipeline(t *testing.T, api *invKubeAPI, filter nsFilter, dryRun string) invPipelineOutput {
+	t.Helper()
+	return invRunPipelineSections(t, api, filter, dryRun, defaultInventorySections)
+}
+
+func invRunPipelineSections(t *testing.T, api *invKubeAPI, filter nsFilter, dryRun string, sections []string) invPipelineOutput {
 	t.Helper()
 	be := newInvBackend(t, nil)
 	var logs bytes.Buffer
@@ -46,7 +57,7 @@ func invRunPipeline(t *testing.T, api *invKubeAPI, filter nsFilter, dryRun strin
 	r := newInventoryRunner(inventoryDeps{
 		Config: InventoryConfig{
 			Enabled: true, Interval: 900 * time.Second, DryRun: dryRun, Filter: filter,
-			Sections: append([]string(nil), defaultInventorySections...),
+			Sections: append([]string(nil), sections...),
 		},
 		APIURL: be.URL, AgentVersion: "0.2.0-test", Creds: creds, Kube: kr,
 		KubeVersion: func(ctx context.Context) string { return ServerVersion(ctx, cs, runnerLog) }, Logger: runnerLog,
@@ -82,6 +93,15 @@ func TestProjectionNeverLeaks(t *testing.T) {
 		"LASTAPPLIED", "LABEL-APP", "LABEL-TIER", "MANAGER", "POD-UID", "OWNER-UID", "POD-IP", "HOST-IP", "CONDITION", "UNKNOWN-META", "UNKNOWN-SPEC",
 		"UNKNOWN-STATUS", "UNKNOWN-CONTAINER", "CONTAINERID", "NODE-NOT-IN-NODE-LIST", "MACHINE-ID", "SYSTEM-UUID", "BOOT-ID", "NODE-IMAGE", "NODE-ARGS",
 		"NODE-ENV-TOKEN", "TAINT", "PODCIDR", "NS-LABEL", "NS-ANNOTATION", "PSA-BOGUS", "PSA-VERSION", "DENIED-POD", "DENIED-WORKLOAD", "DENIED-IMAGE",
+		// network policies (VM-302)
+		"NP-NAME", "NP-UID", "NP-LABEL", "NP-ANNOTATION", "NP-LASTAPPLIED", "NP-SELECTOR", "NP-EXPR", "NP-EXCEPT", "NP-NS-SELECTOR", "NP-PORT",
+		"NP-EGRESS", "DENIED-NP",
+		// ingresses (VM-302)
+		"ING-UID", "ING-LABEL", "ING-LEGACY-CLASS", "ING-MIDDLEWARE", "ING-AUTH-URL", "ING-SNIPPET", "ING-LASTAPPLIED", "ING-DEFAULT-BACKEND",
+		"ING-PATH", "ING-BACKEND", "ING-LB", "ING-HOSTLESS", "DENIED-ING",
+		// RBAC (VM-302)
+		"RBAC-UID", "RBAC-LABEL", "RBAC-ANNOTATION", "RBAC-LASTAPPLIED", "RBAC-RESOURCENAME", "RBAC-AGGREGATE", "RBAC-DENIED-SA", "RBAC-DENIED-USER",
+		"RBAC-HARMLESS", "DENIED-ROLE", "DENIED-RB",
 	} {
 		found := false
 		for _, c := range canaries {
@@ -102,9 +122,9 @@ func TestProjectionNeverLeaks(t *testing.T) {
 	}
 
 	// 1. A real upload, then 2. the dry-run output (both the summary and the print mode), under the same filter.
-	sent := invRunPipeline(t, api, deny, dryRunOff)
-	printed := invRunPipeline(t, api, deny, dryRunPrint)
-	summary := invRunPipeline(t, api, deny, dryRunSummary)
+	sent := invRunPipelineSections(t, api, deny, dryRunOff, invSectionsWithRBAC())
+	printed := invRunPipelineSections(t, api, deny, dryRunPrint, invSectionsWithRBAC())
+	summary := invRunPipelineSections(t, api, deny, dryRunSummary, invSectionsWithRBAC())
 	if sent.Outcome.Result != "sent" || printed.Outcome.Result != "none" || summary.Outcome.Result != "none" {
 		t.Fatalf("outcomes: %+v / %+v / %+v\n%s", sent.Outcome, printed.Outcome, summary.Outcome, sent.Logs)
 	}
@@ -143,6 +163,18 @@ func TestProjectionNeverLeaks(t *testing.T) {
 		`"kind":"StatefulSet","name":"db"`, `"kind":"DaemonSet","name":"svclb-traefik"`, `"capabilitiesAdd":["NET_ADMIN"]`,
 		`"name":"node-cp-1"`, `"controlPlane":true`, `"providerId":"hetzner://12345678"`, `"internalIp":"10.0.0.2"`,
 		`"name":"inv-app","psaEnforce":"baseline","psaAudit":"restricted","psaWarn":"restricted"`,
+		// network policies: the denied namespace is absent, inv-app has two policies and a default-deny ingress
+		`{"namespace":"inv-app","policies":2,"defaultDenyIngress":true,"defaultDenyEgress":false}`,
+		`{"namespace":"default","policies":0,"defaultDenyIngress":false,"defaultDenyEgress":false}`,
+		// ingresses: hostnames sorted and deduplicated, the TLS secret NAME, the class from spec.ingressClassName only
+		`{"namespace":"inv-app","name":"api","class":"traefik","hosts":["api.example.test","www.example.test"],"tls":[{"hosts":["api.example.test"],"secretName":"api-tls"}]}`,
+		// RBAC: the cluster-admin binding with its subjects, an excluded namespace's subjects masked, bindings that are
+		// not risky or are Kubernetes' own defaults not sent
+		`"name":"ops-admins","roleKind":"ClusterRole","roleName":"cluster-admin","roleRisks":["broad_group_subject","cluster_admin"]`,
+		`{"kind":"Group","name":"excluded"}`, `{"kind":"ServiceAccount","namespace":"excluded","name":"excluded"}`, `{"kind":"User","name":"excluded"}`,
+		`{"kind":"ServiceAccount","namespace":"inv-app","name":"deployer"}`, `{"kind":"User","name":"ops@example.test"}`,
+		`"name":"secret-readers","roleKind":"ClusterRole","roleName":"secret-reader-cr","roleRisks":["secrets_read"]`,
+		`"scope":"namespace","namespace":"inv-app","name":"api-secrets-reader","roleKind":"Role","roleName":"secret-reader","roleRisks":["secrets_read"]`,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("the allowed field %s is missing from the chunks", want)
@@ -152,6 +184,13 @@ func TestProjectionNeverLeaks(t *testing.T) {
 	for _, banned := range []string{"backup-28111111", "CANARY-DENIED"} {
 		if strings.Contains(joined, banned) {
 			t.Errorf("chunks contain %s", banned)
+		}
+	}
+	// Bindings that must not be reported: Kubernetes' bootstrap bindings with nothing added to them, and a binding whose
+	// role carries no risk (its subject is a canary only a leak could print).
+	for _, banned := range []string{`"name":"system:basic-user"`, `"name":"system:public-info-viewer"`, `"name":"system:node"`, `"name":"named-readers"`, `"name":"cluster-admin","roleKind"`} {
+		if strings.Contains(joined, banned) {
+			t.Errorf("chunks report %s, which is not a risky binding", banned)
 		}
 	}
 	if sent.Begin.NamespaceFilter.Mode != "deny" || sent.Begin.NamespaceFilter.DenyCount != 1 || sent.Begin.NamespaceFilter.Hash != deny.Hash() {
@@ -281,7 +320,7 @@ func invInjectItems(t *testing.T, rng *rand.Rand, items []json.RawMessage, n *in
 func TestProjectionIgnoresInjectedKeys(t *testing.T) {
 	base := newInvKubeAPI(t)
 	deny, _ := parseNsFilter("", "canary-denied-ns")
-	want := invRunPipeline(t, base, deny, dryRunOff)
+	want := invRunPipelineSections(t, base, deny, dryRunOff, invSectionsWithRBAC())
 	norm := func(o invPipelineOutput) string {
 		s := strings.ReplaceAll(strings.Join(o.Chunks, "\n"), o.Begin.SnapshotID, "SNAPSHOT")
 		return s + "|" + o.Begin.ContentHash
@@ -297,7 +336,10 @@ func TestProjectionIgnoresInjectedKeys(t *testing.T) {
 			t.Fatalf("seed %d injected only %d keys", seed, n)
 		}
 		api := newInvKubeAPIFrom(t, pods, nodes, nss, ks[0])
-		got := invRunPipeline(t, api, deny, dryRunOff)
+		for _, path := range invExtraListPaths() { // sorted: a failing seed must reproduce
+			api.lists[path] = invInjectItems(t, rng, invListItems(t, invExtraLists[path]), &n)
+		}
+		got := invRunPipelineSections(t, api, deny, dryRunOff, invSectionsWithRBAC())
 		if got.Outcome.Result != "sent" {
 			t.Fatalf("seed %d: %+v", seed, got.Outcome)
 		}
