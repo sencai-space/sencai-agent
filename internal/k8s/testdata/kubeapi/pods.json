@@ -1,0 +1,2148 @@
+{
+  "kind": "PodList",
+  "apiVersion": "v1",
+  "metadata": {
+    "resourceVersion": "1234",
+    "x-unknown-list": "CANARY-UNKNOWN-LIST"
+  },
+  "items": [
+    {
+      "metadata": {
+        "name": "api-7d9f8b6c5-aaaaa",
+        "namespace": "inv-app",
+        "uid": "CANARY-POD-UID-10",
+        "labels": {
+          "app": "CANARY-LABEL-APP-10",
+          "tier": "CANARY-LABEL-TIER-10",
+          "pod-template-hash": "7d9f8b6c5"
+        },
+        "annotations": {
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\": \"v1\", \"kind\": \"Pod\", \"spec\": {\"containers\": [{\"name\": \"api\", \"env\": [{\"name\": \"DB\", \"value\": \"CANARY-LASTAPPLIED-10-ENV\"}], \"args\": [\"--key=CANARY-LASTAPPLIED-10-ARG\"]}]}}",
+          "example.com/note": "CANARY-ANNOTATION-10"
+        },
+        "managedFields": [
+          {
+            "manager": "CANARY-MANAGER-10",
+            "operation": "Update"
+          }
+        ],
+        "x-unknown-meta": {
+          "deep": {
+            "deeper": "CANARY-UNKNOWN-META-10"
+          }
+        },
+        "ownerReferences": [
+          {
+            "apiVersion": "apps/v1",
+            "kind": "ReplicaSet",
+            "name": "api-7d9f8b6c5",
+            "uid": "CANARY-OWNER-UID-10",
+            "controller": true,
+            "blockOwnerDeletion": true
+          }
+        ]
+      },
+      "spec": {
+        "serviceAccountName": "api",
+        "serviceAccount": "api",
+        "volumes": [
+          {
+            "name": "creds",
+            "secret": {
+              "secretName": "CANARY-VOLUME-SECRET-10"
+            }
+          },
+          {
+            "name": "cfg",
+            "configMap": {
+              "name": "CANARY-VOLUME-CM-10"
+            }
+          },
+          {
+            "name": "tok",
+            "projected": {
+              "sources": [
+                {
+                  "serviceAccountToken": {
+                    "audience": "CANARY-PROJECTED-AUD-10",
+                    "path": "token"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "host",
+            "hostPath": {
+              "path": "/CANARY-HOSTPATH-10"
+            }
+          }
+        ],
+        "imagePullSecrets": [
+          {
+            "name": "CANARY-PULLSECRET-10"
+          }
+        ],
+        "hostAliases": [
+          {
+            "ip": "10.0.0.1",
+            "hostnames": [
+              "CANARY-HOSTALIAS-10"
+            ]
+          }
+        ],
+        "containers": [
+          {
+            "name": "api",
+            "image": "registry.example.test/team/api:1.4.2@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "imagePullPolicy": "IfNotPresent",
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "CANARY-ENV-VALUE-1"
+              },
+              {
+                "name": "API_KEY",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "name": "CANARY-SECRETKEYREF-NAME-1",
+                    "key": "CANARY-SECRETKEYREF-KEY-1"
+                  }
+                }
+              },
+              {
+                "name": "CFG",
+                "valueFrom": {
+                  "configMapKeyRef": {
+                    "name": "CANARY-CMKEYREF-NAME-1",
+                    "key": "k"
+                  }
+                }
+              }
+            ],
+            "envFrom": [
+              {
+                "secretRef": {
+                  "name": "CANARY-ENVFROM-SECRET-1"
+                }
+              },
+              {
+                "configMapRef": {
+                  "name": "CANARY-ENVFROM-CM-1"
+                }
+              }
+            ],
+            "command": [
+              "/bin/CANARY-COMMAND-1"
+            ],
+            "args": [
+              "--token=CANARY-ARGS-1",
+              "--serve"
+            ],
+            "workingDir": "/CANARY-WORKDIR-1",
+            "ports": [
+              {
+                "containerPort": 8080,
+                "name": "CANARY-PORTNAME-1"
+              }
+            ],
+            "volumeMounts": [
+              {
+                "name": "creds",
+                "mountPath": "/etc/CANARY-MOUNT-1"
+              }
+            ],
+            "livenessProbe": {
+              "httpGet": {
+                "path": "/healthz",
+                "port": 8080,
+                "httpHeaders": [
+                  {
+                    "name": "X-Auth",
+                    "value": "CANARY-PROBE-HEADER-1"
+                  }
+                ]
+              }
+            },
+            "resources": {
+              "requests": {
+                "cpu": "100m",
+                "memory": "64Mi"
+              },
+              "limits": {
+                "cpu": "1",
+                "memory": "CANARY-LIMIT-1"
+              }
+            },
+            "securityContext": {
+              "runAsNonRoot": true,
+              "readOnlyRootFilesystem": true,
+              "privileged": false
+            },
+            "x-unknown-field": "CANARY-UNKNOWN-CONTAINER-1"
+          }
+        ],
+        "x-unknown-spec": [
+          "CANARY-UNKNOWN-SPEC-10"
+        ],
+        "automountServiceAccountToken": false,
+        "nodeName": "node-w-1",
+        "initContainers": [
+          {
+            "name": "migrate",
+            "image": "registry.example.test/team/api-migrate:1.4.2",
+            "imagePullPolicy": "IfNotPresent",
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "CANARY-ENV-VALUE-1"
+              },
+              {
+                "name": "API_KEY",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "name": "CANARY-SECRETKEYREF-NAME-1",
+                    "key": "CANARY-SECRETKEYREF-KEY-1"
+                  }
+                }
+              },
+              {
+                "name": "CFG",
+                "valueFrom": {
+                  "configMapKeyRef": {
+                    "name": "CANARY-CMKEYREF-NAME-1",
+                    "key": "k"
+                  }
+                }
+              }
+            ],
+            "envFrom": [
+              {
+                "secretRef": {
+                  "name": "CANARY-ENVFROM-SECRET-1"
+                }
+              },
+              {
+                "configMapRef": {
+                  "name": "CANARY-ENVFROM-CM-1"
+                }
+              }
+            ],
+            "command": [
+              "/bin/CANARY-COMMAND-1"
+            ],
+            "args": [
+              "--token=CANARY-ARGS-1",
+              "--serve"
+            ],
+            "workingDir": "/CANARY-WORKDIR-1",
+            "ports": [
+              {
+                "containerPort": 8080,
+                "name": "CANARY-PORTNAME-1"
+              }
+            ],
+            "volumeMounts": [
+              {
+                "name": "creds",
+                "mountPath": "/etc/CANARY-MOUNT-1"
+              }
+            ],
+            "livenessProbe": {
+              "httpGet": {
+                "path": "/healthz",
+                "port": 8080,
+                "httpHeaders": [
+                  {
+                    "name": "X-Auth",
+                    "value": "CANARY-PROBE-HEADER-1"
+                  }
+                ]
+              }
+            },
+            "resources": {
+              "requests": {
+                "cpu": "100m",
+                "memory": "64Mi"
+              },
+              "limits": {
+                "cpu": "1",
+                "memory": "CANARY-LIMIT-1"
+              }
+            },
+            "securityContext": {
+              "runAsNonRoot": true,
+              "readOnlyRootFilesystem": true,
+              "privileged": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "seLinuxOptions": {
+                "user": "CANARY-SELINUX-1"
+              }
+            },
+            "x-unknown-field": "CANARY-UNKNOWN-CONTAINER-1"
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "podIP": "CANARY-POD-IP-10",
+        "hostIP": "CANARY-HOST-IP-10",
+        "podIPs": [
+          {
+            "ip": "CANARY-POD-IPS-10"
+          }
+        ],
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True",
+            "message": "CANARY-CONDITION-10"
+          }
+        ],
+        "x-unknown-status": "CANARY-UNKNOWN-STATUS-10",
+        "containerStatuses": [
+          {
+            "name": "api",
+            "image": "registry.example.test/team/api:1.4.2@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "imageID": "registry.example.test/team/api@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "ready": true,
+            "restartCount": 0,
+            "containerID": "containerd://CANARY-CONTAINERID-10",
+            "state": {
+              "running": {
+                "startedAt": "2026-11-01T00:00:00Z"
+              }
+            }
+          }
+        ],
+        "initContainerStatuses": [
+          {
+            "name": "migrate",
+            "image": "registry.example.test/team/api-migrate:1.4.2",
+            "imageID": "registry.example.test/team/api-migrate@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ready": true,
+            "restartCount": 0,
+            "containerID": "containerd://CANARY-CONTAINERID-10",
+            "state": {
+              "running": {
+                "startedAt": "2026-11-01T00:00:00Z"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "metadata": {
+        "name": "api-7d9f8b6c5-bbbbb",
+        "namespace": "inv-app",
+        "uid": "CANARY-POD-UID-11",
+        "labels": {
+          "app": "CANARY-LABEL-APP-11",
+          "tier": "CANARY-LABEL-TIER-11",
+          "pod-template-hash": "7d9f8b6c5"
+        },
+        "annotations": {
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\": \"v1\", \"kind\": \"Pod\", \"spec\": {\"containers\": [{\"name\": \"api\", \"env\": [{\"name\": \"DB\", \"value\": \"CANARY-LASTAPPLIED-11-ENV\"}], \"args\": [\"--key=CANARY-LASTAPPLIED-11-ARG\"]}]}}",
+          "example.com/note": "CANARY-ANNOTATION-11"
+        },
+        "managedFields": [
+          {
+            "manager": "CANARY-MANAGER-11",
+            "operation": "Update"
+          }
+        ],
+        "x-unknown-meta": {
+          "deep": {
+            "deeper": "CANARY-UNKNOWN-META-11"
+          }
+        },
+        "ownerReferences": [
+          {
+            "apiVersion": "apps/v1",
+            "kind": "ReplicaSet",
+            "name": "api-7d9f8b6c5",
+            "uid": "CANARY-OWNER-UID-11",
+            "controller": true,
+            "blockOwnerDeletion": true
+          }
+        ]
+      },
+      "spec": {
+        "serviceAccountName": "api",
+        "serviceAccount": "api",
+        "volumes": [
+          {
+            "name": "creds",
+            "secret": {
+              "secretName": "CANARY-VOLUME-SECRET-11"
+            }
+          },
+          {
+            "name": "cfg",
+            "configMap": {
+              "name": "CANARY-VOLUME-CM-11"
+            }
+          },
+          {
+            "name": "tok",
+            "projected": {
+              "sources": [
+                {
+                  "serviceAccountToken": {
+                    "audience": "CANARY-PROJECTED-AUD-11",
+                    "path": "token"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "host",
+            "hostPath": {
+              "path": "/CANARY-HOSTPATH-11"
+            }
+          }
+        ],
+        "imagePullSecrets": [
+          {
+            "name": "CANARY-PULLSECRET-11"
+          }
+        ],
+        "hostAliases": [
+          {
+            "ip": "10.0.0.1",
+            "hostnames": [
+              "CANARY-HOSTALIAS-11"
+            ]
+          }
+        ],
+        "containers": [
+          {
+            "name": "api",
+            "image": "registry.example.test/team/api:1.4.2@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "imagePullPolicy": "IfNotPresent",
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "CANARY-ENV-VALUE-1"
+              },
+              {
+                "name": "API_KEY",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "name": "CANARY-SECRETKEYREF-NAME-1",
+                    "key": "CANARY-SECRETKEYREF-KEY-1"
+                  }
+                }
+              },
+              {
+                "name": "CFG",
+                "valueFrom": {
+                  "configMapKeyRef": {
+                    "name": "CANARY-CMKEYREF-NAME-1",
+                    "key": "k"
+                  }
+                }
+              }
+            ],
+            "envFrom": [
+              {
+                "secretRef": {
+                  "name": "CANARY-ENVFROM-SECRET-1"
+                }
+              },
+              {
+                "configMapRef": {
+                  "name": "CANARY-ENVFROM-CM-1"
+                }
+              }
+            ],
+            "command": [
+              "/bin/CANARY-COMMAND-1"
+            ],
+            "args": [
+              "--token=CANARY-ARGS-1",
+              "--serve"
+            ],
+            "workingDir": "/CANARY-WORKDIR-1",
+            "ports": [
+              {
+                "containerPort": 8080,
+                "name": "CANARY-PORTNAME-1"
+              }
+            ],
+            "volumeMounts": [
+              {
+                "name": "creds",
+                "mountPath": "/etc/CANARY-MOUNT-1"
+              }
+            ],
+            "livenessProbe": {
+              "httpGet": {
+                "path": "/healthz",
+                "port": 8080,
+                "httpHeaders": [
+                  {
+                    "name": "X-Auth",
+                    "value": "CANARY-PROBE-HEADER-1"
+                  }
+                ]
+              }
+            },
+            "resources": {
+              "requests": {
+                "cpu": "100m",
+                "memory": "64Mi"
+              },
+              "limits": {
+                "cpu": "1",
+                "memory": "CANARY-LIMIT-1"
+              }
+            },
+            "securityContext": {
+              "runAsNonRoot": true,
+              "readOnlyRootFilesystem": true,
+              "privileged": false
+            },
+            "x-unknown-field": "CANARY-UNKNOWN-CONTAINER-1"
+          }
+        ],
+        "x-unknown-spec": [
+          "CANARY-UNKNOWN-SPEC-11"
+        ],
+        "automountServiceAccountToken": false,
+        "nodeName": "CANARY-NODE-NOT-IN-NODE-LIST",
+        "initContainers": [
+          {
+            "name": "migrate",
+            "image": "registry.example.test/team/api-migrate:1.4.2",
+            "imagePullPolicy": "IfNotPresent",
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "CANARY-ENV-VALUE-1"
+              },
+              {
+                "name": "API_KEY",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "name": "CANARY-SECRETKEYREF-NAME-1",
+                    "key": "CANARY-SECRETKEYREF-KEY-1"
+                  }
+                }
+              },
+              {
+                "name": "CFG",
+                "valueFrom": {
+                  "configMapKeyRef": {
+                    "name": "CANARY-CMKEYREF-NAME-1",
+                    "key": "k"
+                  }
+                }
+              }
+            ],
+            "envFrom": [
+              {
+                "secretRef": {
+                  "name": "CANARY-ENVFROM-SECRET-1"
+                }
+              },
+              {
+                "configMapRef": {
+                  "name": "CANARY-ENVFROM-CM-1"
+                }
+              }
+            ],
+            "command": [
+              "/bin/CANARY-COMMAND-1"
+            ],
+            "args": [
+              "--token=CANARY-ARGS-1",
+              "--serve"
+            ],
+            "workingDir": "/CANARY-WORKDIR-1",
+            "ports": [
+              {
+                "containerPort": 8080,
+                "name": "CANARY-PORTNAME-1"
+              }
+            ],
+            "volumeMounts": [
+              {
+                "name": "creds",
+                "mountPath": "/etc/CANARY-MOUNT-1"
+              }
+            ],
+            "livenessProbe": {
+              "httpGet": {
+                "path": "/healthz",
+                "port": 8080,
+                "httpHeaders": [
+                  {
+                    "name": "X-Auth",
+                    "value": "CANARY-PROBE-HEADER-1"
+                  }
+                ]
+              }
+            },
+            "resources": {
+              "requests": {
+                "cpu": "100m",
+                "memory": "64Mi"
+              },
+              "limits": {
+                "cpu": "1",
+                "memory": "CANARY-LIMIT-1"
+              }
+            },
+            "securityContext": {
+              "runAsNonRoot": true,
+              "readOnlyRootFilesystem": true,
+              "privileged": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "seLinuxOptions": {
+                "user": "CANARY-SELINUX-1"
+              }
+            },
+            "x-unknown-field": "CANARY-UNKNOWN-CONTAINER-1"
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "podIP": "CANARY-POD-IP-11",
+        "hostIP": "CANARY-HOST-IP-11",
+        "podIPs": [
+          {
+            "ip": "CANARY-POD-IPS-11"
+          }
+        ],
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True",
+            "message": "CANARY-CONDITION-11"
+          }
+        ],
+        "x-unknown-status": "CANARY-UNKNOWN-STATUS-11",
+        "containerStatuses": [
+          {
+            "name": "api",
+            "image": "registry.example.test/team/api:1.4.2@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "imageID": "registry.example.test/team/api@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "ready": true,
+            "restartCount": 0,
+            "containerID": "containerd://CANARY-CONTAINERID-11",
+            "state": {
+              "running": {
+                "startedAt": "2026-11-01T00:00:00Z"
+              }
+            }
+          }
+        ],
+        "initContainerStatuses": [
+          {
+            "name": "migrate",
+            "image": "registry.example.test/team/api-migrate:1.4.2",
+            "imageID": "registry.example.test/team/api-migrate@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ready": true,
+            "restartCount": 0,
+            "containerID": "containerd://CANARY-CONTAINERID-11",
+            "state": {
+              "running": {
+                "startedAt": "2026-11-01T00:00:00Z"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "metadata": {
+        "name": "debug-shell",
+        "namespace": "inv-app",
+        "uid": "CANARY-POD-UID-20",
+        "labels": {
+          "app": "CANARY-LABEL-APP-20",
+          "tier": "CANARY-LABEL-TIER-20"
+        },
+        "annotations": {
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\": \"v1\", \"kind\": \"Pod\", \"spec\": {\"containers\": [{\"name\": \"api\", \"env\": [{\"name\": \"DB\", \"value\": \"CANARY-LASTAPPLIED-20-ENV\"}], \"args\": [\"--key=CANARY-LASTAPPLIED-20-ARG\"]}]}}",
+          "example.com/note": "CANARY-ANNOTATION-20"
+        },
+        "managedFields": [
+          {
+            "manager": "CANARY-MANAGER-20",
+            "operation": "Update"
+          }
+        ],
+        "x-unknown-meta": {
+          "deep": {
+            "deeper": "CANARY-UNKNOWN-META-20"
+          }
+        }
+      },
+      "spec": {
+        "serviceAccountName": "default",
+        "serviceAccount": "default",
+        "volumes": [
+          {
+            "name": "creds",
+            "secret": {
+              "secretName": "CANARY-VOLUME-SECRET-20"
+            }
+          },
+          {
+            "name": "cfg",
+            "configMap": {
+              "name": "CANARY-VOLUME-CM-20"
+            }
+          },
+          {
+            "name": "tok",
+            "projected": {
+              "sources": [
+                {
+                  "serviceAccountToken": {
+                    "audience": "CANARY-PROJECTED-AUD-20",
+                    "path": "token"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "host",
+            "hostPath": {
+              "path": "/CANARY-HOSTPATH-20"
+            }
+          }
+        ],
+        "imagePullSecrets": [
+          {
+            "name": "CANARY-PULLSECRET-20"
+          }
+        ],
+        "hostAliases": [
+          {
+            "ip": "10.0.0.1",
+            "hostnames": [
+              "CANARY-HOSTALIAS-20"
+            ]
+          }
+        ],
+        "containers": [
+          {
+            "name": "shell",
+            "image": "busybox:latest",
+            "imagePullPolicy": "Always",
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "CANARY-ENV-VALUE-2"
+              },
+              {
+                "name": "API_KEY",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "name": "CANARY-SECRETKEYREF-NAME-2",
+                    "key": "CANARY-SECRETKEYREF-KEY-2"
+                  }
+                }
+              },
+              {
+                "name": "CFG",
+                "valueFrom": {
+                  "configMapKeyRef": {
+                    "name": "CANARY-CMKEYREF-NAME-2",
+                    "key": "k"
+                  }
+                }
+              }
+            ],
+            "envFrom": [
+              {
+                "secretRef": {
+                  "name": "CANARY-ENVFROM-SECRET-2"
+                }
+              },
+              {
+                "configMapRef": {
+                  "name": "CANARY-ENVFROM-CM-2"
+                }
+              }
+            ],
+            "command": [
+              "/bin/CANARY-COMMAND-2"
+            ],
+            "args": [
+              "--token=CANARY-ARGS-2",
+              "--serve"
+            ],
+            "workingDir": "/CANARY-WORKDIR-2",
+            "ports": [
+              {
+                "containerPort": 8080,
+                "name": "CANARY-PORTNAME-2"
+              }
+            ],
+            "volumeMounts": [
+              {
+                "name": "creds",
+                "mountPath": "/etc/CANARY-MOUNT-2"
+              }
+            ],
+            "livenessProbe": {
+              "httpGet": {
+                "path": "/healthz",
+                "port": 8080,
+                "httpHeaders": [
+                  {
+                    "name": "X-Auth",
+                    "value": "CANARY-PROBE-HEADER-2"
+                  }
+                ]
+              }
+            },
+            "resources": {},
+            "securityContext": {
+              "privileged": true
+            },
+            "x-unknown-field": "CANARY-UNKNOWN-CONTAINER-2"
+          }
+        ],
+        "x-unknown-spec": [
+          "CANARY-UNKNOWN-SPEC-20"
+        ],
+        "nodeName": "node-w-1",
+        "hostNetwork": true,
+        "hostPID": true
+      },
+      "status": {
+        "phase": "Running",
+        "podIP": "CANARY-POD-IP-20",
+        "hostIP": "CANARY-HOST-IP-20",
+        "podIPs": [
+          {
+            "ip": "CANARY-POD-IPS-20"
+          }
+        ],
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True",
+            "message": "CANARY-CONDITION-20"
+          }
+        ],
+        "x-unknown-status": "CANARY-UNKNOWN-STATUS-20",
+        "containerStatuses": [
+          {
+            "name": "shell",
+            "image": "busybox:latest",
+            "imageID": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "ready": true,
+            "restartCount": 0,
+            "containerID": "containerd://CANARY-CONTAINERID-20",
+            "state": {
+              "running": {
+                "startedAt": "2026-11-01T00:00:00Z"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "metadata": {
+        "name": "db-0",
+        "namespace": "inv-app",
+        "uid": "CANARY-POD-UID-30",
+        "labels": {
+          "app": "CANARY-LABEL-APP-30",
+          "tier": "CANARY-LABEL-TIER-30"
+        },
+        "annotations": {
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\": \"v1\", \"kind\": \"Pod\", \"spec\": {\"containers\": [{\"name\": \"api\", \"env\": [{\"name\": \"DB\", \"value\": \"CANARY-LASTAPPLIED-30-ENV\"}], \"args\": [\"--key=CANARY-LASTAPPLIED-30-ARG\"]}]}}",
+          "example.com/note": "CANARY-ANNOTATION-30"
+        },
+        "managedFields": [
+          {
+            "manager": "CANARY-MANAGER-30",
+            "operation": "Update"
+          }
+        ],
+        "x-unknown-meta": {
+          "deep": {
+            "deeper": "CANARY-UNKNOWN-META-30"
+          }
+        },
+        "ownerReferences": [
+          {
+            "apiVersion": "apps/v1",
+            "kind": "StatefulSet",
+            "name": "db",
+            "uid": "CANARY-OWNER-UID-30",
+            "controller": true,
+            "blockOwnerDeletion": true
+          }
+        ]
+      },
+      "spec": {
+        "serviceAccountName": "db",
+        "serviceAccount": "db",
+        "volumes": [
+          {
+            "name": "creds",
+            "secret": {
+              "secretName": "CANARY-VOLUME-SECRET-30"
+            }
+          },
+          {
+            "name": "cfg",
+            "configMap": {
+              "name": "CANARY-VOLUME-CM-30"
+            }
+          },
+          {
+            "name": "tok",
+            "projected": {
+              "sources": [
+                {
+                  "serviceAccountToken": {
+                    "audience": "CANARY-PROJECTED-AUD-30",
+                    "path": "token"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "host",
+            "hostPath": {
+              "path": "/CANARY-HOSTPATH-30"
+            }
+          }
+        ],
+        "imagePullSecrets": [
+          {
+            "name": "CANARY-PULLSECRET-30"
+          }
+        ],
+        "hostAliases": [
+          {
+            "ip": "10.0.0.1",
+            "hostnames": [
+              "CANARY-HOSTALIAS-30"
+            ]
+          }
+        ],
+        "containers": [
+          {
+            "name": "postgres",
+            "image": "postgres:16.4",
+            "imagePullPolicy": "IfNotPresent",
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "CANARY-ENV-VALUE-3"
+              },
+              {
+                "name": "API_KEY",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "name": "CANARY-SECRETKEYREF-NAME-3",
+                    "key": "CANARY-SECRETKEYREF-KEY-3"
+                  }
+                }
+              },
+              {
+                "name": "CFG",
+                "valueFrom": {
+                  "configMapKeyRef": {
+                    "name": "CANARY-CMKEYREF-NAME-3",
+                    "key": "k"
+                  }
+                }
+              }
+            ],
+            "envFrom": [
+              {
+                "secretRef": {
+                  "name": "CANARY-ENVFROM-SECRET-3"
+                }
+              },
+              {
+                "configMapRef": {
+                  "name": "CANARY-ENVFROM-CM-3"
+                }
+              }
+            ],
+            "command": [
+              "/bin/CANARY-COMMAND-3"
+            ],
+            "args": [
+              "--token=CANARY-ARGS-3",
+              "--serve"
+            ],
+            "workingDir": "/CANARY-WORKDIR-3",
+            "ports": [
+              {
+                "containerPort": 8080,
+                "name": "CANARY-PORTNAME-3"
+              }
+            ],
+            "volumeMounts": [
+              {
+                "name": "creds",
+                "mountPath": "/etc/CANARY-MOUNT-3"
+              }
+            ],
+            "livenessProbe": {
+              "httpGet": {
+                "path": "/healthz",
+                "port": 8080,
+                "httpHeaders": [
+                  {
+                    "name": "X-Auth",
+                    "value": "CANARY-PROBE-HEADER-3"
+                  }
+                ]
+              }
+            },
+            "resources": {
+              "requests": {
+                "cpu": "100m",
+                "memory": "64Mi"
+              },
+              "limits": {
+                "cpu": "1",
+                "memory": "CANARY-LIMIT-3"
+              }
+            },
+            "securityContext": {
+              "runAsNonRoot": true,
+              "readOnlyRootFilesystem": false
+            },
+            "x-unknown-field": "CANARY-UNKNOWN-CONTAINER-3"
+          }
+        ],
+        "x-unknown-spec": [
+          "CANARY-UNKNOWN-SPEC-30"
+        ],
+        "automountServiceAccountToken": false,
+        "nodeName": "node-w-1"
+      },
+      "status": {
+        "phase": "Running",
+        "podIP": "CANARY-POD-IP-30",
+        "hostIP": "CANARY-HOST-IP-30",
+        "podIPs": [
+          {
+            "ip": "CANARY-POD-IPS-30"
+          }
+        ],
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True",
+            "message": "CANARY-CONDITION-30"
+          }
+        ],
+        "x-unknown-status": "CANARY-UNKNOWN-STATUS-30",
+        "containerStatuses": [
+          {
+            "name": "postgres",
+            "image": "postgres:16.4",
+            "imageID": "",
+            "ready": true,
+            "restartCount": 0,
+            "containerID": "containerd://CANARY-CONTAINERID-30",
+            "state": {
+              "running": {
+                "startedAt": "2026-11-01T00:00:00Z"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "metadata": {
+        "name": "svclb-traefik-0",
+        "namespace": "kube-system",
+        "uid": "CANARY-POD-UID-40",
+        "labels": {
+          "app": "CANARY-LABEL-APP-40",
+          "tier": "CANARY-LABEL-TIER-40"
+        },
+        "annotations": {
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\": \"v1\", \"kind\": \"Pod\", \"spec\": {\"containers\": [{\"name\": \"api\", \"env\": [{\"name\": \"DB\", \"value\": \"CANARY-LASTAPPLIED-40-ENV\"}], \"args\": [\"--key=CANARY-LASTAPPLIED-40-ARG\"]}]}}",
+          "example.com/note": "CANARY-ANNOTATION-40"
+        },
+        "managedFields": [
+          {
+            "manager": "CANARY-MANAGER-40",
+            "operation": "Update"
+          }
+        ],
+        "x-unknown-meta": {
+          "deep": {
+            "deeper": "CANARY-UNKNOWN-META-40"
+          }
+        },
+        "ownerReferences": [
+          {
+            "apiVersion": "apps/v1",
+            "kind": "DaemonSet",
+            "name": "svclb-traefik",
+            "uid": "CANARY-OWNER-UID-40",
+            "controller": true,
+            "blockOwnerDeletion": true
+          }
+        ]
+      },
+      "spec": {
+        "serviceAccountName": "svclb",
+        "serviceAccount": "svclb",
+        "volumes": [
+          {
+            "name": "creds",
+            "secret": {
+              "secretName": "CANARY-VOLUME-SECRET-40"
+            }
+          },
+          {
+            "name": "cfg",
+            "configMap": {
+              "name": "CANARY-VOLUME-CM-40"
+            }
+          },
+          {
+            "name": "tok",
+            "projected": {
+              "sources": [
+                {
+                  "serviceAccountToken": {
+                    "audience": "CANARY-PROJECTED-AUD-40",
+                    "path": "token"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "host",
+            "hostPath": {
+              "path": "/CANARY-HOSTPATH-40"
+            }
+          }
+        ],
+        "imagePullSecrets": [
+          {
+            "name": "CANARY-PULLSECRET-40"
+          }
+        ],
+        "hostAliases": [
+          {
+            "ip": "10.0.0.1",
+            "hostnames": [
+              "CANARY-HOSTALIAS-40"
+            ]
+          }
+        ],
+        "containers": [
+          {
+            "name": "lb-tcp-80",
+            "image": "rancher/klipper-lb:v0.4.9",
+            "imagePullPolicy": "IfNotPresent",
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "CANARY-ENV-VALUE-4"
+              },
+              {
+                "name": "API_KEY",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "name": "CANARY-SECRETKEYREF-NAME-4",
+                    "key": "CANARY-SECRETKEYREF-KEY-4"
+                  }
+                }
+              },
+              {
+                "name": "CFG",
+                "valueFrom": {
+                  "configMapKeyRef": {
+                    "name": "CANARY-CMKEYREF-NAME-4",
+                    "key": "k"
+                  }
+                }
+              }
+            ],
+            "envFrom": [
+              {
+                "secretRef": {
+                  "name": "CANARY-ENVFROM-SECRET-4"
+                }
+              },
+              {
+                "configMapRef": {
+                  "name": "CANARY-ENVFROM-CM-4"
+                }
+              }
+            ],
+            "command": [
+              "/bin/CANARY-COMMAND-4"
+            ],
+            "args": [
+              "--token=CANARY-ARGS-4",
+              "--serve"
+            ],
+            "workingDir": "/CANARY-WORKDIR-4",
+            "ports": [
+              {
+                "containerPort": 8080,
+                "name": "CANARY-PORTNAME-4"
+              }
+            ],
+            "volumeMounts": [
+              {
+                "name": "creds",
+                "mountPath": "/etc/CANARY-MOUNT-4"
+              }
+            ],
+            "livenessProbe": {
+              "httpGet": {
+                "path": "/healthz",
+                "port": 8080,
+                "httpHeaders": [
+                  {
+                    "name": "X-Auth",
+                    "value": "CANARY-PROBE-HEADER-4"
+                  }
+                ]
+              }
+            },
+            "resources": {},
+            "securityContext": {
+              "capabilities": {
+                "add": [
+                  "NET_ADMIN",
+                  "net_raw",
+                  "CANARY-cap-lower"
+                ]
+              }
+            },
+            "x-unknown-field": "CANARY-UNKNOWN-CONTAINER-4"
+          }
+        ],
+        "x-unknown-spec": [
+          "CANARY-UNKNOWN-SPEC-40"
+        ],
+        "nodeName": "node-cp-1"
+      },
+      "status": {
+        "phase": "Running",
+        "podIP": "CANARY-POD-IP-40",
+        "hostIP": "CANARY-HOST-IP-40",
+        "podIPs": [
+          {
+            "ip": "CANARY-POD-IPS-40"
+          }
+        ],
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True",
+            "message": "CANARY-CONDITION-40"
+          }
+        ],
+        "x-unknown-status": "CANARY-UNKNOWN-STATUS-40",
+        "containerStatuses": [
+          {
+            "name": "lb-tcp-80",
+            "image": "rancher/klipper-lb:v0.4.9",
+            "imageID": "docker.io/rancher/klipper-lb@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "ready": true,
+            "restartCount": 0,
+            "containerID": "containerd://CANARY-CONTAINERID-40",
+            "state": {
+              "running": {
+                "startedAt": "2026-11-01T00:00:00Z"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "metadata": {
+        "name": "svclb-traefik-1",
+        "namespace": "kube-system",
+        "uid": "CANARY-POD-UID-41",
+        "labels": {
+          "app": "CANARY-LABEL-APP-41",
+          "tier": "CANARY-LABEL-TIER-41"
+        },
+        "annotations": {
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\": \"v1\", \"kind\": \"Pod\", \"spec\": {\"containers\": [{\"name\": \"api\", \"env\": [{\"name\": \"DB\", \"value\": \"CANARY-LASTAPPLIED-41-ENV\"}], \"args\": [\"--key=CANARY-LASTAPPLIED-41-ARG\"]}]}}",
+          "example.com/note": "CANARY-ANNOTATION-41"
+        },
+        "managedFields": [
+          {
+            "manager": "CANARY-MANAGER-41",
+            "operation": "Update"
+          }
+        ],
+        "x-unknown-meta": {
+          "deep": {
+            "deeper": "CANARY-UNKNOWN-META-41"
+          }
+        },
+        "ownerReferences": [
+          {
+            "apiVersion": "apps/v1",
+            "kind": "DaemonSet",
+            "name": "svclb-traefik",
+            "uid": "CANARY-OWNER-UID-41",
+            "controller": true,
+            "blockOwnerDeletion": true
+          }
+        ]
+      },
+      "spec": {
+        "serviceAccountName": "svclb",
+        "serviceAccount": "svclb",
+        "volumes": [
+          {
+            "name": "creds",
+            "secret": {
+              "secretName": "CANARY-VOLUME-SECRET-41"
+            }
+          },
+          {
+            "name": "cfg",
+            "configMap": {
+              "name": "CANARY-VOLUME-CM-41"
+            }
+          },
+          {
+            "name": "tok",
+            "projected": {
+              "sources": [
+                {
+                  "serviceAccountToken": {
+                    "audience": "CANARY-PROJECTED-AUD-41",
+                    "path": "token"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "host",
+            "hostPath": {
+              "path": "/CANARY-HOSTPATH-41"
+            }
+          }
+        ],
+        "imagePullSecrets": [
+          {
+            "name": "CANARY-PULLSECRET-41"
+          }
+        ],
+        "hostAliases": [
+          {
+            "ip": "10.0.0.1",
+            "hostnames": [
+              "CANARY-HOSTALIAS-41"
+            ]
+          }
+        ],
+        "containers": [
+          {
+            "name": "lb-tcp-80",
+            "image": "rancher/klipper-lb:v0.4.9",
+            "imagePullPolicy": "IfNotPresent",
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "CANARY-ENV-VALUE-4"
+              },
+              {
+                "name": "API_KEY",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "name": "CANARY-SECRETKEYREF-NAME-4",
+                    "key": "CANARY-SECRETKEYREF-KEY-4"
+                  }
+                }
+              },
+              {
+                "name": "CFG",
+                "valueFrom": {
+                  "configMapKeyRef": {
+                    "name": "CANARY-CMKEYREF-NAME-4",
+                    "key": "k"
+                  }
+                }
+              }
+            ],
+            "envFrom": [
+              {
+                "secretRef": {
+                  "name": "CANARY-ENVFROM-SECRET-4"
+                }
+              },
+              {
+                "configMapRef": {
+                  "name": "CANARY-ENVFROM-CM-4"
+                }
+              }
+            ],
+            "command": [
+              "/bin/CANARY-COMMAND-4"
+            ],
+            "args": [
+              "--token=CANARY-ARGS-4",
+              "--serve"
+            ],
+            "workingDir": "/CANARY-WORKDIR-4",
+            "ports": [
+              {
+                "containerPort": 8080,
+                "name": "CANARY-PORTNAME-4"
+              }
+            ],
+            "volumeMounts": [
+              {
+                "name": "creds",
+                "mountPath": "/etc/CANARY-MOUNT-4"
+              }
+            ],
+            "livenessProbe": {
+              "httpGet": {
+                "path": "/healthz",
+                "port": 8080,
+                "httpHeaders": [
+                  {
+                    "name": "X-Auth",
+                    "value": "CANARY-PROBE-HEADER-4"
+                  }
+                ]
+              }
+            },
+            "resources": {},
+            "securityContext": {
+              "capabilities": {
+                "add": [
+                  "NET_ADMIN",
+                  "net_raw",
+                  "CANARY-cap-lower"
+                ]
+              }
+            },
+            "x-unknown-field": "CANARY-UNKNOWN-CONTAINER-4"
+          }
+        ],
+        "x-unknown-spec": [
+          "CANARY-UNKNOWN-SPEC-41"
+        ],
+        "nodeName": "node-w-1"
+      },
+      "status": {
+        "phase": "Running",
+        "podIP": "CANARY-POD-IP-41",
+        "hostIP": "CANARY-HOST-IP-41",
+        "podIPs": [
+          {
+            "ip": "CANARY-POD-IPS-41"
+          }
+        ],
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True",
+            "message": "CANARY-CONDITION-41"
+          }
+        ],
+        "x-unknown-status": "CANARY-UNKNOWN-STATUS-41",
+        "containerStatuses": [
+          {
+            "name": "lb-tcp-80",
+            "image": "rancher/klipper-lb:v0.4.9",
+            "imageID": "docker.io/rancher/klipper-lb@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "ready": true,
+            "restartCount": 0,
+            "containerID": "containerd://CANARY-CONTAINERID-41",
+            "state": {
+              "running": {
+                "startedAt": "2026-11-01T00:00:00Z"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "metadata": {
+        "name": "backup-28111111-xxxxx",
+        "namespace": "inv-app",
+        "uid": "CANARY-POD-UID-50",
+        "labels": {
+          "app": "CANARY-LABEL-APP-50",
+          "tier": "CANARY-LABEL-TIER-50"
+        },
+        "annotations": {
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\": \"v1\", \"kind\": \"Pod\", \"spec\": {\"containers\": [{\"name\": \"api\", \"env\": [{\"name\": \"DB\", \"value\": \"CANARY-LASTAPPLIED-50-ENV\"}], \"args\": [\"--key=CANARY-LASTAPPLIED-50-ARG\"]}]}}",
+          "example.com/note": "CANARY-ANNOTATION-50"
+        },
+        "managedFields": [
+          {
+            "manager": "CANARY-MANAGER-50",
+            "operation": "Update"
+          }
+        ],
+        "x-unknown-meta": {
+          "deep": {
+            "deeper": "CANARY-UNKNOWN-META-50"
+          }
+        },
+        "ownerReferences": [
+          {
+            "apiVersion": "apps/v1",
+            "kind": "Job",
+            "name": "backup-28111111",
+            "uid": "CANARY-OWNER-UID-50",
+            "controller": true,
+            "blockOwnerDeletion": true
+          }
+        ]
+      },
+      "spec": {
+        "serviceAccountName": "default",
+        "serviceAccount": "default",
+        "volumes": [
+          {
+            "name": "creds",
+            "secret": {
+              "secretName": "CANARY-VOLUME-SECRET-50"
+            }
+          },
+          {
+            "name": "cfg",
+            "configMap": {
+              "name": "CANARY-VOLUME-CM-50"
+            }
+          },
+          {
+            "name": "tok",
+            "projected": {
+              "sources": [
+                {
+                  "serviceAccountToken": {
+                    "audience": "CANARY-PROJECTED-AUD-50",
+                    "path": "token"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "host",
+            "hostPath": {
+              "path": "/CANARY-HOSTPATH-50"
+            }
+          }
+        ],
+        "imagePullSecrets": [
+          {
+            "name": "CANARY-PULLSECRET-50"
+          }
+        ],
+        "hostAliases": [
+          {
+            "ip": "10.0.0.1",
+            "hostnames": [
+              "CANARY-HOSTALIAS-50"
+            ]
+          }
+        ],
+        "containers": [
+          {
+            "name": "job",
+            "image": "registry.example.test/team/job:1",
+            "imagePullPolicy": "IfNotPresent",
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "CANARY-ENV-VALUE-5"
+              },
+              {
+                "name": "API_KEY",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "name": "CANARY-SECRETKEYREF-NAME-5",
+                    "key": "CANARY-SECRETKEYREF-KEY-5"
+                  }
+                }
+              },
+              {
+                "name": "CFG",
+                "valueFrom": {
+                  "configMapKeyRef": {
+                    "name": "CANARY-CMKEYREF-NAME-5",
+                    "key": "k"
+                  }
+                }
+              }
+            ],
+            "envFrom": [
+              {
+                "secretRef": {
+                  "name": "CANARY-ENVFROM-SECRET-5"
+                }
+              },
+              {
+                "configMapRef": {
+                  "name": "CANARY-ENVFROM-CM-5"
+                }
+              }
+            ],
+            "command": [
+              "/bin/CANARY-COMMAND-5"
+            ],
+            "args": [
+              "--token=CANARY-ARGS-5",
+              "--serve"
+            ],
+            "workingDir": "/CANARY-WORKDIR-5",
+            "ports": [
+              {
+                "containerPort": 8080,
+                "name": "CANARY-PORTNAME-5"
+              }
+            ],
+            "volumeMounts": [
+              {
+                "name": "creds",
+                "mountPath": "/etc/CANARY-MOUNT-5"
+              }
+            ],
+            "livenessProbe": {
+              "httpGet": {
+                "path": "/healthz",
+                "port": 8080,
+                "httpHeaders": [
+                  {
+                    "name": "X-Auth",
+                    "value": "CANARY-PROBE-HEADER-5"
+                  }
+                ]
+              }
+            },
+            "resources": {
+              "requests": {
+                "cpu": "100m",
+                "memory": "64Mi"
+              },
+              "limits": {
+                "cpu": "1",
+                "memory": "CANARY-LIMIT-5"
+              }
+            },
+            "securityContext": {
+              "runAsNonRoot": true,
+              "readOnlyRootFilesystem": true,
+              "privileged": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "seLinuxOptions": {
+                "user": "CANARY-SELINUX-5"
+              }
+            },
+            "x-unknown-field": "CANARY-UNKNOWN-CONTAINER-5"
+          }
+        ],
+        "x-unknown-spec": [
+          "CANARY-UNKNOWN-SPEC-50"
+        ],
+        "nodeName": "node-w-1"
+      },
+      "status": {
+        "phase": "Succeeded",
+        "podIP": "CANARY-POD-IP-50",
+        "hostIP": "CANARY-HOST-IP-50",
+        "podIPs": [
+          {
+            "ip": "CANARY-POD-IPS-50"
+          }
+        ],
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True",
+            "message": "CANARY-CONDITION-50"
+          }
+        ],
+        "x-unknown-status": "CANARY-UNKNOWN-STATUS-50",
+        "containerStatuses": [
+          {
+            "name": "job",
+            "image": "registry.example.test/team/job:1",
+            "imageID": "registry.example.test/team/job@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "ready": true,
+            "restartCount": 0,
+            "containerID": "containerd://CANARY-CONTAINERID-50",
+            "state": {
+              "running": {
+                "startedAt": "2026-11-01T00:00:00Z"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "metadata": {
+        "name": "web-5f6d7c8b9-pend1",
+        "namespace": "inv-app",
+        "uid": "CANARY-POD-UID-60",
+        "labels": {
+          "app": "CANARY-LABEL-APP-60",
+          "tier": "CANARY-LABEL-TIER-60",
+          "pod-template-hash": "5f6d7c8b9"
+        },
+        "annotations": {
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\": \"v1\", \"kind\": \"Pod\", \"spec\": {\"containers\": [{\"name\": \"api\", \"env\": [{\"name\": \"DB\", \"value\": \"CANARY-LASTAPPLIED-60-ENV\"}], \"args\": [\"--key=CANARY-LASTAPPLIED-60-ARG\"]}]}}",
+          "example.com/note": "CANARY-ANNOTATION-60"
+        },
+        "managedFields": [
+          {
+            "manager": "CANARY-MANAGER-60",
+            "operation": "Update"
+          }
+        ],
+        "x-unknown-meta": {
+          "deep": {
+            "deeper": "CANARY-UNKNOWN-META-60"
+          }
+        },
+        "ownerReferences": [
+          {
+            "apiVersion": "apps/v1",
+            "kind": "ReplicaSet",
+            "name": "web-5f6d7c8b9",
+            "uid": "CANARY-OWNER-UID-60",
+            "controller": true,
+            "blockOwnerDeletion": true
+          }
+        ]
+      },
+      "spec": {
+        "serviceAccountName": "default",
+        "serviceAccount": "default",
+        "volumes": [
+          {
+            "name": "creds",
+            "secret": {
+              "secretName": "CANARY-VOLUME-SECRET-60"
+            }
+          },
+          {
+            "name": "cfg",
+            "configMap": {
+              "name": "CANARY-VOLUME-CM-60"
+            }
+          },
+          {
+            "name": "tok",
+            "projected": {
+              "sources": [
+                {
+                  "serviceAccountToken": {
+                    "audience": "CANARY-PROJECTED-AUD-60",
+                    "path": "token"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "host",
+            "hostPath": {
+              "path": "/CANARY-HOSTPATH-60"
+            }
+          }
+        ],
+        "imagePullSecrets": [
+          {
+            "name": "CANARY-PULLSECRET-60"
+          }
+        ],
+        "hostAliases": [
+          {
+            "ip": "10.0.0.1",
+            "hostnames": [
+              "CANARY-HOSTALIAS-60"
+            ]
+          }
+        ],
+        "containers": [
+          {
+            "name": "web",
+            "image": "ghcr.io/org/app:2",
+            "imagePullPolicy": "IfNotPresent",
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "CANARY-ENV-VALUE-6"
+              },
+              {
+                "name": "API_KEY",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "name": "CANARY-SECRETKEYREF-NAME-6",
+                    "key": "CANARY-SECRETKEYREF-KEY-6"
+                  }
+                }
+              },
+              {
+                "name": "CFG",
+                "valueFrom": {
+                  "configMapKeyRef": {
+                    "name": "CANARY-CMKEYREF-NAME-6",
+                    "key": "k"
+                  }
+                }
+              }
+            ],
+            "envFrom": [
+              {
+                "secretRef": {
+                  "name": "CANARY-ENVFROM-SECRET-6"
+                }
+              },
+              {
+                "configMapRef": {
+                  "name": "CANARY-ENVFROM-CM-6"
+                }
+              }
+            ],
+            "command": [
+              "/bin/CANARY-COMMAND-6"
+            ],
+            "args": [
+              "--token=CANARY-ARGS-6",
+              "--serve"
+            ],
+            "workingDir": "/CANARY-WORKDIR-6",
+            "ports": [
+              {
+                "containerPort": 8080,
+                "name": "CANARY-PORTNAME-6"
+              }
+            ],
+            "volumeMounts": [
+              {
+                "name": "creds",
+                "mountPath": "/etc/CANARY-MOUNT-6"
+              }
+            ],
+            "livenessProbe": {
+              "httpGet": {
+                "path": "/healthz",
+                "port": 8080,
+                "httpHeaders": [
+                  {
+                    "name": "X-Auth",
+                    "value": "CANARY-PROBE-HEADER-6"
+                  }
+                ]
+              }
+            },
+            "resources": {
+              "requests": {
+                "cpu": "100m",
+                "memory": "64Mi"
+              },
+              "limits": {
+                "cpu": "1",
+                "memory": "CANARY-LIMIT-6"
+              }
+            },
+            "securityContext": {
+              "runAsNonRoot": true,
+              "readOnlyRootFilesystem": true,
+              "privileged": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "seLinuxOptions": {
+                "user": "CANARY-SELINUX-6"
+              }
+            },
+            "x-unknown-field": "CANARY-UNKNOWN-CONTAINER-6"
+          }
+        ],
+        "x-unknown-spec": [
+          "CANARY-UNKNOWN-SPEC-60"
+        ]
+      },
+      "status": {
+        "phase": "Pending",
+        "podIP": "CANARY-POD-IP-60",
+        "hostIP": "CANARY-HOST-IP-60",
+        "podIPs": [
+          {
+            "ip": "CANARY-POD-IPS-60"
+          }
+        ],
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True",
+            "message": "CANARY-CONDITION-60"
+          }
+        ],
+        "x-unknown-status": "CANARY-UNKNOWN-STATUS-60"
+      }
+    },
+    {
+      "metadata": {
+        "name": "CANARY-DENIED-POD-1",
+        "namespace": "canary-denied-ns",
+        "uid": "CANARY-POD-UID-70",
+        "labels": {
+          "app": "CANARY-LABEL-APP-70",
+          "tier": "CANARY-LABEL-TIER-70"
+        },
+        "annotations": {
+          "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\": \"v1\", \"kind\": \"Pod\", \"spec\": {\"containers\": [{\"name\": \"api\", \"env\": [{\"name\": \"DB\", \"value\": \"CANARY-LASTAPPLIED-70-ENV\"}], \"args\": [\"--key=CANARY-LASTAPPLIED-70-ARG\"]}]}}",
+          "example.com/note": "CANARY-ANNOTATION-70"
+        },
+        "managedFields": [
+          {
+            "manager": "CANARY-MANAGER-70",
+            "operation": "Update"
+          }
+        ],
+        "x-unknown-meta": {
+          "deep": {
+            "deeper": "CANARY-UNKNOWN-META-70"
+          }
+        },
+        "ownerReferences": [
+          {
+            "apiVersion": "apps/v1",
+            "kind": "StatefulSet",
+            "name": "CANARY-DENIED-WORKLOAD",
+            "uid": "CANARY-OWNER-UID-70",
+            "controller": true,
+            "blockOwnerDeletion": true
+          }
+        ]
+      },
+      "spec": {
+        "serviceAccountName": "default",
+        "serviceAccount": "default",
+        "volumes": [
+          {
+            "name": "creds",
+            "secret": {
+              "secretName": "CANARY-VOLUME-SECRET-70"
+            }
+          },
+          {
+            "name": "cfg",
+            "configMap": {
+              "name": "CANARY-VOLUME-CM-70"
+            }
+          },
+          {
+            "name": "tok",
+            "projected": {
+              "sources": [
+                {
+                  "serviceAccountToken": {
+                    "audience": "CANARY-PROJECTED-AUD-70",
+                    "path": "token"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "host",
+            "hostPath": {
+              "path": "/CANARY-HOSTPATH-70"
+            }
+          }
+        ],
+        "imagePullSecrets": [
+          {
+            "name": "CANARY-PULLSECRET-70"
+          }
+        ],
+        "hostAliases": [
+          {
+            "ip": "10.0.0.1",
+            "hostnames": [
+              "CANARY-HOSTALIAS-70"
+            ]
+          }
+        ],
+        "containers": [
+          {
+            "name": "secretsvc",
+            "image": "registry.example.test/CANARY-DENIED-IMAGE:9",
+            "imagePullPolicy": "IfNotPresent",
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "CANARY-ENV-VALUE-7"
+              },
+              {
+                "name": "API_KEY",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "name": "CANARY-SECRETKEYREF-NAME-7",
+                    "key": "CANARY-SECRETKEYREF-KEY-7"
+                  }
+                }
+              },
+              {
+                "name": "CFG",
+                "valueFrom": {
+                  "configMapKeyRef": {
+                    "name": "CANARY-CMKEYREF-NAME-7",
+                    "key": "k"
+                  }
+                }
+              }
+            ],
+            "envFrom": [
+              {
+                "secretRef": {
+                  "name": "CANARY-ENVFROM-SECRET-7"
+                }
+              },
+              {
+                "configMapRef": {
+                  "name": "CANARY-ENVFROM-CM-7"
+                }
+              }
+            ],
+            "command": [
+              "/bin/CANARY-COMMAND-7"
+            ],
+            "args": [
+              "--token=CANARY-ARGS-7",
+              "--serve"
+            ],
+            "workingDir": "/CANARY-WORKDIR-7",
+            "ports": [
+              {
+                "containerPort": 8080,
+                "name": "CANARY-PORTNAME-7"
+              }
+            ],
+            "volumeMounts": [
+              {
+                "name": "creds",
+                "mountPath": "/etc/CANARY-MOUNT-7"
+              }
+            ],
+            "livenessProbe": {
+              "httpGet": {
+                "path": "/healthz",
+                "port": 8080,
+                "httpHeaders": [
+                  {
+                    "name": "X-Auth",
+                    "value": "CANARY-PROBE-HEADER-7"
+                  }
+                ]
+              }
+            },
+            "resources": {
+              "requests": {
+                "cpu": "100m",
+                "memory": "64Mi"
+              },
+              "limits": {
+                "cpu": "1",
+                "memory": "CANARY-LIMIT-7"
+              }
+            },
+            "securityContext": {
+              "runAsNonRoot": true,
+              "readOnlyRootFilesystem": true,
+              "privileged": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "seLinuxOptions": {
+                "user": "CANARY-SELINUX-7"
+              }
+            },
+            "x-unknown-field": "CANARY-UNKNOWN-CONTAINER-7"
+          }
+        ],
+        "x-unknown-spec": [
+          "CANARY-UNKNOWN-SPEC-70"
+        ],
+        "nodeName": "node-w-1"
+      },
+      "status": {
+        "phase": "Running",
+        "podIP": "CANARY-POD-IP-70",
+        "hostIP": "CANARY-HOST-IP-70",
+        "podIPs": [
+          {
+            "ip": "CANARY-POD-IPS-70"
+          }
+        ],
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True",
+            "message": "CANARY-CONDITION-70"
+          }
+        ],
+        "x-unknown-status": "CANARY-UNKNOWN-STATUS-70",
+        "containerStatuses": [
+          {
+            "name": "secretsvc",
+            "image": "registry.example.test/CANARY-DENIED-IMAGE:9",
+            "imageID": "registry.example.test/CANARY-DENIED-IMAGE@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "ready": true,
+            "restartCount": 0,
+            "containerID": "containerd://CANARY-CONTAINERID-70",
+            "state": {
+              "running": {
+                "startedAt": "2026-11-01T00:00:00Z"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

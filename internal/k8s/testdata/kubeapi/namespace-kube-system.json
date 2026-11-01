@@ -1,0 +1,23 @@
+{
+  "metadata": {
+    "name": "kube-system",
+    "uid": "11111111-2222-3333-4444-555555555555",
+    "labels": {
+      "kubernetes.io/metadata.name": "kube-system",
+      "team": "CANARY-NS-LABEL-2"
+    },
+    "annotations": {
+      "owner": "CANARY-NS-ANNOTATION-2"
+    }
+  },
+  "spec": {
+    "finalizers": [
+      "kubernetes"
+    ]
+  },
+  "status": {
+    "phase": "Active"
+  },
+  "kind": "Namespace",
+  "apiVersion": "v1"
+}

@@ -1,0 +1,171 @@
+{
+  "kind": "NodeList",
+  "apiVersion": "v1",
+  "metadata": {
+    "resourceVersion": "99"
+  },
+  "items": [
+    {
+      "metadata": {
+        "name": "node-cp-1",
+        "uid": "CANARY-NODE-UID-1",
+        "labels": {
+          "kubernetes.io/hostname": "node-cp-1",
+          "topology.kubernetes.io/zone": "CANARY-ZONE-1",
+          "beta.kubernetes.io/arch": "amd64",
+          "node-role.kubernetes.io/control-plane": "true"
+        },
+        "annotations": {
+          "k3s.io/node-args": "CANARY-NODE-ARGS-1",
+          "k3s.io/node-env": "{\"K3S_TOKEN\":\"CANARY-NODE-ENV-TOKEN\"}"
+        }
+      },
+      "spec": {
+        "podCIDR": "CANARY-PODCIDR-1",
+        "taints": [
+          {
+            "key": "CANARY-TAINT-1",
+            "effect": "NoSchedule"
+          }
+        ],
+        "providerID": "hetzner://12345678"
+      },
+      "status": {
+        "capacity": {
+          "cpu": "4",
+          "memory": "16Gi"
+        },
+        "allocatable": {
+          "cpu": "4",
+          "memory": "16Gi"
+        },
+        "conditions": [
+          {
+            "type": "MemoryPressure",
+            "status": "False"
+          },
+          {
+            "type": "Ready",
+            "status": "True",
+            "message": "CANARY-NODE-COND-1"
+          }
+        ],
+        "addresses": [
+          {
+            "type": "Hostname",
+            "address": "node-cp-1"
+          },
+          {
+            "type": "InternalIP",
+            "address": "10.0.0.2"
+          },
+          {
+            "type": "InternalIP",
+            "address": "10.99.99.99"
+          }
+        ],
+        "nodeInfo": {
+          "machineID": "CANARY-MACHINE-ID-1",
+          "systemUUID": "CANARY-SYSTEM-UUID-1",
+          "bootID": "CANARY-BOOT-ID-1",
+          "kernelVersion": "6.12.48+deb13-amd64",
+          "osImage": "Debian GNU/Linux 13 (trixie)",
+          "containerRuntimeVersion": "containerd://1.7.20-k3s1",
+          "kubeletVersion": "v1.30.4+k3s1",
+          "kubeProxyVersion": "v1.30.4+k3s1",
+          "operatingSystem": "linux",
+          "architecture": "amd64"
+        },
+        "images": [
+          {
+            "names": [
+              "registry.example.test/CANARY-NODE-IMAGE-1:1"
+            ],
+            "sizeBytes": 1
+          }
+        ],
+        "x-unknown-status": "CANARY-UNKNOWN-NODE-1"
+      }
+    },
+    {
+      "metadata": {
+        "name": "node-w-1",
+        "uid": "CANARY-NODE-UID-2",
+        "labels": {
+          "kubernetes.io/hostname": "node-w-1",
+          "topology.kubernetes.io/zone": "CANARY-ZONE-2",
+          "beta.kubernetes.io/arch": "amd64"
+        },
+        "annotations": {
+          "k3s.io/node-args": "CANARY-NODE-ARGS-2",
+          "k3s.io/node-env": "{\"K3S_TOKEN\":\"CANARY-NODE-ENV-TOKEN\"}"
+        }
+      },
+      "spec": {
+        "podCIDR": "CANARY-PODCIDR-2",
+        "taints": [
+          {
+            "key": "CANARY-TAINT-2",
+            "effect": "NoSchedule"
+          }
+        ]
+      },
+      "status": {
+        "capacity": {
+          "cpu": "4",
+          "memory": "16Gi"
+        },
+        "allocatable": {
+          "cpu": "4",
+          "memory": "16Gi"
+        },
+        "conditions": [
+          {
+            "type": "MemoryPressure",
+            "status": "False"
+          },
+          {
+            "type": "Ready",
+            "status": "True",
+            "message": "CANARY-NODE-COND-2"
+          }
+        ],
+        "addresses": [
+          {
+            "type": "Hostname",
+            "address": "node-w-1"
+          },
+          {
+            "type": "InternalIP",
+            "address": "10.0.0.3"
+          },
+          {
+            "type": "InternalIP",
+            "address": "10.99.99.99"
+          }
+        ],
+        "nodeInfo": {
+          "machineID": "CANARY-MACHINE-ID-2",
+          "systemUUID": "CANARY-SYSTEM-UUID-2",
+          "bootID": "CANARY-BOOT-ID-2",
+          "kernelVersion": "6.12.48+deb13-amd64",
+          "osImage": "Debian GNU/Linux 13 (trixie)",
+          "containerRuntimeVersion": "containerd://1.7.20-k3s1",
+          "kubeletVersion": "v1.30.4+k3s1",
+          "kubeProxyVersion": "v1.30.4+k3s1",
+          "operatingSystem": "linux",
+          "architecture": "amd64"
+        },
+        "images": [
+          {
+            "names": [
+              "registry.example.test/CANARY-NODE-IMAGE-2:1"
+            ],
+            "sizeBytes": 1
+          }
+        ],
+        "x-unknown-status": "CANARY-UNKNOWN-NODE-2"
+      }
+    }
+  ]
+}

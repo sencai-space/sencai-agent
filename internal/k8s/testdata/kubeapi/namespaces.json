@@ -1,0 +1,120 @@
+{
+  "kind": "NamespaceList",
+  "apiVersion": "v1",
+  "metadata": {
+    "resourceVersion": "5"
+  },
+  "items": [
+    {
+      "metadata": {
+        "name": "default",
+        "uid": "CANARY-NS-UID-1",
+        "labels": {
+          "kubernetes.io/metadata.name": "default",
+          "team": "CANARY-NS-LABEL-1"
+        },
+        "annotations": {
+          "owner": "CANARY-NS-ANNOTATION-1"
+        }
+      },
+      "spec": {
+        "finalizers": [
+          "kubernetes"
+        ]
+      },
+      "status": {
+        "phase": "Active"
+      }
+    },
+    {
+      "metadata": {
+        "name": "kube-system",
+        "uid": "CANARY-NS-UID-2",
+        "labels": {
+          "kubernetes.io/metadata.name": "kube-system",
+          "team": "CANARY-NS-LABEL-2"
+        },
+        "annotations": {
+          "owner": "CANARY-NS-ANNOTATION-2"
+        }
+      },
+      "spec": {
+        "finalizers": [
+          "kubernetes"
+        ]
+      },
+      "status": {
+        "phase": "Active"
+      }
+    },
+    {
+      "metadata": {
+        "name": "inv-app",
+        "uid": "CANARY-NS-UID-3",
+        "labels": {
+          "kubernetes.io/metadata.name": "inv-app",
+          "team": "CANARY-NS-LABEL-3",
+          "pod-security.kubernetes.io/enforce": "baseline",
+          "pod-security.kubernetes.io/audit": "restricted",
+          "pod-security.kubernetes.io/warn": "restricted",
+          "pod-security.kubernetes.io/enforce-version": "CANARY-PSA-VERSION"
+        },
+        "annotations": {
+          "owner": "CANARY-NS-ANNOTATION-3"
+        }
+      },
+      "spec": {
+        "finalizers": [
+          "kubernetes"
+        ]
+      },
+      "status": {
+        "phase": "Active"
+      }
+    },
+    {
+      "metadata": {
+        "name": "inv-bad-psa",
+        "uid": "CANARY-NS-UID-4",
+        "labels": {
+          "kubernetes.io/metadata.name": "inv-bad-psa",
+          "team": "CANARY-NS-LABEL-4",
+          "pod-security.kubernetes.io/enforce": "CANARY-PSA-BOGUS"
+        },
+        "annotations": {
+          "owner": "CANARY-NS-ANNOTATION-4"
+        }
+      },
+      "spec": {
+        "finalizers": [
+          "kubernetes"
+        ]
+      },
+      "status": {
+        "phase": "Active"
+      }
+    },
+    {
+      "metadata": {
+        "name": "canary-denied-ns",
+        "uid": "CANARY-NS-UID-5",
+        "labels": {
+          "kubernetes.io/metadata.name": "canary-denied-ns",
+          "team": "CANARY-NS-LABEL-5",
+          "pod-security.kubernetes.io/enforce": "privileged"
+        },
+        "annotations": {
+          "owner": "CANARY-NS-ANNOTATION-5"
+        }
+      },
+      "spec": {
+        "finalizers": [
+          "kubernetes"
+        ]
+      },
+      "status": {
+        "phase": "Active"
+      }
+    }
+  ]
+}
