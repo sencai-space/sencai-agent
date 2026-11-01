@@ -86,4 +86,14 @@
 // capability report — enabled, namespaces, RBAC verified by
 // SelfSubjectAccessReview (capability.go) — so the platform knows what this
 // agent will actually do.
+//
+// # Cluster inventory (inventory*.go)
+//
+// Opt-in (SENCAI_INVENTORY_ENABLED, inventory_config.go). The agent lists nodes, namespaces, running pods (aggregated to
+// workloads and their container images), network policies, ingresses and optionally RBAC bindings and Argo CD
+// Applications, projects every object down to an allowlist (inventory_project.go: the API's JSON is decoded into structs
+// that have no field for env, args, volumes, annotations or secret references), and uploads the result on its own
+// endpoint and cadence, separate from the heartbeat, as a begin / chunk / commit snapshot (inventory_wire.go,
+// inventory_chunk.go, inventory_client.go). The runner (inventory.go) has its own goroutine and never touches Health;
+// the heartbeat carries only a capability report. With the feature off there is no goroutine and no request.
 package k8s

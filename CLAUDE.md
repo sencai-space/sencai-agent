@@ -109,6 +109,7 @@ cmd/k8sagent/main.go          # entrypoint — separate binary, see section belo
 internal/k8s/                 # config, register/heartbeat HTTP client, client-go collector, Run loop,
                               # command channel (commands.go) and Secret Injection
                               # (secretinject.go, material.go, seal.go, secretmeta.go, capability.go)
+                              # and the opt-in cluster inventory (inventory*.go, see "Cluster inventory" below)
 Dockerfile.k8sagent           # multi-stage → scratch — cmd/k8sagent binary (sencai-k8s-agent image)
 ```
 
@@ -581,6 +582,94 @@ the Kubernetes API's own RBAC are the gates.
 namespace): a Role with `get, create, update, delete` on `secrets`. Never a
 ClusterRole, never `patch/list/watch`. SelfSubjectAccessReview needs no
 grant.
+
+### Cluster inventory (`internal/k8s/inventory*.go`; VM-301, off by default)
+
+Contract: "cluster inventory" (M3). With `SENCAI_INVENTORY_ENABLED=true` the in-cluster agent lists nodes,
+namespaces, network policies, running pods (aggregated to workloads with their container images), ingresses and
+optionally RBAC bindings and Argo CD Applications, **projects them down to an allowlist**, and uploads the result on its
+own endpoint and cadence. With the feature off there is no goroutine and no request, and the heartbeat's `inventory`
+report says `enabled:false`.
+
+```text
+SENCAI_INVENTORY_ENABLED         "true"|"false" (default false)
+SENCAI_INVENTORY_INTERVAL        seconds 60..86400 (default 900)
+SENCAI_INVENTORY_SECTIONS        comma list of nodes,namespaces,networkPolicies,workloads,ingresses,rbac,argo
+                                 (default: the first five; unset = default, set but empty = config error)
+SENCAI_INVENTORY_NAMESPACES_ALLOW / _DENY   comma lists, <= 50 each; an entry is an exact DNS-1123 label or a prefix
+                                 of [a-z0-9-] + one final `*`; deny wins; repeats are ignored
+SENCAI_INVENTORY_DRY_RUN         off (default) | summary | print: log what would be sent, send nothing
+```
+
+A bad value never crashes the agent: inventory stays off and the reason travels in the heartbeat's
+`inventory.configError` (`parseInventoryConfig`, same discipline as Secret Injection).
+
+**The security boundary is the projection, not RBAC** (`inventory_project.go`). A LIST of pods returns full Pod objects
+(env values, args, volumes, secret references, annotations, and with `kubectl apply` the whole applied manifest in
+`last-applied-configuration`). The API's JSON is decoded into structs that have **no field** for any of that, so it is never
+decoded, retained, serialised or logged. `labelSubset` keeps only the keys of the package-level `closedLabelKeys`
+(6 keys), `presenceSet` records only whether `cpu`/`memory` requests exist, `countOnly` records an array's length.
+`spec.nodeName` is read only to look up the node's platform and never stored. Nothing in the inventory path may import
+`k8s.io/api/*` or the typed clientset (`TestInventoryFilesDoNotImportCoreV1`); `inventory*.go` never mentions
+`Health` (`TestInventoryFilesDoNotTouchHealth`, decision D-26: a failing inventory must not restart a healthy heartbeat
+loop). Adding a field to a projection struct, the closed label set or a wire type is a reviewed change to what leaves the
+customer's cluster: `TestProjectionStructsHaveNoForbiddenFields`, `TestLabelSubsetKeepsOnlyAllowedKeys` and
+`TestWireFieldNamesGolden` (`testdata/inventory-wire-fields.golden.txt`, regenerate with `-update-wire-golden` and read the diff)
+are the tripwires, and `TestProjectionNeverLeaks` / `TestProjectionIgnoresInjectedKeys` run the **real** pipeline (a real
+client-go REST client against an httptest API server, the real runner, a capturing backend) over `testdata/kubeapi/*.json`,
+where every secret-shaped value is a `CANARY-` string and the test reads the canary list from the fixtures themselves. As
+with `secretmeta.go`, the honest limit: response pages pass through process memory in a buffer; the guarantee is about
+what is decoded, retained, serialised and logged, not about which bytes the process ever held.
+
+**Reads** go through `kubeReader` (`inventory_kube.go`): `Discovery().RESTClient()` + `Stream` with an explicit
+`Accept: application/json` (verified on client-go v0.31.14 against an httptest API server, `TestRESTReaderSendsJSONAcceptAndQuery`;
+not against a real API server), own pager with `limit`/`continue` and **no** `resourceVersion` (`resourceVersion=0` would
+ignore `limit`), pod pages of 250, each page read through `io.LimitReader` and capped at 32 MiB, 30 s per page, 5 min per
+cycle. **Collectors must use `listAll`, not `ListPages`**: a 410 Gone restarts the list from the beginning at most twice (the
+collector's `reset` func discards what the abandoned pass accumulated), then the section is `error`/`gone_exhausted`. A
+failed list sends **no** records of that section; a missing permission is `forbidden:<resource>`, never "clean". Pods are
+listed per allowed namespace when the allow list is all exact names (denied pods never enter memory), otherwise cluster-wide
+with `metadata.namespace!=x` selectors for exact deny entries; the client-side filter **always** runs as well.
+
+**Wire** (`inventory_wire.go`, `inventory_chunk.go`): `POST /api/v1/k8s-agents/{id}/inventory` with phases `begin`
+(`contentHash`, `snapshotId`, per-section status and counts, `namespaceFilter.hash`, `cluster.uid`), size-capped `chunk`s
+(700 KiB, <= 200, a record is never split) and `commit`. All limits of design §4.6.4 are enforced in one place,
+`sectionResult.applyLimits`, for every collector: an invalid record (too long, control characters) is **omitted, never
+shortened**, an over-limit section keeps its sorted prefix, and either makes the section `partial` (the backend does not
+sweep a partial section, so a dropped record can never look like a fixed one). `contentHash` (§4.6.3) leaves out every
+`pods` member, so a replica count flapping does not make an unchanged cluster look changed; `TestContentHashMatchesGolden`
+reproduces the golden's hash from its records. The two shared fixtures `testdata/cluster-inventory-v1.golden.json` and
+`testdata/image-ref-vectors.json` must stay **byte-identical** to the copies in `sencai-backend` (their sha256 is pinned in
+`TestGoldenFixturesArePinned`).
+
+**Runner** (`inventory.go`): own goroutine and ticker (interval +-10 %, first run 30..90 s after the credentials appear),
+credentials from the `credentialHolder` that `Run` fills after every registration, re-registration or reuse of a persisted
+identity, read again for **every request** (a rotated token is used at once; a 404 from the backend never makes the runner
+re-register, only the heartbeat decides that). Reactions to answers (§4.7, `react`): 404 from sencai-backend = token
+suspect (retry in 60 s, doubling to the interval); an answer that is not sencai-backend's, 404/405 or a 2xx web page =
+transient (2 s doubling to 60 s, the fifth in a row sleeps 30 min and logs once); 501 `inventory_disabled` and 400
+`unsupported_protocol` sleep 60 min; 429 honours `Retry-After` (cap 15 min); 409 aborts to the next tick; 503
+`schema_unavailable` sleeps 10 min; 413/422/other 4xx back off up to the interval; 5xx/network/timeout are retried three
+times (1, 3, 9 s +-25 %) and then the cycle is aborted. There is no disk spool: the next cycle sends fresh state. A panic is
+contained per collector and per cycle and logged **without** its value.
+
+**Heartbeat capability report**: every heartbeat carries `"inventory": {protocol, enabled, intervalSeconds, sections,
+namespaceFilter{mode,allowCount,denyCount}, dryRun, configError, last{result,at,durationMs,records,bytes,chunks,error}}`
+(`InventoryReport`; the filter's names and hash are never reported). `last.error` is a short code, e.g. `backend_503`,
+`timeout`, or `workloads:forbidden:pods` when a cycle was sent but a section was not complete. `BackendClient.Heartbeat`
+gained one parameter for it; an older backend decodes the heartbeat leniently and ignores the member.
+
+**Interim state (until VM-302/VM-303 land):** the netpol/ingress/rbac/argo collectors are **stubs** (`inventory_*_stub.go`,
+status `disabled`). Their sections are listed `enabled` in the heartbeat report when configured but sent as `disabled`. The
+real owner deletes the stub in the same commit that adds the real collector; if both files exist the package does not
+compile, which is the signal. The chart/manifest side (RBAC, values) is VM-302 in `k8s-agent`; without the extra
+ClusterRole the new sections would answer `forbidden`, which is correct and visible.
+
+Tests: `inventory_wire_test.go` (golden round trip, hash, limits, field-name golden), `inventory_image_test.go` (shared
+vectors), `inventory_config_test.go`, `inventory_project_test.go`, `inventory_collect_test.go` (derivations, merge rules,
+filters, platform), `inventory_kube_test.go` (pager against a real client-go REST client), `inventory_chunk_test.go`,
+`inventory_runner_test.go` (every reaction row), `inventory_leak_test.go`, `inventory_run_test.go` (heartbeat report and a
+whole `Run`), `inventory_scale_test.go` (10 000 pods; skipped with `-short`).
 
 ### Testing
 
