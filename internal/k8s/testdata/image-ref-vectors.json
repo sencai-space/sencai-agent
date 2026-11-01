@@ -1,0 +1,243 @@
+{
+  "version": 1,
+  "vectors": [
+    {
+      "name": "containerd-tag",
+      "image": "nginx:1.27",
+      "imageId": "docker.io/library/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+        "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "digestKind": "repo_digest",
+        "registry": "docker.io",
+        "repository": "library/nginx",
+        "tag": "1.27",
+        "pinned": false,
+        "parseOk": true
+      }
+    },
+    {
+      "name": "docker-pullable-no-tag",
+      "image": "nginx",
+      "imageId": "docker-pullable://nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+        "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "digestKind": "repo_digest",
+        "registry": "docker.io",
+        "repository": "library/nginx",
+        "tag": "",
+        "pinned": false,
+        "parseOk": true
+      }
+    },
+    {
+      "name": "tag-and-digest",
+      "image": "registry.example.test/team/api:1.4.2@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "imageId": "registry.example.test/team/api@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "want": {
+        "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "digestKind": "repo_digest",
+        "registry": "registry.example.test",
+        "repository": "team/api",
+        "tag": "1.4.2",
+        "pinned": true,
+        "parseOk": true
+      }
+    },
+    {
+      "name": "config-id-only",
+      "image": "busybox:latest",
+      "imageId": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "want": {
+        "digest": "",
+        "digestKind": "config_id",
+        "registry": "docker.io",
+        "repository": "library/busybox",
+        "tag": "latest",
+        "pinned": false,
+        "parseOk": true
+      }
+    },
+    {
+      "name": "config-id-docker-scheme",
+      "image": "busybox:latest",
+      "imageId": "docker://sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "want": {
+        "digest": "",
+        "digestKind": "config_id",
+        "registry": "docker.io",
+        "repository": "library/busybox",
+        "tag": "latest",
+        "pinned": false,
+        "parseOk": true
+      }
+    },
+    {
+      "name": "pending-no-image-id",
+      "image": "ghcr.io/org/app",
+      "imageId": "",
+      "want": {
+        "digest": "",
+        "digestKind": "none",
+        "registry": "ghcr.io",
+        "repository": "org/app",
+        "tag": "",
+        "pinned": false,
+        "parseOk": true
+      }
+    },
+    {
+      "name": "pending-pinned-in-spec",
+      "image": "ghcr.io/org/app@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "imageId": "",
+      "want": {
+        "digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "digestKind": "spec_pinned",
+        "registry": "ghcr.io",
+        "repository": "org/app",
+        "tag": "",
+        "pinned": true,
+        "parseOk": true
+      }
+    },
+    {
+      "name": "localhost-registry",
+      "image": "localhost:5000/foo/bar:dev",
+      "imageId": "localhost:5000/foo/bar@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "want": {
+        "digest": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "digestKind": "repo_digest",
+        "registry": "localhost:5000",
+        "repository": "foo/bar",
+        "tag": "dev",
+        "pinned": false,
+        "parseOk": true
+      }
+    },
+    {
+      "name": "hub-alias-host",
+      "image": "INDEX.DOCKER.IO/bitnami/redis:7.2",
+      "imageId": "docker.io/bitnami/redis@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "want": {
+        "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "digestKind": "repo_digest",
+        "registry": "docker.io",
+        "repository": "bitnami/redis",
+        "tag": "7.2",
+        "pinned": false,
+        "parseOk": true
+      }
+    },
+    {
+      "name": "gitlab-registry",
+      "image": "registry.gitlab.livesystems.cz/ls/openplatform/core:2.3.1",
+      "imageId": "registry.gitlab.livesystems.cz/ls/openplatform/core@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "want": {
+        "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "digestKind": "repo_digest",
+        "registry": "registry.gitlab.livesystems.cz",
+        "repository": "ls/openplatform/core",
+        "tag": "2.3.1",
+        "pinned": false,
+        "parseOk": true
+      }
+    },
+    {
+      "name": "unparseable-image",
+      "image": "Bad Image Ref",
+      "imageId": "",
+      "want": {
+        "digest": "",
+        "digestKind": "none",
+        "registry": "",
+        "repository": "",
+        "tag": "",
+        "pinned": false,
+        "parseOk": false
+      }
+    },
+    {
+      "name": "short-digest",
+      "image": "nginx@sha256:short",
+      "imageId": "",
+      "want": {
+        "digest": "",
+        "digestKind": "none",
+        "registry": "",
+        "repository": "",
+        "tag": "",
+        "pinned": false,
+        "parseOk": false
+      }
+    },
+    {
+      "name": "quay",
+      "image": "quay.io/prometheus/prometheus:v2.53.0",
+      "imageId": "quay.io/prometheus/prometheus@sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "want": {
+        "digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+        "digestKind": "repo_digest",
+        "registry": "quay.io",
+        "repository": "prometheus/prometheus",
+        "tag": "v2.53.0",
+        "pinned": false,
+        "parseOk": true
+      }
+    },
+    {
+      "name": "spec-index-vs-running-platform-digest",
+      "image": "ghcr.io/org/multi@sha256:4444444444444444444444444444444444444444444444444444444444444444",
+      "imageId": "ghcr.io/org/multi@sha256:5555555555555555555555555555555555555555555555555555555555555555",
+      "want": {
+        "digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+        "digestKind": "repo_digest",
+        "registry": "ghcr.io",
+        "repository": "org/multi",
+        "tag": "",
+        "pinned": true,
+        "parseOk": true
+      }
+    },
+    {
+      "name": "registry-with-port",
+      "image": "my-registry:5000/app:1",
+      "imageId": "my-registry:5000/app@sha256:6666666666666666666666666666666666666666666666666666666666666666",
+      "want": {
+        "digest": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+        "digestKind": "repo_digest",
+        "registry": "my-registry:5000",
+        "repository": "app",
+        "tag": "1",
+        "pinned": false,
+        "parseOk": true
+      }
+    },
+    {
+      "name": "unknown-image-id-scheme",
+      "image": "nginx:1.27",
+      "imageId": "containerd://something",
+      "want": {
+        "digest": "",
+        "digestKind": "none",
+        "registry": "docker.io",
+        "repository": "library/nginx",
+        "tag": "1.27",
+        "pinned": false,
+        "parseOk": true
+      }
+    },
+    {
+      "name": "uppercase-repository",
+      "image": "ghcr.io/Org/App:1",
+      "imageId": "",
+      "want": {
+        "digest": "",
+        "digestKind": "none",
+        "registry": "",
+        "repository": "",
+        "tag": "",
+        "pinned": false,
+        "parseOk": false
+      }
+    }
+  ]
+}

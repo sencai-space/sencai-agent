@@ -1,0 +1,18 @@
+wireAgent: version
+wireArgo: namespace name project sync health revision,omitempty targetRevision,omitempty repo,omitempty path,omitempty destNamespace,omitempty autoSync
+wireBegin: protocol phase snapshotId collectedAt cluster agent namespaceFilter sections chunks contentHash
+wireChunk: protocol phase snapshotId index nodes,omitempty namespaces,omitempty networkPolicies,omitempty workloads,omitempty ingresses,omitempty rbac,omitempty argo,omitempty
+wireCluster: uid,omitempty kubernetesVersion,omitempty
+wireCommit: protocol phase snapshotId
+wireContainer: name init image imageId,omitempty pullPolicy digest,omitempty digestKind platform,omitempty privileged runAsNonRoot,omitempty readOnlyRootFs,omitempty capabilitiesAdd,omitempty requestsSet pods
+wireIngress: namespace name class,omitempty hosts tls
+wireIngressTLS: hosts secretName,omitempty
+wireNamespace: name psaEnforce,omitempty psaAudit,omitempty psaWarn,omitempty
+wireNamespaceFilter: mode allowCount denyCount hash
+wireNetworkPolicy: namespace policies defaultDenyIngress defaultDenyEgress
+wireNode: name osImage kernelVersion kubeletVersion containerRuntime architecture controlPlane ready,omitempty unschedulable providerId,omitempty internalIp,omitempty
+wireRBAC: scope namespace,omitempty name roleKind roleName roleRisks subjects subjectsTruncated
+wireSectionState: status records containers,omitempty reason,omitempty
+wireSections: nodes namespaces networkPolicies workloads ingresses rbac argo
+wireSubject: kind namespace,omitempty name
+wireWorkload: namespace kind name controllerInferred pods hostNetwork hostPid serviceAccount automountToken,omitempty containers

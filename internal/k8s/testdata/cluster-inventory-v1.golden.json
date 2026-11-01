@@ -1,0 +1,341 @@
+{
+  "begin": {
+    "protocol": 1,
+    "phase": "begin",
+    "snapshotId": "0f8e7d6c5b4a39281706f5e4d3c2b1a0",
+    "collectedAt": "2026-11-01T10:00:00Z",
+    "cluster": {
+      "uid": "11111111-2222-3333-4444-555555555555",
+      "kubernetesVersion": "v1.30.4+k3s1"
+    },
+    "agent": {
+      "version": "0.2.0"
+    },
+    "namespaceFilter": {
+      "mode": "deny",
+      "allowCount": 0,
+      "denyCount": 1,
+      "hash": "0ea56181e1ed3d703b257972f6ca5fcb9e6ccc64f257e95dc188bdddf09557a4"
+    },
+    "sections": {
+      "nodes": {
+        "status": "ok",
+        "records": 2
+      },
+      "namespaces": {
+        "status": "ok",
+        "records": 4
+      },
+      "networkPolicies": {
+        "status": "ok",
+        "records": 4
+      },
+      "workloads": {
+        "status": "ok",
+        "records": 4,
+        "containers": 5
+      },
+      "ingresses": {
+        "status": "ok",
+        "records": 1
+      },
+      "rbac": {
+        "status": "ok",
+        "records": 2
+      },
+      "argo": {
+        "status": "ok",
+        "records": 1
+      }
+    },
+    "chunks": 2,
+    "contentHash": "3a9b039945dede82a34a6d8f4326153ff4b8805b33d147efd06663c2ec1cf968"
+  },
+  "chunks": [
+    {
+      "protocol": 1,
+      "phase": "chunk",
+      "snapshotId": "0f8e7d6c5b4a39281706f5e4d3c2b1a0",
+      "index": 0,
+      "nodes": [
+        {
+          "name": "node-cp-1",
+          "osImage": "Debian GNU/Linux 13 (trixie)",
+          "kernelVersion": "6.12.48+deb13-amd64",
+          "kubeletVersion": "v1.30.4+k3s1",
+          "containerRuntime": "containerd://1.7.20-k3s1",
+          "architecture": "amd64",
+          "controlPlane": true,
+          "ready": true,
+          "unschedulable": false,
+          "providerId": "hetzner://12345678",
+          "internalIp": "10.0.0.2"
+        },
+        {
+          "name": "node-w-1",
+          "osImage": "Debian GNU/Linux 13 (trixie)",
+          "kernelVersion": "6.12.48+deb13-amd64",
+          "kubeletVersion": "v1.30.4+k3s1",
+          "containerRuntime": "containerd://1.7.20-k3s1",
+          "architecture": "amd64",
+          "controlPlane": false,
+          "ready": true,
+          "unschedulable": false,
+          "internalIp": "10.0.0.3"
+        }
+      ],
+      "namespaces": [
+        {
+          "name": "argocd"
+        },
+        {
+          "name": "default"
+        },
+        {
+          "name": "inv-app",
+          "psaEnforce": "baseline",
+          "psaWarn": "restricted"
+        },
+        {
+          "name": "kube-system"
+        }
+      ],
+      "networkPolicies": [
+        {
+          "namespace": "argocd",
+          "policies": 0,
+          "defaultDenyIngress": false,
+          "defaultDenyEgress": false
+        },
+        {
+          "namespace": "default",
+          "policies": 0,
+          "defaultDenyIngress": false,
+          "defaultDenyEgress": false
+        },
+        {
+          "namespace": "inv-app",
+          "policies": 2,
+          "defaultDenyIngress": true,
+          "defaultDenyEgress": false
+        },
+        {
+          "namespace": "kube-system",
+          "policies": 0,
+          "defaultDenyIngress": false,
+          "defaultDenyEgress": false
+        }
+      ],
+      "workloads": [
+        {
+          "namespace": "inv-app",
+          "kind": "Deployment",
+          "name": "api",
+          "controllerInferred": true,
+          "pods": 2,
+          "hostNetwork": false,
+          "hostPid": false,
+          "serviceAccount": "api",
+          "automountToken": false,
+          "containers": [
+            {
+              "name": "api",
+              "init": false,
+              "image": "registry.example.test/team/api:1.4.2@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "imageId": "registry.example.test/team/api@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "pullPolicy": "IfNotPresent",
+              "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "digestKind": "repo_digest",
+              "platform": "linux/amd64",
+              "privileged": false,
+              "runAsNonRoot": true,
+              "readOnlyRootFs": true,
+              "requestsSet": true,
+              "pods": 2
+            },
+            {
+              "name": "migrate",
+              "init": true,
+              "image": "registry.example.test/team/api-migrate:1.4.2",
+              "imageId": "registry.example.test/team/api-migrate@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "pullPolicy": "IfNotPresent",
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "digestKind": "repo_digest",
+              "platform": "linux/amd64",
+              "privileged": false,
+              "runAsNonRoot": true,
+              "readOnlyRootFs": true,
+              "requestsSet": true,
+              "pods": 2
+            }
+          ]
+        },
+        {
+          "namespace": "inv-app",
+          "kind": "Pod",
+          "name": "debug-shell",
+          "controllerInferred": false,
+          "pods": 1,
+          "hostNetwork": true,
+          "hostPid": true,
+          "serviceAccount": "default",
+          "containers": [
+            {
+              "name": "shell",
+              "init": false,
+              "image": "busybox:latest",
+              "imageId": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "pullPolicy": "Always",
+              "digestKind": "config_id",
+              "platform": "linux/amd64",
+              "privileged": true,
+              "requestsSet": false,
+              "pods": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "protocol": 1,
+      "phase": "chunk",
+      "snapshotId": "0f8e7d6c5b4a39281706f5e4d3c2b1a0",
+      "index": 1,
+      "workloads": [
+        {
+          "namespace": "inv-app",
+          "kind": "StatefulSet",
+          "name": "db",
+          "controllerInferred": false,
+          "pods": 1,
+          "hostNetwork": false,
+          "hostPid": false,
+          "serviceAccount": "db",
+          "automountToken": false,
+          "containers": [
+            {
+              "name": "postgres",
+              "init": false,
+              "image": "postgres:16.4",
+              "pullPolicy": "IfNotPresent",
+              "digestKind": "none",
+              "privileged": false,
+              "runAsNonRoot": true,
+              "readOnlyRootFs": false,
+              "requestsSet": true,
+              "pods": 1
+            }
+          ]
+        },
+        {
+          "namespace": "kube-system",
+          "kind": "DaemonSet",
+          "name": "svclb-traefik",
+          "controllerInferred": false,
+          "pods": 2,
+          "hostNetwork": false,
+          "hostPid": false,
+          "serviceAccount": "svclb",
+          "containers": [
+            {
+              "name": "lb-tcp-80",
+              "init": false,
+              "image": "rancher/klipper-lb:v0.4.9",
+              "imageId": "docker.io/rancher/klipper-lb@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "pullPolicy": "IfNotPresent",
+              "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "digestKind": "repo_digest",
+              "platform": "linux/amd64",
+              "privileged": false,
+              "capabilitiesAdd": [
+                "NET_ADMIN"
+              ],
+              "requestsSet": false,
+              "pods": 2
+            }
+          ]
+        }
+      ],
+      "ingresses": [
+        {
+          "namespace": "inv-app",
+          "name": "api",
+          "class": "traefik",
+          "hosts": [
+            "api.example.test",
+            "www.example.test"
+          ],
+          "tls": [
+            {
+              "hosts": [
+                "api.example.test"
+              ],
+              "secretName": "api-tls"
+            }
+          ]
+        }
+      ],
+      "rbac": [
+        {
+          "scope": "cluster",
+          "name": "ops-admins",
+          "roleKind": "ClusterRole",
+          "roleName": "cluster-admin",
+          "roleRisks": [
+            "cluster_admin"
+          ],
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "namespace": "inv-app",
+              "name": "deployer"
+            },
+            {
+              "kind": "User",
+              "name": "ops@example.test"
+            }
+          ],
+          "subjectsTruncated": false
+        },
+        {
+          "scope": "namespace",
+          "namespace": "inv-app",
+          "name": "api-secrets-reader",
+          "roleKind": "Role",
+          "roleName": "secret-reader",
+          "roleRisks": [
+            "secrets_read"
+          ],
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "namespace": "inv-app",
+              "name": "api"
+            }
+          ],
+          "subjectsTruncated": false
+        }
+      ],
+      "argo": [
+        {
+          "namespace": "argocd",
+          "name": "inv-app",
+          "project": "default",
+          "sync": "OutOfSync",
+          "health": "Healthy",
+          "revision": "0123456789abcdef0123456789abcdef01234567",
+          "targetRevision": "main",
+          "repo": "git.example.test/team/deploy",
+          "path": "envs/prod",
+          "destNamespace": "inv-app",
+          "autoSync": true
+        }
+      ]
+    }
+  ],
+  "commit": {
+    "protocol": 1,
+    "phase": "commit",
+    "snapshotId": "0f8e7d6c5b4a39281706f5e4d3c2b1a0"
+  }
+}

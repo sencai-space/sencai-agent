@@ -78,6 +78,9 @@ type Config struct {
 	// value here is NEVER a LoadConfig error — see
 	// parseSecretInjectionConfig for why.
 	SecretInjection SecretInjectionConfig
+	// Inventory is the opt-in for the cluster inventory (SENCAI_INVENTORY_*, inventory_config.go). Like SecretInjection,
+	// a bad value is NEVER a LoadConfig error: the feature stays off and the reason is reported on the heartbeat.
+	Inventory InventoryConfig
 }
 
 // SecretInjectionConfig is the parsed Secret Injection opt-in.
@@ -306,6 +309,7 @@ func LoadConfig() (*Config, error) {
 			os.Getenv("SENCAI_SECRET_INJECTION_NAMESPACES"),
 			namespaceOrDefault(namespace),
 		),
+		Inventory: parseInventoryConfig(os.LookupEnv),
 	}, nil
 }
 
