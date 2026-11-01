@@ -492,3 +492,23 @@ func (h halfReader) ListPages(_ context.Context, _ string, _ url.Values, _ int, 
 	}
 	return h.err
 }
+
+// A collector returns sorted records however its internal maps happen to iterate (it used to be random).
+func TestCollectorsReturnSortedRecords(t *testing.T) {
+	var pods []any
+	for _, ns := range []string{"z", "a", "m"} {
+		for _, name := range []string{"y", "b", "q"} {
+			pods = append(pods, invPod{NS: ns, Name: name, Containers: []invCtr{{Name: "z", Image: "x:1"}, {Name: "a", Image: "x:1"}}}.json())
+		}
+	}
+	for i := 0; i < 20; i++ {
+		res := collectWorkloads{}.Collect(context.Background(), newFakeKube().list(t, "/api/v1/pods", pods...), nsFilter{}, nil, invQuiet())
+		var got []string
+		for _, w := range res.Workloads {
+			got = append(got, w.Namespace+"/"+w.Name+":"+w.Containers[0].Name)
+		}
+		if want := "a/b:a,a/q:a,a/y:a,m/b:a,m/q:a,m/y:a,z/b:a,z/q:a,z/y:a"; strings.Join(got, ",") != want {
+			t.Fatalf("pass %d: %v", i, got)
+		}
+	}
+}

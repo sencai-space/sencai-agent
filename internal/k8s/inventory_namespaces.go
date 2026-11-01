@@ -38,7 +38,9 @@ func (collectNamespaces) Collect(ctx context.Context, kr kubeReader, f nsFilter,
 	if err != nil {
 		return kubeErrorResult("namespaces", err)
 	}
-	return sectionResult{Status: invOK, Namespaces: recs}
+	res := sectionResult{Status: invOK, Namespaces: recs}
+	res.normalizeAndSort(secNamespaces)
+	return res
 }
 
 // readClusterUID reads metadata.uid of namespace kube-system with its own GET (§4.3): independent of the namespace

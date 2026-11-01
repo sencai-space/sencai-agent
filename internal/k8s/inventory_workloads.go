@@ -83,6 +83,8 @@ func (collectWorkloads) Collect(ctx context.Context, kr kubeReader, f nsFilter, 
 	if agg.truncated {
 		res.Status, res.Reason = invPartial, reasonTruncated
 	}
+	// The collector contract is "sorted records": the aggregate is built from maps, whose order is random.
+	res.normalizeAndSort(secWorkloads)
 	return res
 }
 

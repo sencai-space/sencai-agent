@@ -29,7 +29,9 @@ func (collectNodes) Collect(ctx context.Context, kr kubeReader, _ nsFilter, _ *c
 	if err != nil {
 		return kubeErrorResult("nodes", err)
 	}
-	return sectionResult{Status: invOK, Nodes: recs}
+	res := sectionResult{Status: invOK, Nodes: recs}
+	res.normalizeAndSort(secNodes)
+	return res
 }
 
 // nodeRecord projects one node. A node without a name is not a record.
