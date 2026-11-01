@@ -221,6 +221,10 @@ func TestPlatformsResolvedWithTheNodesSectionOff(t *testing.T) {
 	if begin.Sections.Nodes.Status != invDisabled || begin.Sections.Workloads.Status != invOK {
 		t.Errorf("%+v", begin.Sections)
 	}
+	// The cluster uid does not depend on the namespaces section being on (it has its own GET).
+	if begin.Sections.Namespaces.Status != invDisabled || begin.Cluster.UID != "11111111-2222-3333-4444-555555555555" {
+		t.Errorf("namespaces=%s uid=%q", begin.Sections.Namespaces.Status, begin.Cluster.UID)
+	}
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
