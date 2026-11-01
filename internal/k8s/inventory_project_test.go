@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"encoding/json"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
@@ -182,6 +183,60 @@ func TestInventoryFilesDoNotImportCoreV1(t *testing.T) {
 	if checked < 5 {
 		t.Fatalf("only %d inventory files checked; the glob is wrong", checked)
 	}
+}
+
+// TestInventoryCollectorsDoNotCallListPagesDirectly: a collector that pages must go through listAll, which owns the 410
+// Gone restart rule (§4.3) and discards what an abandoned pass accumulated. A direct kr.ListPages call in a collector
+// silently loses that rule. The only legitimate callers are listAll itself (inventory_kube.go) and the single GET of
+// kube-system that reads the cluster uid (readClusterUID, a single object, no continue token to lose).
+func TestInventoryCollectorsDoNotCallListPagesDirectly(t *testing.T) {
+	files, err := filepath.Glob("inventory*.go")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("glob: %v %v", files, err)
+	}
+	checked := 0
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") || f == "inventory_kube.go" {
+			continue
+		}
+		checked++
+		src, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fset := token.NewFileSet()
+		parsed, err := parser.ParseFile(fset, f, src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range parsed.Decls {
+			enclosing := ""
+			if fd, ok := decl.(*ast.FuncDecl); ok {
+				enclosing = fd.Name.Name
+			}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				sel, ok := n.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "ListPages" {
+					return true
+				}
+				if f == "inventory_namespaces.go" && enclosing == "readClusterUID" {
+					return true
+				}
+				t.Errorf("%s: %s uses ListPages directly: use listAll (inventory_kube.go), which owns the 410 Gone restart rule", fset.Position(sel.Pos()), enclosingName(enclosing))
+				return true
+			})
+		}
+	}
+	if checked < 5 {
+		t.Fatalf("only %d inventory files checked; the glob is wrong", checked)
+	}
+}
+
+func enclosingName(fn string) string {
+	if fn == "" {
+		return "package-level code"
+	}
+	return fn
 }
 
 // The runner and its pieces must never be able to reach Health (decision D-26).
