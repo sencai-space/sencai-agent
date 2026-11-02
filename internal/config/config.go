@@ -60,9 +60,11 @@ type Config struct {
 
 	// First scan delays, in seconds after the gateway connection first comes up
 	// (internal/scanrun.ResolveFirstDelays). 0 = the default: inventory 60, patch scan
-	// 120, CIS 180. The environment (SENCAI_FIRST_SCAN_INVENTORY_SECONDS,
-	// _PATCHES_SECONDS, _CIS_SECONDS) overrides these; a value outside 1..86400 is
-	// ignored with a log line. The cadence after the first scan (24 h) is not configurable.
+	// 120, CIS 180. A random share of the same value is added (scanrun.NewSchedule), so
+	// the defaults land in 60-120, 120-240 and 180-360 s. The environment
+	// (SENCAI_FIRST_SCAN_INVENTORY_SECONDS, _PATCHES_SECONDS, _CIS_SECONDS) overrides
+	// these; a value outside 1..86400 is ignored with a log line. The cadence after the
+	// first scan (24 h plus up to 5 %) is not configurable.
 	FirstScanInventorySeconds int `yaml:"first_scan_inventory_seconds,omitempty"`
 	FirstScanPatchesSeconds   int `yaml:"first_scan_patches_seconds,omitempty"`
 	FirstScanCISSeconds       int `yaml:"first_scan_cis_seconds,omitempty"`

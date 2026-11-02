@@ -14,9 +14,13 @@ import (
 // Until VM-204 the first scan of each kind fired a fixed 5 / 10 / 15 minutes after the
 // PROCESS started (patch / inventory / CIS), so a freshly enrolled host showed nothing
 // for about ten minutes. Now the first scan runs a short while after the connection to
-// the gateway first came up: inventory about 60 s, patch scan about 2 minutes, CIS
-// about 3 minutes, each plus a few seconds of jitter so a fleet that restarts together
-// does not scan together. The cadence after the first scan is unchanged (24 h).
+// the gateway first came up: inventory 60 to 120 s, patch scan 120 to 240 s, CIS 180 to
+// 360 s. The delay is the base value plus a random share of the SAME base value (the
+// jitter is as wide as the delay), and each later scan comes 24 h plus up to 5 % of that
+// after the previous one. Both matter at fleet size: thousands of agents behind one
+// gateway that restart together (a gateway rollout, a power cut, a release) would
+// otherwise scan inside the same few seconds and, with a fixed 24 h cadence, stay in
+// that phase for ever.
 //
 // A restart of the agent starts the schedule again, so a restart triggers the same
 // quick first scans. That is intended: it is a legitimate way to get data fast.
@@ -30,10 +34,10 @@ const (
 	DefaultFirstInventory = 60 * time.Second
 	DefaultFirstPatches   = 2 * time.Minute
 	DefaultFirstCIS       = 3 * time.Minute
-	// DefaultJitter is the most that is added to a first-scan delay.
-	DefaultJitter = 5 * time.Second
-	// DefaultInterval is the cadence after the first scan.
+	// DefaultInterval is the cadence after the first scan (plus DefaultIntervalJitter).
 	DefaultInterval = 24 * time.Hour
+	// intervalJitterDivisor makes the interval jitter 1/20 = 5 % of the interval.
+	intervalJitterDivisor = 20
 
 	// The process-start deadlines that were the only schedule before VM-204.
 	FallbackPatches   = 5 * time.Minute
@@ -106,15 +110,34 @@ type Schedule struct {
 	// First is the delay after the first gateway connection.
 	First time.Duration
 	// Jitter is the most that is added to First (a random value in [0, Jitter]).
+	// NewSchedule makes it as wide as First itself.
 	Jitter time.Duration
 	// Fallback is the delay after PROCESS start at which the first scan runs even if
 	// the gateway was never reachable. normalised() makes it at least First+Jitter.
 	Fallback time.Duration
 	// Interval is the delay between scans after the first one.
 	Interval time.Duration
+	// IntervalJitter is the most that is added to each Interval (a random value in
+	// [0, IntervalJitter], drawn again for every scan, so the phases of a fleet keep
+	// spreading). NewSchedule makes it 5 % of Interval. 0 = none.
+	IntervalJitter time.Duration
 
 	// jitterFn picks the jitter; nil = a uniform random value. Tests set it.
 	jitterFn func(max time.Duration) time.Duration
+}
+
+// NewSchedule is the schedule the agent runs: the first scan First after the first
+// gateway connection plus a random share of First (so inventory at 60 to 120 s, patch
+// scan at 120 to 240 s, CIS at 180 to 360 s with the default delays), process-start
+// Fallback if the gateway never comes up, then every 24 h plus up to 5 %.
+func NewSchedule(first, fallback time.Duration) Schedule {
+	return Schedule{
+		First:          first,
+		Jitter:         first,
+		Fallback:       fallback,
+		Interval:       DefaultInterval,
+		IntervalJitter: DefaultInterval / intervalJitterDivisor,
+	}
 }
 
 // normalised fills defaults and makes sure the fallback never shortens a first delay
@@ -125,6 +148,9 @@ func (s Schedule) normalised() Schedule {
 	}
 	if s.Jitter < 0 {
 		s.Jitter = 0
+	}
+	if s.IntervalJitter < 0 {
+		s.IntervalJitter = 0
 	}
 	if min := s.First + s.Jitter; s.Fallback < min {
 		s.Fallback = min
@@ -142,7 +168,7 @@ func (s Schedule) normalised() Schedule {
 
 // Periodic drives r: the first request First(+jitter) after up is closed (the first
 // gateway connection), or Fallback after the call if up never closes, whichever comes
-// first; then one request every Interval until ctx ends. Requests go through the
+// first; then one request every Interval(+interval jitter) until ctx ends. Requests go through the
 // Runner, so a scan that falls due while another run is active is coalesced, never run
 // in parallel. Periodic blocks; run it in a goroutine.
 func Periodic(ctx context.Context, clk Clock, up <-chan struct{}, sched Schedule, r *Runner) {
@@ -168,7 +194,7 @@ func Periodic(ctx context.Context, clk Clock, up <-chan struct{}, sched Schedule
 		select {
 		case <-ctx.Done():
 			return
-		case <-clk.After(s.Interval):
+		case <-clk.After(s.Interval + s.jitterFn(s.IntervalJitter)):
 		}
 	}
 }

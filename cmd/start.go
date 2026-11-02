@@ -53,17 +53,18 @@ func runStart(cmd *cobra.Command, args []string) error {
 
 	// Scans. Each kind has a scanrun.Runner (one run at a time, whoever asks) and a
 	// scanrun.Periodic driver. The first scan runs a short while after the gateway
-	// connection first comes up (inventory ~60 s, patch scan ~2 min, CIS ~3 min, each
-	// plus a few seconds of jitter), so a freshly enrolled or restarted host shows data
-	// within minutes, not after ten. The old process-start deadlines (5/10/15 min) stay
-	// as a fallback for a gateway that is unreachable. After the first scan the cadence
-	// is 24 h, as before. See internal/scanrun/schedule.go.
+	// connection first comes up (inventory 60 to 120 s, patch scan 2 to 4 min, CIS 3 to
+	// 6 min: the base delay plus a random share of it, so a fleet that restarts together
+	// does not scan together), so a freshly enrolled or restarted host shows data within
+	// minutes, not after ten. The old process-start deadlines (5/10/15 min) stay as a
+	// fallback for a gateway that is unreachable. After the first scan the cadence is
+	// 24 h plus up to 5 %. See internal/scanrun/schedule.go.
 	delays, delayWarnings := scanrun.ResolveFirstDelays(cfg.FirstScanInventorySeconds, cfg.FirstScanPatchesSeconds,
 		cfg.FirstScanCISSeconds, os.Getenv)
 	for _, w := range delayWarnings {
 		log.Printf("scan schedule: %s", w)
 	}
-	log.Printf("scan schedule: first scans %s (inventory), %s (patch scan), %s (CIS) after the gateway connection, then every %s",
+	log.Printf("scan schedule: first scans %s (inventory), %s (patch scan), %s (CIS) after the gateway connection, each plus up to the same again at random, then every %s plus up to 5 %%",
 		delays.Inventory, delays.Patches, delays.CIS, scanrun.DefaultInterval)
 	gatewayUp := client.FirstConnected()
 	clock := scanrun.RealClock()
@@ -78,9 +79,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 		}
 		client.SendPatchScanResult(result)
 	})
-	go scanrun.Periodic(ctx, clock, gatewayUp, scanrun.Schedule{
-		First: delays.Patches, Jitter: scanrun.DefaultJitter, Fallback: scanrun.FallbackPatches, Interval: scanrun.DefaultInterval,
-	}, patchRunner)
+	go scanrun.Periodic(ctx, clock, gatewayUp, scanrun.NewSchedule(delays.Patches, scanrun.FallbackPatches), patchRunner)
 	// The same runner serves an on-demand scan (a verified "scan" command), which is
 	// what keeps a requested scan from running beside the scheduled one.
 	client.SetScanRunner(fleetsig.ScanPatches, patchRunner)
@@ -99,9 +98,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 		}
 		client.SendInventoryResult(result)
 	})
-	go scanrun.Periodic(ctx, clock, gatewayUp, scanrun.Schedule{
-		First: delays.Inventory, Jitter: scanrun.DefaultJitter, Fallback: scanrun.FallbackInventory, Interval: scanrun.DefaultInterval,
-	}, inventoryRunner)
+	go scanrun.Periodic(ctx, clock, gatewayUp, scanrun.NewSchedule(delays.Inventory, scanrun.FallbackInventory), inventoryRunner)
 	client.SetScanRunner(fleetsig.ScanInventory, inventoryRunner)
 
 	// Log shipping goroutine: ships logs to Loki every 5 minutes.
@@ -126,9 +123,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 			}
 			client.SendCISScanResult(result)
 		})
-		go scanrun.Periodic(ctx, clock, gatewayUp, scanrun.Schedule{
-			First: delays.CIS, Jitter: scanrun.DefaultJitter, Fallback: scanrun.FallbackCIS, Interval: scanrun.DefaultInterval,
-		}, cisRunner)
+		go scanrun.Periodic(ctx, clock, gatewayUp, scanrun.NewSchedule(delays.CIS, scanrun.FallbackCIS), cisRunner)
 	}
 
 	// Custom-probe goroutine: runs operator-defined probes (Module B,

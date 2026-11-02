@@ -118,6 +118,124 @@ func testSchedule(first, jitter, fallback time.Duration) Schedule {
 	return Schedule{First: first, Jitter: jitter, Fallback: fallback, Interval: 24 * time.Hour, jitterFn: func(max time.Duration) time.Duration { return max }}
 }
 
+// The jitter spreads the first scans of a fleet over [First, 2*First] after the first
+// gateway connection and spreads each later scan over [24 h, 24 h + 5 %]: thousands of
+// agents behind one gateway must not scan in the same second, and must not drift back
+// into phase after a restart storm.
+func TestNewScheduleJittersTheFirstScanOverAWholeFirstDelayAndTheIntervalByFivePercent(t *testing.T) {
+	s := NewSchedule(60*time.Second, FallbackInventory)
+	if s.First != 60*time.Second || s.Jitter != 60*time.Second {
+		t.Fatalf("first %v jitter %v, want 60s and 60s: the first scan lands in [First, 2*First]", s.First, s.Jitter)
+	}
+	if s.Interval != DefaultInterval || s.IntervalJitter != DefaultInterval/20 {
+		t.Fatalf("interval %v jitter %v, want 24h and 5%% of it (%v)", s.Interval, s.IntervalJitter, DefaultInterval/20)
+	}
+	if s.Fallback != FallbackInventory {
+		t.Fatalf("fallback %v, want %v", s.Fallback, FallbackInventory)
+	}
+}
+
+func TestTheDefaultFirstScansLandInTheDocumentedWindows(t *testing.T) {
+	d, _ := ResolveFirstDelays(0, 0, 0, func(string) string { return "" })
+	for name, tc := range map[string]struct {
+		first    time.Duration
+		min, max time.Duration
+	}{
+		"inventory": {d.Inventory, 60 * time.Second, 120 * time.Second},
+		"patches":   {d.Patches, 120 * time.Second, 240 * time.Second},
+		"cis":       {d.CIS, 180 * time.Second, 360 * time.Second},
+	} {
+		s := NewSchedule(tc.first, time.Hour).normalised()
+		lo, hi := s.First, s.First+s.Jitter
+		if lo != tc.min || hi != tc.max {
+			t.Errorf("%s: window [%v, %v], want [%v, %v]", name, lo, hi, tc.min, tc.max)
+		}
+	}
+}
+
+// The real jitter source covers the whole range, not a few seconds of it and not one
+// value: 4000 draws for a 60 s window must reach both thirds and never leave it.
+func TestTheRandomJitterSpreadsOverTheWholeWindow(t *testing.T) {
+	s := NewSchedule(60*time.Second, time.Hour).normalised()
+	var lo, mid, hi int
+	seen := map[time.Duration]struct{}{}
+	for i := 0; i < 4000; i++ {
+		j := s.jitterFn(s.Jitter)
+		if j < 0 || j > 60*time.Second {
+			t.Fatalf("jitter %v is outside [0, 60s]", j)
+		}
+		seen[j] = struct{}{}
+		switch {
+		case j < 20*time.Second:
+			lo++
+		case j < 40*time.Second:
+			mid++
+		default:
+			hi++
+		}
+	}
+	if lo < 600 || mid < 600 || hi < 600 {
+		t.Fatalf("draws per third %d / %d / %d: the jitter does not cover the window", lo, mid, hi)
+	}
+	if len(seen) < 1000 {
+		t.Fatalf("only %d distinct jitters in 4000 draws", len(seen))
+	}
+}
+
+func TestTheFirstScanIsDueAtMostTwiceTheFirstDelayAfterTheConnection(t *testing.T) {
+	s := testSchedule(60*time.Second, 60*time.Second, 10*time.Minute) // the fake jitter returns the maximum
+	g := newScheduleRig(t, s)
+	g.clk.waitPending(t, 1)
+	close(g.up)
+	g.clk.waitPending(t, 2)
+	g.clk.Advance(119 * time.Second)
+	g.expectRuns(t, 0, "a second before the end of the jitter window")
+	g.clk.Advance(time.Second)
+	g.expectRuns(t, 1, "first scan at First plus the whole jitter")
+}
+
+func TestTheFirstScanDrawsItsJitterFromTheFirstDelayAndTheIntervalFromItsFivePercent(t *testing.T) {
+	var asked []time.Duration
+	var mu sync.Mutex
+	s := NewSchedule(120*time.Second, 30*time.Minute)
+	s.jitterFn = func(max time.Duration) time.Duration {
+		mu.Lock()
+		asked = append(asked, max)
+		mu.Unlock()
+		return 0
+	}
+	g := newScheduleRig(t, s)
+	g.clk.waitPending(t, 1)
+	close(g.up)
+	g.clk.waitPending(t, 2)
+	g.clk.Advance(120 * time.Second)
+	g.expectRuns(t, 1, "first scan with zero jitter")
+	g.clk.waitPending(t, 2)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(asked) != 2 || asked[0] != 120*time.Second || asked[1] != 72*time.Minute {
+		t.Fatalf("jitter maxima asked for %v, want [2m0s 1h12m0s]", asked)
+	}
+}
+
+func TestLaterScansAreSpreadByUpToFivePercentOfTheInterval(t *testing.T) {
+	s := NewSchedule(60*time.Second, 10*time.Minute)
+	s.jitterFn = func(max time.Duration) time.Duration { return max } // the worst case: all of it
+	g := newScheduleRig(t, s)
+	g.clk.waitPending(t, 1)
+	close(g.up)
+	g.clk.waitPending(t, 2)
+	g.clk.Advance(120 * time.Second)
+	g.expectRuns(t, 1, "first scan")
+	g.clk.waitPending(t, 2)
+	g.clk.Advance(24 * time.Hour)
+	g.expectRuns(t, 0, "24 h after the first scan is no longer enough: the interval carries its jitter")
+	g.clk.Advance(71*time.Minute + 59*time.Second)
+	g.expectRuns(t, 0, "a second before 24 h plus 5 %")
+	g.clk.Advance(time.Second)
+	g.expectRuns(t, 1, "second scan at 24 h plus the whole jitter")
+}
+
 func TestNothingRunsBeforeTheGatewayConnectionIsUp(t *testing.T) {
 	g := newScheduleRig(t, testSchedule(60*time.Second, 5*time.Second, 10*time.Minute))
 	g.clk.waitPending(t, 1) // only the fallback timer
