@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/sencai/sencai-agent/internal/cis"
+	"github.com/sencai/sencai-agent/internal/fleetsig"
 	"github.com/sencai/sencai-agent/internal/inventory"
 	"github.com/sencai/sencai-agent/internal/logshipper"
 	"github.com/sencai/sencai-agent/internal/patch"
@@ -80,6 +81,9 @@ func runStart(cmd *cobra.Command, args []string) error {
 	go scanrun.Periodic(ctx, clock, gatewayUp, scanrun.Schedule{
 		First: delays.Patches, Jitter: scanrun.DefaultJitter, Fallback: scanrun.FallbackPatches, Interval: scanrun.DefaultInterval,
 	}, patchRunner)
+	// The same runner serves an on-demand scan (a verified "scan" command), which is
+	// what keeps a requested scan from running beside the scheduled one.
+	client.SetScanRunner(fleetsig.ScanPatches, patchRunner)
 
 	// Software inventory.
 	inventoryRunner := scanrun.New(ctx, "inventory", func(ctx context.Context) {
@@ -98,6 +102,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 	go scanrun.Periodic(ctx, clock, gatewayUp, scanrun.Schedule{
 		First: delays.Inventory, Jitter: scanrun.DefaultJitter, Fallback: scanrun.FallbackInventory, Interval: scanrun.DefaultInterval,
 	}, inventoryRunner)
+	client.SetScanRunner(fleetsig.ScanInventory, inventoryRunner)
 
 	// Log shipping goroutine: ships logs to Loki every 5 minutes.
 	// Runs only if LokiURL is configured; cfg.LogShippingEnabled

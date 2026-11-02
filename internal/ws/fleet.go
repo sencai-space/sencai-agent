@@ -307,6 +307,14 @@ func (c *Client) dispatchSigned(ctx context.Context, cmd *fleetsig.Command) erro
 			return err
 		}
 		c.handleApplyPatches(ctx, serverMsg{Type: "apply_patches", ResultID: cmd.CID, MaintenanceWindows: a.MaintenanceWindows})
+	case fleetsig.KindScan:
+		var a struct {
+			Scans []string `json:"scans"`
+		}
+		if err := json.Unmarshal(cmd.Args, &a); err != nil {
+			return err
+		}
+		c.handleScanRequest(cmd.CID, a.Scans)
 	case fleetsig.KindQuarantine, fleetsig.KindQuarantineRelease:
 		var a struct {
 			Reason string `json:"reason"`

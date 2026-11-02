@@ -171,6 +171,9 @@ type Client struct {
 	connUp     chan struct{}
 	connUpInit sync.Once
 	connUpMark sync.Once
+
+	// scans holds the runners of the on-demand scans (scan.go, VM-204).
+	scans scanRunners
 }
 
 // FirstConnected returns a channel that is closed when the agent's connection to the
