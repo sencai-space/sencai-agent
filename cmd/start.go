@@ -69,6 +69,14 @@ func runStart(cmd *cobra.Command, args []string) error {
 	gatewayUp := client.FirstConnected()
 	clock := scanrun.RealClock()
 
+	// The first RESULT of each kind in this process is offered again every 30 s, at most
+	// 10 times, while the upload is refused only for want of the capability lease (the
+	// gateway pushes it after the connection; a quick first scan can finish before it
+	// arrives). Later results are offered once. See internal/scanrun/report.go.
+	patchReports := scanrun.NewReporter("patches", clock)
+	inventoryReports := scanrun.NewReporter("inventory", clock)
+	cisReports := scanrun.NewReporter("cis", clock)
+
 	// Patch scan.
 	patchRunner := scanrun.New(ctx, "patches", func(ctx context.Context) {
 		result := patch.Scan(ctx)
@@ -77,7 +85,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 		} else {
 			log.Printf("patch scan: %d updates available (mgr=%s)", len(result.Packages), result.PackageMgr)
 		}
-		client.SendPatchScanResult(result)
+		patchReports.Deliver(ctx, func() bool { return client.SendPatchScanResult(result) == ws.ReportCapabilityMissing })
 	})
 	go scanrun.Periodic(ctx, clock, gatewayUp, scanrun.NewSchedule(delays.Patches, scanrun.FallbackPatches), patchRunner)
 	// The same runner serves an on-demand scan (a verified "scan" command), which is
@@ -96,7 +104,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 		if len(result.Packages) > 0 {
 			result.EOLFindings = inventory.CheckEOL(ctx, result.Packages)
 		}
-		client.SendInventoryResult(result)
+		inventoryReports.Deliver(ctx, func() bool { return client.SendInventoryResult(result) == ws.ReportCapabilityMissing })
 	})
 	go scanrun.Periodic(ctx, clock, gatewayUp, scanrun.NewSchedule(delays.Inventory, scanrun.FallbackInventory), inventoryRunner)
 	client.SetScanRunner(fleetsig.ScanInventory, inventoryRunner)
@@ -121,7 +129,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 				log.Printf("cis scan: hardening score=%d tests=%d warnings=%d suggestions=%d",
 					result.HardeningScore, result.TotalTests, result.WarningCount, result.SuggestionCount)
 			}
-			client.SendCISScanResult(result)
+			cisReports.Deliver(ctx, func() bool { return client.SendCISScanResult(result) == ws.ReportCapabilityMissing })
 		})
 		go scanrun.Periodic(ctx, clock, gatewayUp, scanrun.NewSchedule(delays.CIS, scanrun.FallbackCIS), cisRunner)
 	}

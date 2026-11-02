@@ -1273,6 +1273,29 @@ func (c *Client) handleApplyPatches(ctx context.Context, msg serverMsg) {
 	}()
 }
 
+// ReportResult is what a Send*Result call did with a scan result.
+type ReportResult int
+
+const (
+	// ReportSettled: nothing more to do. The result was written to the gateway
+	// connection, or kept in the spool for the next connection, or dropped for a reason
+	// waiting does not cure (it could not be encoded, it is over the frame limit, the
+	// spool could not take it); the log says which.
+	ReportSettled ReportResult = iota
+	// ReportCapabilityMissing: the result was neither sent nor kept because the agent
+	// does not hold the capability that gates its upload. The capability lease is
+	// pushed after the connection comes up, so it may arrive a moment later and the
+	// same result can then be offered again.
+	ReportCapabilityMissing
+)
+
+func (r ReportResult) String() string {
+	if r == ReportCapabilityMissing {
+		return "ReportCapabilityMissing"
+	}
+	return "ReportSettled"
+}
+
 // SendPatchScanResult reports a completed patch-scan cycle to the gateway
 // over the current WS connection (F2.AGT.04, F6.FLEET.01 B15). The local
 // scan (internal/patch.Scan, called from cmd/start.go on its own 24h
@@ -1285,16 +1308,22 @@ func (c *Client) handleApplyPatches(ctx context.Context, msg serverMsg) {
 // A result that cannot be written (no connection, write error) is kept in the
 // on-disk spool and sent after the next successful connect; see deliver.go for
 // what "delivered" does and does not mean.
-func (c *Client) SendPatchScanResult(result patch.ScanResult) {
+//
+// The return value (the same for the inventory and CIS variants below) says whether
+// the caller should offer the result again: ReportCapabilityMissing when nothing was
+// sent or kept only because the capability is not held (yet; the lease is pushed
+// after the connection, see internal/scanrun/report.go), ReportSettled otherwise.
+func (c *Client) SendPatchScanResult(result patch.ScanResult) ReportResult {
 	if !hasCapability(c.effectiveCaps(), "patch_management:scan") {
 		log.Printf("ws: patch scan result not sent — agent lacks patch_management:scan capability")
-		return
+		return ReportCapabilityMissing
 	}
 	c.deliverResult(spool.KindPatchScan, patchScanResultMsg{
 		Type:       "patch_scan_result",
 		AgentID:    c.cfg.AgentID,
 		ScanResult: result,
 	})
+	return ReportSettled
 }
 
 // SendInventoryResult reports a completed software-inventory collection
@@ -1302,17 +1331,18 @@ func (c *Client) SendPatchScanResult(result patch.ScanResult) {
 // F6.FLEET.01 B15). Gated by the "inventory:scan" capability — same
 // deny-by-default discipline as SendPatchScanResult above, and spooled the same
 // way when it cannot be written.
-func (c *Client) SendInventoryResult(result inventory.ScanResult) {
+func (c *Client) SendInventoryResult(result inventory.ScanResult) ReportResult {
 	if !hasCapability(c.effectiveCaps(), "inventory:scan") {
 		log.Printf("ws: inventory result not sent — agent lacks inventory:scan capability")
-		return
+		return ReportCapabilityMissing
 	}
 	frame, err := EncodeInventoryResult(c.cfg.AgentID, result)
 	if err != nil {
 		log.Printf("ws: inventory result not sent — %v", err)
-		return
+		return ReportSettled // dropped; waiting does not make it encodable
 	}
 	c.deliverResult(spool.KindInventory, json.RawMessage(frame))
+	return ReportSettled
 }
 
 // SendCISScanResult reports a completed Lynis CIS hardening scan to the
@@ -1320,16 +1350,17 @@ func (c *Client) SendInventoryResult(result inventory.ScanResult) {
 // Gated by the "cis:scan" capability (internal/whitelist) — same
 // deny-by-default discipline as SendPatchScanResult/SendInventoryResult
 // above, and spooled the same way when it cannot be written.
-func (c *Client) SendCISScanResult(result cis.ScanResult) {
+func (c *Client) SendCISScanResult(result cis.ScanResult) ReportResult {
 	if !hasCapability(c.effectiveCaps(), "cis:scan") {
 		log.Printf("ws: cis scan result not sent — agent lacks cis:scan capability")
-		return
+		return ReportCapabilityMissing
 	}
 	c.deliverResult(spool.KindCISScan, cisScanResultMsg{
 		Type:       "cis_scan_result",
 		AgentID:    c.cfg.AgentID,
 		ScanResult: result,
 	})
+	return ReportSettled
 }
 
 // probeResultMsg reports a single custom-probe execution to the gateway
