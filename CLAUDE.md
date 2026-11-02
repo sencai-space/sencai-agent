@@ -79,6 +79,7 @@ internal/
   logshipper/                  # log shipping to Loki with PII redaction
   metrics/collector.go        # gopsutil collection (cpu/mem/disk/host)
   patch/                      # patch scan + apply + maintenance window
+  scanrun/                    # one run of a scan kind at a time (daily timer + on-demand `scan` command share it); Periodic = first scan ~60 s / 2 min / 3 min after the first gateway connection, then 24 h
   netproxy/                   # HTTPS_PROXY / NO_PROXY for the gateway link and enrollment (http:// proxies only), credential scrubbing; proxytest/ = test CONNECT proxy + CA
   spool/                      # on-disk newest-per-kind spool of scan results kept while offline (root-safe: O_NOFOLLOW, owner/mode checks, 8 MiB)
   outcap/                     # bounded output capture for exec / runbook subprocesses
@@ -1379,6 +1380,26 @@ handlers; their local capability gates stay as the second layer.
 - `min_version` rises when the running build verifies a signed envelope; it is the anti-downgrade
   floor of the commanded update. It is not a substitute for the planned `update-pending` marker.
 
+**The `scan` kind (VM-204, `command_proto` 2).** `{"scans":["inventory"|"patches", ...]}`
+(ascending, no duplicates, closed set), lifetime <= 300 s, single-use command id, refused while an
+update drains. `ProtoVersion` is 2: the backend sends it only to agents reporting 2 or more (an
+older agent would answer `bad_payload`). There is no legacy frame for it; an unsigned `scan` is an
+unknown type and is ignored. `ws/scan.go` checks the local capability per scan (`inventory:scan`,
+`patch_management:scan`) and calls the `scanrun.Runner` that `cmd/start.go` also feeds from its
+daily timer. A request during a running scan is coalesced into ONE follow-up run that starts after
+it (not attached to the running scan, which began before the request). Nothing is acknowledged
+back; the agent only logs `started` / `coalesced` / `refused`. Level 2 is shared with the planned
+patch v2 kinds (VM-A02): do not change the number when merging, ship both in one release. Scoped
+command keys (`Key.Scope`) must list `scan` to be allowed to send it.
+
+**First scans.** `scanrun.Periodic` starts the first inventory / patch / CIS scan 60 s / 2 min / 3 min
+(+ up to 5 s jitter) after the first gateway connection (`Client.FirstConnected`), falls back to the
+old process-start deadlines (10 / 5 / 15 min) if the gateway is never reachable, then repeats every
+24 h. A restart starts the schedule again, so restarting an agent is a way to get data fast.
+Config: `first_scan_inventory_seconds`, `first_scan_patches_seconds`, `first_scan_cis_seconds`;
+environment `SENCAI_FIRST_SCAN_INVENTORY_SECONDS`, `_PATCHES_SECONDS`, `_CIS_SECONDS` (win over the file;
+1..86400, anything else is ignored with a log line).
+
 **Not implemented here (from the same design, deferred):** the second trust-update channel (hourly
 download from locations independent of the gateway), `update-pending` + return to `.bak` +
 selftest inside the update healthchecks, `jti` in result frames, `fleet-trust` tooling, the
@@ -1744,6 +1765,10 @@ log_file_patterns:
   - /var/log/*.log
 org_id: ""
 docker_socket_path: /var/run/docker.sock
+# optional: seconds after the first gateway connection (defaults 60 / 120 / 180)
+# first_scan_inventory_seconds: 60
+# first_scan_patches_seconds: 120
+# first_scan_cis_seconds: 180
 probes:
   - id: "..."
     name: "keycloak image check"
