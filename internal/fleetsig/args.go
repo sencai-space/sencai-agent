@@ -16,14 +16,27 @@ const (
 	KindCaps              = "caps"
 	KindProbes            = "probes"
 	KindTrustUpdate       = "trust_update"
+	// KindScan (VM-204, command_proto 2): run an inventory scan and/or a patch scan now.
+	KindScan = "scan"
 )
+
+// The scans a KindScan command may name. A closed set: a name outside it is a bad
+// payload, so a signed envelope can never make the agent run anything else.
+const (
+	ScanInventory = "inventory"
+	ScanPatches   = "patches"
+)
+
+// ScanNames returns the scans a KindScan command may name, in the ascending order the
+// args must list them.
+func ScanNames() []string { return []string{ScanInventory, ScanPatches} }
 
 var stateKinds = map[string]bool{KindCaps: true, KindProbes: true}
 
 var commandKinds = map[string]bool{
 	KindExec: true, KindRunbook: true, KindPatches: true, KindQuarantine: true,
 	KindQuarantineRelease: true, KindUpdate: true, KindSecretDelivery: true,
-	KindSecretMaterial: true, KindRevoke: true, KindCaps: true, KindProbes: true,
+	KindSecretMaterial: true, KindRevoke: true, KindCaps: true, KindProbes: true, KindScan: true,
 }
 
 // ttlMax is the longest allowed exp-iat per kind, seconds.
@@ -31,6 +44,7 @@ var ttlMax = map[string]int64{
 	KindExec: 900, KindRunbook: 900, KindPatches: 900, KindQuarantine: 900,
 	KindQuarantineRelease: 900, KindUpdate: 3600, KindRevoke: 3600, KindSecretDelivery: 3600,
 	KindSecretMaterial: 300, KindCaps: leaseMax, KindProbes: leaseMax,
+	KindScan: 300,
 }
 
 var actorTypes = map[string]bool{"user": true, "service": true, "policy": true, "apikey": true, "system": true}
@@ -93,6 +107,24 @@ func validateArgs(kind string, a map[string]json.RawMessage) (argsInfo, bool) {
 		}
 		w, ok := gStrArray(a["maintenance_windows"])
 		return info, ok && len(w) <= 8
+	case KindScan:
+		if !exactKeys(a, []string{"scans"}) {
+			return info, false
+		}
+		// ascending and without duplicates, from the closed set: one canonical form
+		sc, ok := gStrArray(a["scans"])
+		if !ok || len(sc) < 1 || len(sc) > len(ScanNames()) {
+			return info, false
+		}
+		for i, name := range sc {
+			if name != ScanInventory && name != ScanPatches {
+				return info, false
+			}
+			if i > 0 && sc[i-1] >= name {
+				return info, false
+			}
+		}
+		return info, true
 	case KindQuarantine, KindQuarantineRelease, KindRevoke:
 		if !exactKeys(a, []string{"reason"}) {
 			return info, false

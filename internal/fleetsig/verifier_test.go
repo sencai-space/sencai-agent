@@ -337,7 +337,7 @@ func TestStatusReportsWhatTheBackendNeeds(t *testing.T) {
 	e := newTestEnv(t, ModeAuto)
 	e.mustReject(spec{kind: KindExec, aid: "ffffffffffffffffffffffffffffffff"}, WrongAgent)
 	st := e.v.Status("v1.2.3")
-	if st.Type != "command_status" || st.Proto != 1 || st.AgentVersion != "v1.2.3" || st.Mode != ModeAuto {
+	if st.Type != "command_status" || st.Proto != ProtoVersion || st.AgentVersion != "v1.2.3" || st.Mode != ModeAuto {
 		t.Fatalf("bad status header %+v", st)
 	}
 	if st.Rej[WrongAgent] != 1 || len(st.LastRej) != 1 || st.LastRej[0].Reason != WrongAgent {

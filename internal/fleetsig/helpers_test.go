@@ -111,6 +111,8 @@ func defaultArgs(kind string) string {
 		return `{"actions":[{"type":"restart_service","params":{"service":"nginx"}}],"dry_run":false}`
 	case KindPatches:
 		return `{"maintenance_windows":["*"]}`
+	case KindScan:
+		return `{"scans":["inventory"]}`
 	case KindQuarantine, KindQuarantineRelease, KindRevoke:
 		return `{"reason":"test"}`
 	case KindCaps:

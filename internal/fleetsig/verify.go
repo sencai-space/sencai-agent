@@ -577,7 +577,7 @@ func (v *Verifier) process(raw []byte, a *attempt) Result {
 	prio := kind == KindRevoke || kind == KindQuarantine || kind == KindQuarantineRelease
 	isQ := kind == KindQuarantine || kind == KindQuarantineRelease
 	cidKey := ""
-	if kind == KindExec || kind == KindRunbook || kind == KindPatches {
+	if kind == KindExec || kind == KindRunbook || kind == KindPatches || kind == KindScan {
 		cidKey = "c|" + kind + "|" + cid
 	}
 	applied := true
@@ -723,6 +723,7 @@ func (v *Verifier) process(raw []byte, a *attempt) Result {
 var gatedKinds = map[string]bool{
 	KindExec: true, KindRunbook: true, KindPatches: true,
 	KindSecretDelivery: true, KindSecretMaterial: true, KindUpdate: true,
+	KindScan: true,
 }
 
 func parseCosigs(raw json.RawMessage) ([]cosig, bool) {
