@@ -236,17 +236,18 @@ certs under `certs/`).
 ## Background features
 
 Alongside the heartbeat, `sencai-agent start` launches several staggered background
-goroutines (delayed after startup so they don't step on each other's toes, then periodic every 24h).
+goroutines (the three scans start a random while after the first gateway connection, so a fleet that restarts together does not scan together; then periodic every 24h plus up to 5 %, see
+[`internal/scanrun/schedule.go`](internal/scanrun/schedule.go); a restart of the agent starts them again).
 All of them are subject to the deny-by-default capability whitelist (see
 [Security / Supply-chain](#security--supply-chain)) — the server must explicitly grant
 the given capability, otherwise the scan/action does not run.
 
 | Feature | Package | Start delay | Period | Capability |
 |--------|---------|-------------|---------|-----------|
-| Patch scan | `internal/patch` | 5 min | 24 h | `patch_management:scan` |
+| Patch scan (runs `apt-get update` on apt hosts: refreshes the package lists, takes the apt lock, up to 2 min; installs nothing) | `internal/patch` | 2 to 4 min after the first gateway connection (5 min after start if the gateway is unreachable) | 24 h + up to 5 % | `patch_management:scan` |
 | Patch apply (reactive, see below) | `internal/patch` | — | — (server-push) | `patch_management:apply` + maintenance window |
-| Software inventory + EOL detection (endoflife.date API) | `internal/inventory` | 10 min | 24 h | `inventory:scan` |
-| CIS/Lynis hardening scan | `internal/cis` | 15 min | 24 h | — (runs locally, requires the `lynis` binary on the host) |
+| Software inventory + EOL detection (endoflife.date API) | `internal/inventory` | 60 to 120 s after the first gateway connection (10 min after start if the gateway is unreachable) | 24 h + up to 5 % | `inventory:scan` |
+| CIS/Lynis hardening scan | `internal/cis` | 3 to 6 min after the first gateway connection (15 min after start if the gateway is unreachable) | 24 h + up to 5 % | — (runs locally, requires the `lynis` binary on the host) |
 | Log shipping to Loki (journald + files, PII redaction) | `internal/logshipper` | immediately, 5 min tick | 5 min | `log_shipping:system` / `log_shipping:app` + `log_shipping_enabled: true` in config.yaml |
 | Prometheus Pushgateway export (opt-in) | `internal/pushgateway` | on every heartbeat | 30 s | — (opt-in via `SENCAI_PUSHGATEWAY_URL`) |
 | Alert-triggered runbook executor | `internal/runbook` | reactive (server-push) | — | `runbook:execute` |

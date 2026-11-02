@@ -79,7 +79,7 @@ internal/
   logshipper/                  # log shipping to Loki with PII redaction
   metrics/collector.go        # gopsutil collection (cpu/mem/disk/host)
   patch/                      # patch scan + apply + maintenance window
-  scanrun/                    # one run of a scan kind at a time (daily timer + on-demand `scan` command share it); Periodic = first scan ~60 s / 2 min / 3 min after the first gateway connection, then 24 h
+  scanrun/                    # one run of a scan kind at a time (daily timer + on-demand `scan` command share it); Periodic = first scan 60 to 120 s / 2 to 4 min / 3 to 6 min after the first gateway connection, then 24 h + up to 5 %; Reporter = the first result of a process is offered again while only the capability lease is missing
   netproxy/                   # HTTPS_PROXY / NO_PROXY for the gateway link and enrollment (http:// proxies only), credential scrubbing; proxytest/ = test CONNECT proxy + CA
   spool/                      # on-disk newest-per-kind spool of scan results kept while offline (root-safe: O_NOFOLLOW, owner/mode checks, 8 MiB)
   outcap/                     # bounded output capture for exec / runbook subprocesses
@@ -1388,15 +1388,44 @@ unknown type and is ignored. `ws/scan.go` checks the local capability per scan (
 `patch_management:scan`) and calls the `scanrun.Runner` that `cmd/start.go` also feeds from its
 daily timer. A request during a running scan is coalesced into ONE follow-up run that starts after
 it (not attached to the running scan, which began before the request). Nothing is acknowledged
-back; the agent only logs `started` / `coalesced` / `refused`. Level 2 is shared with the planned
-patch v2 kinds (VM-A02): do not change the number when merging, ship both in one release. Scoped
-command keys (`Key.Scope`) must list `scan` to be allowed to send it.
+back; the agent only logs `started` / `coalesced` / `refused`. The scans install and remove nothing
+and change no setting, but they are not free of effect on the host: the inventory scan reads the
+package database (and asks endoflife.date for end-of-life dates), the patch scan runs `apt-get
+update` on apt hosts (refreshes the package lists, takes the apt lock, up to 2 minutes). The
+embedded command keys carry no scope, so the production key can send `scan`; a scoped extra key
+delivered by a trust update (for example the short quarantine-only JIT keys) cannot (`scope_violation`).
 
-**First scans.** `scanrun.Periodic` starts the first inventory / patch / CIS scan 60 s / 2 min / 3 min
-(+ up to 5 s jitter) after the first gateway connection (`Client.FirstConnected`), falls back to the
-old process-start deadlines (10 / 5 / 15 min) if the gateway is never reachable, then repeats every
-24 h. A restart starts the schedule again, so restarting an agent is a way to get data fast.
-Config: `first_scan_inventory_seconds`, `first_scan_patches_seconds`, `first_scan_cis_seconds`;
+**Command protocol levels (contract with the fix program, binding for VM-A02).** VM-204 lands first:
+agent `ProtoVersion = 2` (backend `ProtoScan = 2`) for the signed kind `scan`; `ProtoSigned = 1` stays.
+Levels are cumulative and monotone: level N verifies every kind introduced at levels <= N and none
+above. So the patch v2 kinds of the fix program (VM-A02, `patch_preview` / `patch_apply` /
+`gate_check`) take level **3**; the backend's `planV2` requires `>= ProtoPatchV2` (3) while
+`DispatchScan` keeps requiring `>= ProtoScan` (2). VM-A02 must change these tests to 3 when it lands:
+`TestStatusReportsProtocolLevelTwoBecauseThisBuildVerifiesScan` (rename it) and
+`TestStatusReportsWhatTheBackendNeeds` in `internal/fleetsig`, the protocol assertion in
+`internal/ws/fleet_test.go`, and in sencai-backend `TestProtocolLevelThatCarriesScan`
+(`internal/fleetsign`).
+
+**Rescans after an apply go through the SAME runners (contract with the fix program, D23).** The
+post-apply rescan of the fix program (`PostApplyRescan`, fix-design D23 / 8.5.5) must call
+`Request()` on the `scanrun.Runner` objects that `cmd/start.go` registers (the same ones the daily
+timer and the on-demand `scan` command use, `client.SetScanRunner`), and must NOT call
+`inventory.Collect` / `patch.Scan` itself. A second code path that collects on its own lets two
+scans of one kind run side by side and loses the coalescing guarantee (one run per kind at a time;
+a request that arrives during a run queues exactly one follow-up that starts after the request,
+which is also the scan whose `collected_at` can be later than the apply's `finished_at`).
+
+**First scans.** `scanrun.Periodic` starts the first inventory / patch / CIS scan 60 to 120 s /
+2 to 4 min / 3 to 6 min after the first gateway connection (`Client.FirstConnected`): the base delay
+plus a random share of the SAME base delay (`scanrun.NewSchedule`, so a fleet behind one gateway that
+restarts together does not scan in the same seconds), falls back to the old process-start deadlines
+(10 / 5 / 15 min) if the gateway is never reachable, then repeats every 24 h plus a fresh random
+0 to 5 % (the phases of a fleet keep spreading instead of staying locked). The first RESULT of a
+process is offered again every 30 s, at most 10 times, when the upload was refused only because the
+capability lease has not arrived yet (`scanrun.Reporter`, `ws.ReportCapabilityMissing`): the lease
+is pushed after the connection, and a quick scan at +60 s may be finished before it. A restart starts
+the schedule again, so restarting an agent is a way to get data fast. Config:
+`first_scan_inventory_seconds`, `first_scan_patches_seconds`, `first_scan_cis_seconds`;
 environment `SENCAI_FIRST_SCAN_INVENTORY_SECONDS`, `_PATCHES_SECONDS`, `_CIS_SECONDS` (win over the file;
 1..86400, anything else is ignored with a log line).
 
@@ -1765,7 +1794,7 @@ log_file_patterns:
   - /var/log/*.log
 org_id: ""
 docker_socket_path: /var/run/docker.sock
-# optional: seconds after the first gateway connection (defaults 60 / 120 / 180)
+# optional: base seconds after the first gateway connection (defaults 60 / 120 / 180; a random share of the same value is added)
 # first_scan_inventory_seconds: 60
 # first_scan_patches_seconds: 120
 # first_scan_cis_seconds: 180
