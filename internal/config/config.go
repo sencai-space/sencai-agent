@@ -58,6 +58,15 @@ type Config struct {
 	// means the default "/var/run/docker.sock" — see Load() below.
 	DockerSocketPath string `yaml:"docker_socket_path"`
 
+	// First scan delays, in seconds after the gateway connection first comes up
+	// (internal/scanrun.ResolveFirstDelays). 0 = the default: inventory 60, patch scan
+	// 120, CIS 180. The environment (SENCAI_FIRST_SCAN_INVENTORY_SECONDS,
+	// _PATCHES_SECONDS, _CIS_SECONDS) overrides these; a value outside 1..86400 is
+	// ignored with a log line. The cadence after the first scan (24 h) is not configurable.
+	FirstScanInventorySeconds int `yaml:"first_scan_inventory_seconds,omitempty"`
+	FirstScanPatchesSeconds   int `yaml:"first_scan_patches_seconds,omitempty"`
+	FirstScanCISSeconds       int `yaml:"first_scan_cis_seconds,omitempty"`
+
 	// Probes is the current set of operator-defined custom probes, delivered
 	// via the server-push "probes_update" message and persisted the same way as
 	// Capabilities (Module B, FLEET.B.05/B.06). Each element is re-validated

@@ -164,6 +164,26 @@ type Client struct {
 	// connect, so results of one kind go out in the order they were produced and
 	// none goes out twice. Lock order: deliverMu, then mu.
 	deliverMu sync.Mutex
+
+	// connUp is closed on the FIRST successful connection to the gateway and never
+	// reopened; the scan schedule (internal/scanrun.Periodic) counts its first-scan
+	// delays from it. Created lazily so a Client built as a literal (tests) works.
+	connUp     chan struct{}
+	connUpInit sync.Once
+	connUpMark sync.Once
+}
+
+// FirstConnected returns a channel that is closed when the agent's connection to the
+// gateway first comes up (and stays closed across reconnects). Always the same
+// channel.
+func (c *Client) FirstConnected() <-chan struct{} {
+	c.connUpInit.Do(func() { c.connUp = make(chan struct{}) })
+	return c.connUp
+}
+
+func (c *Client) markConnected() {
+	c.FirstConnected()
+	c.connUpMark.Do(func() { close(c.connUp) })
 }
 
 // New creates a client over the given configuration and the version of the
@@ -440,6 +460,7 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer, wsURL st
 		return fmt.Errorf("dial %s: %w", wsURL, err)
 	}
 	log.Println("ws: connected")
+	c.markConnected()
 
 	c.mu.Lock()
 	c.conn = conn

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"os"
 	"os/exec"
 	"os/signal"
 	"syscall"
@@ -15,6 +16,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/inventory"
 	"github.com/sencai/sencai-agent/internal/logshipper"
 	"github.com/sencai/sencai-agent/internal/patch"
+	"github.com/sencai/sencai-agent/internal/scanrun"
 	"github.com/sencai/sencai-agent/internal/ws"
 )
 
@@ -48,61 +50,54 @@ func runStart(cmd *cobra.Command, args []string) error {
 
 	client := ws.NewAt(cfg, AgentVersion, configPath)
 
-	// Patch-scan goroutine: scans for available updates once every 24h.
-	go func() {
-		ticker := time.NewTicker(24 * time.Hour)
-		defer ticker.Stop()
-		// Initial scan after 5 min (startup grace period)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(5 * time.Minute):
-		}
-		for {
-			result := patch.Scan(ctx)
-			if result.Error != "" {
-				log.Printf("patch scan error: %s", result.Error)
-			} else {
-				log.Printf("patch scan: %d updates available (mgr=%s)", len(result.Packages), result.PackageMgr)
-			}
-			client.SendPatchScanResult(result)
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
+	// Scans. Each kind has a scanrun.Runner (one run at a time, whoever asks) and a
+	// scanrun.Periodic driver. The first scan runs a short while after the gateway
+	// connection first comes up (inventory ~60 s, patch scan ~2 min, CIS ~3 min, each
+	// plus a few seconds of jitter), so a freshly enrolled or restarted host shows data
+	// within minutes, not after ten. The old process-start deadlines (5/10/15 min) stay
+	// as a fallback for a gateway that is unreachable. After the first scan the cadence
+	// is 24 h, as before. See internal/scanrun/schedule.go.
+	delays, delayWarnings := scanrun.ResolveFirstDelays(cfg.FirstScanInventorySeconds, cfg.FirstScanPatchesSeconds,
+		cfg.FirstScanCISSeconds, os.Getenv)
+	for _, w := range delayWarnings {
+		log.Printf("scan schedule: %s", w)
+	}
+	log.Printf("scan schedule: first scans %s (inventory), %s (patch scan), %s (CIS) after the gateway connection, then every %s",
+		delays.Inventory, delays.Patches, delays.CIS, scanrun.DefaultInterval)
+	gatewayUp := client.FirstConnected()
+	clock := scanrun.RealClock()
 
-	// Inventory goroutine: collects the software list once every 24h.
-	go func() {
-		ticker := time.NewTicker(24 * time.Hour)
-		defer ticker.Stop()
-		// Initial scan after 10 min (give patch scan a head start)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(10 * time.Minute):
+	// Patch scan.
+	patchRunner := scanrun.New(ctx, "patches", func(ctx context.Context) {
+		result := patch.Scan(ctx)
+		if result.Error != "" {
+			log.Printf("patch scan error: %s", result.Error)
+		} else {
+			log.Printf("patch scan: %d updates available (mgr=%s)", len(result.Packages), result.PackageMgr)
 		}
-		for {
-			result := inventory.Collect(ctx, cfg.DockerSocketPath)
-			if result.Error != "" {
-				log.Printf("inventory scan error: %s", result.Error)
-			} else {
-				log.Printf("inventory: %d packages collected", len(result.Packages))
-			}
-			// EOL check (non-blocking, uses external API)
-			if len(result.Packages) > 0 {
-				result.EOLFindings = inventory.CheckEOL(ctx, result.Packages)
-			}
-			client.SendInventoryResult(result)
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
+		client.SendPatchScanResult(result)
+	})
+	go scanrun.Periodic(ctx, clock, gatewayUp, scanrun.Schedule{
+		First: delays.Patches, Jitter: scanrun.DefaultJitter, Fallback: scanrun.FallbackPatches, Interval: scanrun.DefaultInterval,
+	}, patchRunner)
+
+	// Software inventory.
+	inventoryRunner := scanrun.New(ctx, "inventory", func(ctx context.Context) {
+		result := inventory.Collect(ctx, cfg.DockerSocketPath)
+		if result.Error != "" {
+			log.Printf("inventory scan error: %s", result.Error)
+		} else {
+			log.Printf("inventory: %d packages collected", len(result.Packages))
 		}
-	}()
+		// EOL check (non-blocking, uses external API)
+		if len(result.Packages) > 0 {
+			result.EOLFindings = inventory.CheckEOL(ctx, result.Packages)
+		}
+		client.SendInventoryResult(result)
+	})
+	go scanrun.Periodic(ctx, clock, gatewayUp, scanrun.Schedule{
+		First: delays.Inventory, Jitter: scanrun.DefaultJitter, Fallback: scanrun.FallbackInventory, Interval: scanrun.DefaultInterval,
+	}, inventoryRunner)
 
 	// Log shipping goroutine: ships logs to Loki every 5 minutes.
 	// Runs only if LokiURL is configured; cfg.LogShippingEnabled
@@ -112,21 +107,11 @@ func runStart(cmd *cobra.Command, args []string) error {
 	// (internal/ws) takes effect on the next cycle without restarting the agent.
 	go logshipper.RunShipperWithCaps(ctx, cfg, client.EffectiveCaps)
 
-	// CIS scan goroutine: Lynis hardening audit once every 24h.
-	go func() {
-		if _, err := exec.LookPath("lynis"); err != nil {
-			log.Println("cis: lynis not installed, skipping CIS scans")
-			return
-		}
-		ticker := time.NewTicker(24 * time.Hour)
-		defer ticker.Stop()
-		// Initial scan after 15 min (give the patch+inventory scans a head start)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(15 * time.Minute):
-		}
-		for {
+	// CIS scan: Lynis hardening audit once every 24h (only when lynis is installed).
+	if _, err := exec.LookPath("lynis"); err != nil {
+		log.Println("cis: lynis not installed, skipping CIS scans")
+	} else {
+		cisRunner := scanrun.New(ctx, "cis", func(ctx context.Context) {
 			result := cis.Run(ctx)
 			if result.Error != "" {
 				log.Printf("cis scan error: %s", result.Error)
@@ -135,13 +120,11 @@ func runStart(cmd *cobra.Command, args []string) error {
 					result.HardeningScore, result.TotalTests, result.WarningCount, result.SuggestionCount)
 			}
 			client.SendCISScanResult(result)
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
+		})
+		go scanrun.Periodic(ctx, clock, gatewayUp, scanrun.Schedule{
+			First: delays.CIS, Jitter: scanrun.DefaultJitter, Fallback: scanrun.FallbackCIS, Interval: scanrun.DefaultInterval,
+		}, cisRunner)
+	}
 
 	// Custom-probe goroutine: runs operator-defined probes (Module B,
 	// FLEET.B.06) on their own, per-probe intervals. Unlike the
