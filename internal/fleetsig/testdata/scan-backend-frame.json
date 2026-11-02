@@ -1,0 +1,15 @@
+{
+  "agent_id": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+  "cid": "scanreq0000000000000001",
+  "desc": "A scan command sealed by sencai-backend internal/fleetsign (Sealer.Seal, ScanArgs) with a throwaway key; the agent's verifier must accept it.",
+  "frame": "{\"type\":\"signed_command\",\"v\":1,\"kid\":\"79fd721f213a7fc2f1885e4f541bc765e27830504b2e0ef112d216d88918cb99\",\"payload\":\"eyJ2IjoxLCJraW5kIjoic2NhbiIsImtpZCI6Ijc5ZmQ3MjFmMjEzYTdmYzJmMTg4NWU0ZjU0MWJjNzY1ZTI3ODMwNTA0YjJlMGVmMTEyZDIxNmQ4ODkxOGNiOTkiLCJhaWQiOiJhMWIyYzNkNGU1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5MCIsIm9pZCI6IjBhMWIyYzNkNGU1ZjYwNzE4MjkzYTRiNWM2ZDdlOGY5IiwiY2lkIjoic2NhbnJlcTAwMDAwMDAwMDAwMDAwMDEiLCJqdGkiOiIyMTA0N2U0YzhiOWUyY2E2YmQyMzY1YzBhOGQ5NWZkOSIsImlhdCI6MTc5MDAwMDAwMCwiZXhwIjoxNzkwMDAwMzAwLCJieSI6eyJhY3QiOiJ1c2VyIiwic3ViIjoiNDIiLCJyZXEiOiJyZXEtMSJ9LCJ3aHkiOiJ2ZXJpZnkgdGhlIGZpeCIsImFyZ3MiOnsic2NhbnMiOlsiaW52ZW50b3J5IiwicGF0Y2hlcyJdfX0\",\"sig\":\"MEYCIQChTlvMeKEgbLV66NAwbqcagkaxLtLkBfuexCy1BOnAzAIhALceO1QAOzxXx8uGeY2hhikpQj1BXg4GZhzYpj3CsgzD\"}",
+  "generated": "sencai-backend VM-204, fleetsign.Sealer",
+  "kid": "79fd721f213a7fc2f1885e4f541bc765e27830504b2e0ef112d216d88918cb99",
+  "now": 1790000000,
+  "org_id": "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+  "pub_pem": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9bBmfGBUYuryzzfsxKdTYBythj6w\nj8j1Ixs82xe0zC3L/9+aQ1JlPY0HK3atWHTGDO68mW6ZgJPxf+GvwbMT2Q==\n-----END PUBLIC KEY-----\n",
+  "scans": [
+    "inventory",
+    "patches"
+  ]
+}

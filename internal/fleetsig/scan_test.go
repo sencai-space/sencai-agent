@@ -1,8 +1,11 @@
 package fleetsig
 
 import (
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // VM-204: the "scan" command kind. It asks the agent to run an inventory scan and/or a
@@ -122,5 +125,60 @@ func TestStatusReportsProtocolLevelTwoBecauseThisBuildVerifiesScan(t *testing.T)
 func TestTheScanNamesAreTheClosedSetTheAgentCanRun(t *testing.T) {
 	if strings.Join(ScanNames(), ",") != "inventory,patches" {
 		t.Fatalf("scan names %v", ScanNames())
+	}
+}
+
+// A scan command sealed by the real backend code (sencai-backend internal/fleetsign,
+// Sealer.Seal with ScanArgs, a throwaway key) must be accepted by this verifier. The
+// fixture is the exact frame the backend produced (regenerate it from sencai-backend's
+// fleetsign.Sealer if the wire shape of the scan kind ever changes); the two repositories
+// share the wire shape only through such a fixture.
+func TestAScanFrameSealedByTheBackendIsAccepted(t *testing.T) {
+	raw, err := os.ReadFile("testdata/scan-backend-frame.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fx struct {
+		Now     int64    `json:"now"`
+		AgentID string   `json:"agent_id"`
+		CID     string   `json:"cid"`
+		Scans   []string `json:"scans"`
+		PubPEM  string   `json:"pub_pem"`
+		Frame   string   `json:"frame"`
+	}
+	if err := json.Unmarshal(raw, &fx); err != nil {
+		t.Fatal(err)
+	}
+	key, err := ParsePublicKeyPEM(fx.PubPEM, RoleCommand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks, err := NewKeySetFromKeys(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := fx.Now
+	mk := func(agent string) *Verifier {
+		return New(Options{AgentID: agent, Mode: ModeRequired, Keys: ks, Store: &MemStore{}, Now: func() time.Time { return time.Unix(now+5, 0) }})
+	}
+
+	res := mk(fx.AgentID).Process([]byte(fx.Frame))
+	if !res.Accepted || res.Cmd == nil || res.Cmd.Kind != KindScan || res.Cmd.CID != fx.CID {
+		t.Fatalf("the backend's scan frame was refused: %v", res)
+	}
+	var args struct {
+		Scans []string `json:"scans"`
+	}
+	if err := json.Unmarshal(res.Cmd.Args, &args); err != nil || strings.Join(args.Scans, ",") != strings.Join(fx.Scans, ",") {
+		t.Fatalf("args %s (%v), want %v", res.Cmd.Args, err, fx.Scans)
+	}
+
+	// the same bytes for another agent, or after the lifetime ended, are refused
+	if r := mk("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").Process([]byte(fx.Frame)); r.Accepted || r.Reason != WrongAgent {
+		t.Fatalf("another agent: %v", r)
+	}
+	now += 3600
+	if r := mk(fx.AgentID).Process([]byte(fx.Frame)); r.Accepted || r.Reason != Expired {
+		t.Fatalf("an hour later: %v", r)
 	}
 }
