@@ -285,7 +285,11 @@ jobs:
       - name: Sign artifacts (GCP KMS)
         run: |
           cd dist
-          for f in sencai-agent-linux-* sencai-agent_*.deb sencai-agent_*.rpm \
+          # Explicit binary names, NOT `sencai-agent-linux-*`: once the first .sig exists
+          # that glob also matches `sencai-agent-linux-amd64.sig`, and the verify step
+          # below would then look for `sencai-agent-linux-amd64.sig.sig` and fail.
+          for f in sencai-agent-linux-amd64 sencai-agent-linux-arm64 \
+                   sencai-agent_*.deb sencai-agent_*.rpm \
                    sbom.spdx.json install.sh checksums.txt; do
             echo "signing ${f}"
             cosign sign-blob --yes --key "${KMS_KEY_URI}" \
@@ -305,7 +309,10 @@ jobs:
         run: |
           cd dist
           failed=0
-          for f in sencai-agent-linux-* sencai-agent_*.deb sencai-agent_*.rpm \
+          # Same explicit list as the signing step (the .sig files exist by now, so a
+          # `sencai-agent-linux-*` glob would also pick up `sencai-agent-linux-amd64.sig`).
+          for f in sencai-agent-linux-amd64 sencai-agent-linux-arm64 \
+                   sencai-agent_*.deb sencai-agent_*.rpm \
                    sbom.spdx.json install.sh checksums.txt; do
             if cosign verify-blob --key cosign.pub --signature "${f}.sig" "${f}"; then
               echo "OK  ${f}"
