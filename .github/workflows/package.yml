@@ -56,10 +56,18 @@ jobs:
             -o sencai-agent .
           ./sencai-agent --version || true
 
+      # Pinned release tarball + SHA-256 (same as release.yml): the old installer-script host
+      # (install.goreleaser.com) no longer resolves.
       - name: Install nfpm
         run: |
-          curl -sfL https://install.goreleaser.com/github.com/goreleaser/nfpm.sh \
-            | sh -s -- -b /usr/local/bin v2.37.1
+          set -euo pipefail
+          NFPM_VERSION=2.37.1
+          NFPM_SHA256=3e1fe85c9a224a221c64cf72fc19e7cd6a0a51a5c4f4b336e3b8eccd417116a3
+          curl -fsSL -o /tmp/nfpm.tar.gz \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          echo "${NFPM_SHA256}  /tmp/nfpm.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/nfpm.tar.gz -C /usr/local/bin nfpm
+          nfpm --version
 
       - name: Build packages
         env:
