@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set version
-        run: echo "VERSION=${{ github.event.inputs.version || '0.0.0-dev' }}" >> $GITHUB_ENV
+        run: echo "VERSION=${{ github.event.inputs.version || '0.0.0-dev' }}" >> "$GITHUB_ENV"
 
       - uses: actions/setup-go@v5
         with:
