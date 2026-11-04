@@ -99,7 +99,7 @@ internal/
 .github/
   workflows/ci.yml            # PR build: go build + vet + test
   workflows/release.yml       # release: cross-compile + cosign KMS (key-based) signing + SBOM + GHCR push + GCS mirror
-  workflows/package.yml       # .deb/.rpm packages via nfpm + GPG signing
+  workflows/package.yml       # manual dispatch only: unsigned .deb/.rpm via nfpm as a workflow artifact (never published)
 nfpm.yaml                     # nfpm configuration for .deb/.rpm packages
 scripts/postinstall.sh        # deb/rpm postinstall — systemctl enable
 scripts/preremove.sh          # deb/rpm preremove — systemctl stop
@@ -803,7 +803,9 @@ IAM grants) lives outside this repository, in internal documentation.
 
 ### CI/CD — cosign (KMS key-based) + SBOM
 
-`.github/workflows/release.yml` runs on a `v*` tag push, or manually.
+`.github/workflows/release.yml` runs on a `v*` tag push, or manually (`workflow_dispatch`, input `version`).
+**Use the dispatch:** every commit in this repo carries the skip-CI directive, and a tag push whose tagged commit has
+it starts nothing (this is why `v0.1.0` and `v0.2.0` never produced a run). `RELEASE.md`, section 2, has the command.
 
 Steps:
 
@@ -976,9 +978,10 @@ enrollment response and in `capabilities_update` frames without a
 signature. Whoever controls the gateway or the backend can therefore grant
 `exec` and run anything; the package comment used to claim the opposite.
 Signed commands and capabilities (see "Signed commands" below) are the answer;
-they are in this agent, but the backend does not sign yet and the compiled-in
-keys are test keys, so until both exist `FLEET_DISPATCH_ENABLED` staying closed
-in production is what compensates.
+they are in this agent, but the compiled-in command key is a bootstrap key nobody
+can sign with and the backend's signer is not in use in production, so until the
+production command key is in place `FLEET_DISPATCH_ENABLED` staying closed in
+production is what compensates.
 
 **`probe` differs from `patch_management:scan`/`inventory:scan`/`cis:scan`
 above:** for those, the local scan always runs — the capability only
@@ -1373,9 +1376,10 @@ handlers; their local capability gates stay as the second layer.
 - Never log text taken from an envelope unquoted or untruncated (`%q`, `trimLog`): `by.sub` may
   contain spaces and `=`.
 - `internal/update/cosign.pub` (release) and the fleet keys are disjoint; `check-fleet-keys.sh` and a test enforce it.
-- The embedded keys are TEST keys until production keys exist. `EmbeddedHasTestKeys()` drives the
-  startup warning, `signing status`, the `enroll` default (`auto` for a test-key build) and the
-  release guard. A build whose keys are test keys cannot verify anything real.
+- Since 2026-11-04 the embedded keys are production keys (see "Embedded fleet keys" below). A build that
+  carries the published TEST keys (the key files as they were before that date) is recognised by
+  `EmbeddedHasTestKeys()`, which drives the startup warning, `signing status`, the `enroll` default
+  (`auto` for a test-key build) and the release guard; such a build cannot verify anything real.
 - `autoSunsetUnixStr` is set only by `-ldflags -X` in `release.yml`; `0` means no sunset.
 - `min_version` rises when the running build verifies a signed envelope; it is the anti-downgrade
   floor of the commanded update. It is not a substitute for the planned `update-pending` marker.
@@ -1428,6 +1432,31 @@ the schedule again, so restarting an agent is a way to get data fast. Config:
 `first_scan_inventory_seconds`, `first_scan_patches_seconds`, `first_scan_cis_seconds`;
 environment `SENCAI_FIRST_SCAN_INVENTORY_SECONDS`, `_PATCHES_SECONDS`, `_CIS_SECONDS` (win over the file;
 1..86400, anything else is ignored with a log line).
+
+### Embedded fleet keys (2026-11-04, VM-206)
+
+`internal/fleetsig/fleet-roots.pub` holds two production trust roots and `command-keys.pub` one bootstrap command key
+(ECDSA P-256). Their identifiers (the `kid` is the SHA-256 of the SPKI DER) are listed in `RELEASE.md`, section 6;
+`signing status` prints the first 16 hex characters of the trusted command key's `kid`.
+
+- **Custody.** The two roots were generated on the maintainer's machine on 2026-11-04 (OpenSSL, P-256). Before the
+  first customer host is enrolled their private halves must be moved to separate offline media and every other copy
+  wiped; nothing here claims that has happened. While both remain on one machine, compromise of that machine means
+  both roots are compromised, and both roots can sign a `trust_update` that adds an attacker's command key to every
+  agent that trusts them, i.e. root on every such host; for a host in `required` mode there is no remote way back,
+  because the update command is itself a signed command.
+- **The command key cannot order anything.** The bootstrap command key has no private half: it was destroyed at
+  generation. It exists to satisfy the release guard and the self-test. A host running this build in `required` mode
+  (the `enroll` default for a production-keyed build) therefore stays at `["monitor"]`: heartbeat and metrics only,
+  no scans, exec, patching or log shipping, until it receives a signed capability lease from a key it trusts.
+- **How the production command key (Vault Transit) arrives:** either a later release compiles its public half into
+  `command-keys.pub` (the simplest, and the only way that needs no tooling), or a `trust_update` signed by **both**
+  roots adds it (the operator tool `fleet-trust` that assembles that frame does not exist yet; the backend also needs the
+  `fleet-trust` ConfigMap mounted at `FLEET_TRUST_DIR`, `/etc/fleet-trust`). A development host can trust a dev key
+  today without any of that: `SENCAI_AGENT_ALLOW_EXTRA_KEYS=true` in the service environment and
+  `extra-command-keys.pub` in the config directory (`install.sh --extra-keys-dir`).
+- **Protocol level.** This build reports command protocol level 2 (`scan`). The patch kinds of the fix program
+  (VM-A02) need level 3, i.e. a further agent release; see "Command protocol levels" above.
 
 **Not implemented here (from the same design, deferred):** the second trust-update channel (hourly
 download from locations independent of the gateway), `update-pending` + return to `.bak` +

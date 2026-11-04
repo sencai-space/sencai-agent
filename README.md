@@ -622,8 +622,12 @@ sudo sencai-agent signing reset --yes # clear replay memory/leases/fence; keeps 
 `SENCAI_AGENT_ALLOW_EXTRA_KEYS=true` in the service environment (development hosts only,
 `install.sh --extra-keys-dir`) makes the agent also trust `extra-roots.pub` and
 `extra-command-keys.pub` from the config directory. The keys compiled into this repository
-are currently the published TEST keys; a release tag is refused until production keys replace
-them (`scripts/check-fleet-keys.sh --release`). Details: `CLAUDE.md`, "Signed commands".
+are production keys: two trust roots and one bootstrap command key (identifiers in
+`RELEASE.md`, section 6). The bootstrap command key has no private half, so a build that
+carries only it cannot be ordered to do anything until the production command key arrives with
+a later release or a `trust_update` signed by both roots. A release build that still carried
+the published TEST keys is refused (`scripts/check-fleet-keys.sh --release`). Details:
+`CLAUDE.md`, "Signed commands".
 
 ---
 

@@ -34,20 +34,58 @@ is no path that falls back to publishing something unsigned.
 
 ## 2. Cutting a release
 
-CI minutes are a shared, exhausted resource until 2026-09-02, and every commit
-here carries `[skip ci]`. The release workflow has **no push trigger** — it runs
-only for a tag, on purpose.
+The release workflow has **no push-to-branch or pull-request trigger**. It starts for a
+`v*` tag push or for a manual dispatch (`workflow_dispatch`, input `version`, including
+the leading `v`).
+
+**The skip-CI trap: use the dispatch, not the tag push.** Every commit in this repository
+carries the skip-CI directive (the `commit-msg` hook appends it), and GitHub does not start
+a push-triggered workflow for a commit whose message carries it. A tag push whose tagged
+commit has the directive therefore starts nothing: `v0.1.0` and `v0.2.0` were tagged that way
+and the workflow has never run for either. A dispatch is not subject to the directive.
 
 ```bash
-# 1. Land the release notes in CHANGELOG.md under a real version heading.
-# 2. Tag and push. This is the only thing that starts a release.
-git tag -a v0.1.0 -m "sencai-agent v0.1.0"
-git push origin v0.1.0
+# 1. Land the release notes in CHANGELOG.md under a real version heading and push main.
+# 2. Tag that commit and push the tag. This starts nothing; it gives the dispatch a ref.
+git tag -a v0.3.0 -m "sencai-agent v0.3.0"
+git push origin v0.3.0
+# 3. Dispatch the workflow ON THE TAG and watch it.
+gh workflow run release.yml --ref v0.3.0 -f version=v0.3.0
+gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
 ```
 
-A prerelease tag (`v0.2.0-rc1`) is published to its own versioned path and marked
-as a prerelease on GitHub, but is **not** promoted to `/latest/` — otherwise every
-new customer install would pick up a release candidate.
+`--ref` decides which commit is built, `-f version=` decides what the artifacts and the GitHub
+Release are called. For a stable version the workflow requires both to name the same tag and
+refuses a dispatch from a branch. If a tag push *did* start a run (the tagged commit carries no
+directive), let that run finish and do not dispatch a second one.
+
+**Never publish one version twice.** Every run stamps the build time plus 30 days into the
+binary (the `auto` signing sunset, see `CLAUDE.md`, "Signed commands"), so a second run of the
+same version produces different binaries with different SHA-256 and overwrites the first one's
+files in the bucket and in `/latest/`. A failed run that got as far as the upload needs the
+versioned path inspected (and cleaned) before the next attempt.
+
+A prerelease tag (`v0.3.0-rc1`) is published to its own versioned path and marked as a
+prerelease on GitHub, but is **not** promoted to `/latest/` — otherwise every new customer
+install would pick up a release candidate. `install.sh` can still install it explicitly, with
+`BINARY_URL` and `CHECKSUMS_URL` pointing at the versioned path (`SIG_URL` defaults to
+`BINARY_URL.sig`).
+
+**Fleet keys and the `FLEET_ALLOW_TEST_KEYS` variable.** The first gate of the workflow runs
+`scripts/check-fleet-keys.sh --release`, which refuses a build whose key files contain the
+published TEST keys. The workflow reads the repository **variable** `FLEET_ALLOW_TEST_KEYS`
+(Settings, Secrets and variables, Variables; unset by default) and passes it to that script;
+only the value `true` lets a *pre-production* tag carry the test keys. The key files carry
+production keys since v0.3.0, so leave the variable unset.
+
+**The agent release stays on GCP.** The signing key (`agent-signing` in KMS) and the download
+bucket (`sencai-agent-downloads`) are in Google Cloud, the agent hardcodes the bucket URL
+(`update.DownloadBaseURL`, `install.sh`) and pins the key, and the key is not exportable.
+Moving the Sencai platform to Hetzner does not move them: the GCP project and its billing have
+to stay alive for as long as agents run in the field.
+
+**Protocol level.** v0.3.0 reports command protocol level 2 (the signed `scan` kind). The patch
+kinds of the fix program (VM-A02) need level 3 and therefore a further agent release.
 
 ### What a release produces
 
@@ -80,6 +118,10 @@ Published to the GitHub Release, to
    customer runs*, before anything is published.
 6. **Incomplete artifact set** — every expected file must exist, be non-empty,
    and have a signature.
+7. **Test keys in the fleet key files** — `scripts/check-fleet-keys.sh --release`
+   (see "Fleet keys and the `FLEET_ALLOW_TEST_KEYS` variable" above), and the pinned
+   release key check `scripts/check-pinned-key.sh` against the key exported from KMS.
+8. **A stable version that is not dispatched on its own tag.**
 
 ---
 
@@ -163,7 +205,38 @@ intermediate release leaves every deployed agent unable to verify updates.
 one (`SENCAI_AGENT_ALLOW_DOWNGRADE=true` on the host, or `sencai-agent update
 --allow-downgrade`, for a deliberate rollback).
 
-**What is still not covered** — the commands and capabilities the gateway pushes
-over the WS channel are not signed by a long-lived key, so a compromised gateway
-or backend can still direct what an enrolled agent does (including offering it a
-signed, higher version). Tracked in `zranitelnosti.md` section 5.3.
+**Commands are a separate trust chain.** What the gateway pushes over the WebSocket
+(commands, capability leases, the update order) is not trusted on the strength of the gateway:
+privileged messages are accepted only in a `signed_command` envelope verified against the
+fleet keys compiled into the agent (`CLAUDE.md`, "Signed commands"), and the release key above
+is never a fleet key. What is not covered yet: no command can be signed for a v0.3.0 host until
+the production command key is in place (section 6), and a host in `auto` mode accepts unsigned
+privileged frames until it has seen its first signed envelope or until the 30-day sunset
+stamped into the build.
+
+---
+
+## 6. Fleet keys embedded in v0.3.0
+
+`internal/fleetsig/fleet-roots.pub` (two trust roots) and `command-keys.pub` (one bootstrap
+command key) hold ECDSA P-256 keys generated on 2026-11-04. A `kid` is the SHA-256 of the
+key's SubjectPublicKeyInfo DER; `sencai-agent signing status` prints the first 16 hex
+characters of the trusted command key's `kid`.
+
+| Role | `kid` (SHA-256 of the SPKI DER) |
+|---|---|
+| root A | `708b148e1c8f2390e30b3062cd140b1667f1824d053310a8fde5c55303f23335` |
+| root B | `86c8ced7fb9887c5bfbcb9a6c2668971b80038d8a2618ded246d142c4c6562ca` |
+| bootstrap command key | `24cedbe0ef93f2a1d222e71951d4ed023ffc175cbde367ece0da4fe3d3503835` |
+
+Recompute them from a checkout with
+`openssl pkey -pubin -in <one key block> -outform DER | sha256sum`.
+
+- The roots were generated on the maintainer's machine on 2026-11-04. Their private halves
+  must be moved to separate offline media, and every other copy wiped, before the first
+  customer host is enrolled; this document does not claim that has happened.
+- The bootstrap command key has no private half (destroyed at generation). It only satisfies
+  the release guard and the self-test; **a host running v0.3.0 in `required` mode (the default
+  of `enroll` for a production-keyed build) can report but cannot be commanded** until the
+  production command key arrives, either in a later release that compiles it into
+  `command-keys.pub` or through a `trust_update` signed by both roots.
