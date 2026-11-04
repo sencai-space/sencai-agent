@@ -12,6 +12,11 @@ RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w -X github.com/sencai/senca
 
 FROM scratch
 
+# Tells GHCR which repository this package belongs to. A package linked to a repository
+# can be written with that repository's GITHUB_TOKEN (release.yml and ci.yml both push
+# this image with it); an unlinked package needs "Manage Actions access" set by hand.
+LABEL org.opencontainers.image.source="https://github.com/sencai-space/sencai-agent"
+
 # CA certificate bundle. NOT optional, and the reason is measured rather than
 # theoretical: a `FROM scratch` image contains exactly the files copied into
 # it, so a Go binary doing HTTPS finds no root store and every TLS handshake
