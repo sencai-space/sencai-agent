@@ -184,10 +184,22 @@ jobs:
       # and raced this workflow uploading to the same GitHub Release. It also
       # signed with a separate GPG key held in a repo secret; everything is now
       # signed by the one KMS key, so there is no second key to manage.
+      #
+      # Pinned release tarball with a pinned SHA-256, NOT a piped installer script.
+      # The previous `curl https://install.goreleaser.com/... | sh` host no longer
+      # resolves, and without `pipefail` a failed curl feeding an empty `sh` would
+      # have exited 0 and only failed later with "nfpm: command not found". The
+      # checksum below is the one in the upstream v2.37.1 checksums.txt.
       - name: Install nfpm
         run: |
-          curl -sfL https://install.goreleaser.com/github.com/goreleaser/nfpm.sh \
-            | sh -s -- -b /usr/local/bin v2.37.1
+          set -euo pipefail
+          NFPM_VERSION=2.37.1
+          NFPM_SHA256=3e1fe85c9a224a221c64cf72fc19e7cd6a0a51a5c4f4b336e3b8eccd417116a3
+          curl -fsSL -o /tmp/nfpm.tar.gz \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          echo "${NFPM_SHA256}  /tmp/nfpm.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/nfpm.tar.gz -C /usr/local/bin nfpm
+          nfpm --version
 
       - name: Build deb and rpm packages
         env:
@@ -195,12 +207,13 @@ jobs:
         run: |
           chmod +x scripts/postinstall.sh scripts/preremove.sh
           for arch in amd64 arm64; do
-            # nfpm.yaml packages ./sencai-agent; stage the matching binary.
+            # nfpm.yaml packages ./sencai-agent and reads ${NFPM_ARCH} and ${VERSION}
+            # from the environment (VERSION comes from this step's env); stage the
+            # matching binary.
             cp "dist/sencai-agent-linux-${arch}" ./sencai-agent
-            NFPM_ARCH="${arch}" VERSION="${VERSION}" \
-              nfpm package --packager deb --target "dist/sencai-agent_${VERSION}_${arch}.deb"
-            NFPM_ARCH="${arch}" VERSION="${VERSION}" \
-              nfpm package --packager rpm --target "dist/sencai-agent_${VERSION}_${arch}.rpm"
+            export NFPM_ARCH="${arch}"
+            nfpm package --packager deb --target "dist/sencai-agent_${VERSION}_${arch}.deb"
+            nfpm package --packager rpm --target "dist/sencai-agent_${VERSION}_${arch}.rpm"
           done
           rm -f ./sencai-agent
           ls -l dist/
