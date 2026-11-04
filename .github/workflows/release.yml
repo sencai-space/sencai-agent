@@ -1,11 +1,19 @@
 name: Release
 
-# TRIGGER: tags only, deliberately.
+# TRIGGER: a release tag or an explicit dispatch, deliberately. No push-to-branch
+# or pull_request trigger. Cutting a release is a deliberate act.
 #
-# GitHub Actions minutes for this org are exhausted until 2026-09-02, and every
-# commit in this repo carries [skip ci] (see the commit-msg hook). This workflow
-# therefore has NO push/pull_request trigger: it runs only when a human pushes a
-# release tag, or explicitly dispatches it. Cutting a release is a deliberate act.
+# DISPATCH IS THE ROUTE THAT WORKS. Every commit in this repo carries the skip-CI
+# directive (see the commit-msg hook), and GitHub does not start push-triggered
+# workflows for a commit whose message carries it -- a tag push whose tagged commit
+# has it starts NOTHING (that is why v0.1.0 and v0.2.0 never produced a run).
+# `workflow_dispatch` is not subject to the directive. Dispatch ON THE TAG:
+#
+#   gh workflow run release.yml --ref v0.3.0 -f version=v0.3.0
+#
+# `--ref` decides what is checked out; `version` decides what the artifacts are named
+# and what the GitHub Release is called. A stable version must be dispatched on its
+# own tag (checked in "Resolve version"); a prerelease may be dispatched from any ref.
 on:
   push:
     tags:
@@ -45,14 +53,13 @@ permissions:
 
 env:
   # Key-based signing against GCP KMS, NOT keyless/OIDC cosign. This repo is
-  # public, so the original reason for that choice -- keeping repo/workflow
-  # identity out of the public Rekor transparency log -- no longer applies.
-  # Key-based stays anyway: cosign.pub is a stable trust anchor a customer
-  # downloads once and pins, while keyless needs an online Rekor lookup and
-  # cert-chain verification on every single check -- worse for a binary
-  # re-verified on every install and self-update. A key-based blob signature
-  # publishes only the artifact digest, the signature and the public key --
-  # no identity, regardless of repo visibility.
+  # private, and keyless signing would publish the repo/workflow identity to the
+  # public Rekor transparency log. Independently of that, cosign.pub is a stable
+  # trust anchor a customer downloads once and pins, while keyless needs an
+  # online Rekor lookup and cert-chain verification on every single check --
+  # worse for a binary re-verified on every install and self-update. A key-based
+  # blob signature publishes only the artifact digest, the signature and the
+  # public key -- no identity, regardless of repo visibility.
   KMS_KEY_URI: "gcpkms://projects/sencaispace/locations/europe-west3/keyRings/sencai-release/cryptoKeys/agent-signing/cryptoKeyVersions/1"
   GCS_BUCKET: "sencai-agent-downloads"
   # Must match ci.yml. The tagged-release path used to push to ghcr.io/sencai/…
@@ -100,6 +107,7 @@ jobs:
         env:
           INPUT_VERSION: ${{ github.event.inputs.version }}
           REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
@@ -110,6 +118,15 @@ jobs:
           if ! printf '%s' "${VERSION}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
             echo "::error::Version '${VERSION}' is not a valid release version (expected vMAJOR.MINOR.PATCH[-prerelease])."
             exit 1
+          fi
+          # A stable version is promoted to /latest/ and is what every new install gets,
+          # so the code behind it must be the code of its tag. A dispatch from a branch
+          # with -f version=v1.2.3 would otherwise publish that branch's tip as v1.2.3.
+          if ! printf '%s' "${VERSION}" | grep -q -- '-'; then
+            if [ "${REF_TYPE}" != "tag" ] || [ "${REF_NAME}" != "${VERSION}" ]; then
+              echo "::error::Stable release ${VERSION} must be built from its own tag (dispatch with --ref ${VERSION}); this run is on ${REF_TYPE} '${REF_NAME}'."
+              exit 1
+            fi
           fi
           # Debian/RPM versions must not carry the leading "v".
           echo "version=${VERSION}"        >> "$GITHUB_OUTPUT"
@@ -376,11 +393,11 @@ jobs:
           prerelease: ${{ steps.v.outputs.stable == 'false' }}
 
       # --- Publish: public GCS mirror ----------------------------------------
-      # The GitHub repo is public, so GitHub Releases are anonymously
-      # downloadable too -- but this bucket stays the primary distribution
-      # path: it's what install.sh, the self-updater and the website actually
-      # point at, and the one place the binary, checksums.txt, .sig files and
-      # cosign.pub all live together for a single verification flow.
+      # The GitHub repo is private, so GitHub Releases are visible to members only
+      # and this bucket is the ONLY anonymous distribution path: it's what
+      # install.sh, the self-updater and the website actually point at, and the
+      # one place the binary, checksums.txt, .sig files and cosign.pub all live
+      # together for a single verification flow.
       - name: Upload versioned artifacts to GCS
         env:
           VERSION: ${{ steps.v.outputs.version }}
