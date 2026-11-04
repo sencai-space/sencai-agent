@@ -551,9 +551,12 @@ func TestMissingParentIsNeverCreated(t *testing.T) {
 }
 
 func TestModesDoNotDependOnTheUmask(t *testing.T) {
+	// The temporary directory is created BEFORE the umask changes: under 0377 its own mkdir
+	// would produce a directory the owner cannot enter, which only an unprivileged user
+	// notices (root ignores directory permissions) -- a run on a CI runner failed on it.
+	s, _, _ := newSpool(t)
 	old := syscall.Umask(0o377)
 	defer syscall.Umask(old)
-	s, _, _ := newSpool(t)
 	mustPut(t, s, KindInventory, "x")
 	di, _ := os.Lstat(s.Dir())
 	fi, _ := os.Lstat(filepath.Join(s.Dir(), "inventory_result.json"))
