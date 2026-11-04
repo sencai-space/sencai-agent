@@ -1,13 +1,13 @@
 # Fleet command signing: trust roots (ECDSA P-256, PEM PUBLIC KEY blocks).
-# These two blocks are TEST keys (their private halves were discarded when the
-# golden vectors were generated, so nobody can sign with them). They keep the
-# verifier compiled and usable until the production roots exist; scripts/check-fleet-keys.sh
-# refuses a release tag while any of them is present. Production needs two independent roots.
+# Production roots, generated 2026-11-04. They sign nothing day to day: only a trust_update
+# (a change of the command keys) needs both of them. Their private halves are kept out of this
+# repository and out of every release pipeline; scripts/check-fleet-keys.sh refuses a release
+# tag with fewer than two roots or with the published test keys.
 -----BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAErOTxF+K1mUhjKj9kNFAXNqjQs/fy
-qgktsBj/QzQhSJnGJluiWNhF62sMGrjmjfZKOEgRjGb44bB5f+YUNJeTEQ==
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVlAY3f8oKqUS7RUefc20j8ZTxUGo
+S5hTGMKC5RDkuJVohcn4bsawc77jtKiglsghNZ2No4gpZX1FzEFGVDQMJg==
 -----END PUBLIC KEY-----
 -----BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETRfQhGtlIBGGzxHCS7SWZqaUYWhj
-dThB04Stmk8EkHDrrdupuAv312/4Lb5Inc/yFpgEmUiFDUubPiXsarSptw==
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAExCwgjAKjeO+NlPUShEmfcjwKTm/h
+4oKjZvMBZmt0Sf4Vy54VZ+6JkWMF6y3N+l9pGf9dVDDQKWkEelcT2V0AVQ==
 -----END PUBLIC KEY-----

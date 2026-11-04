@@ -1,7 +1,10 @@
 # Fleet command signing: command keys (ECDSA P-256, PEM PUBLIC KEY blocks).
-# TEST key, see fleet-roots.pub. Never put a key here that is also in
-# internal/update/cosign.pub (the release key never signs commands).
+# Bootstrap key of the first production-keyed build. Its private half was destroyed at
+# generation, so it cannot order anything: a host running this build in command_signing=required
+# stays at monitoring until the production Vault Transit key is introduced, by a later release
+# that compiles its public half in or by a trust_update signed by both roots.
+# Never put a key here that is also in internal/update/cosign.pub (the release key never signs commands).
 -----BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEL16e6OjPwRzLJR4SwOfx9Ge/jcH0
-QvSHWeGXsBId9Q6KijA0sOSV7y9KYKlbqkaR/lxjrOg9PMq4DNModjbxjg==
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAELeYahtQ8GHr9uX9HcNk4EiG5U9Xb
+dZWV/X87wAvJmLXWJzFqQ61TzmztlP2R17NOTgdg8kDwhOBgkQClwLGfQg==
 -----END PUBLIC KEY-----
