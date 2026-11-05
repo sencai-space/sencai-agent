@@ -1478,6 +1478,8 @@ touching it or `internal/fleetsig/trust.go`:
 - `add_keys` replaces the whole added set (`processTrust`: `ns.Trust = Trust{... Extra: adds}`), revocations accumulate. `build` refuses
   epoch 2+ without `--carry-keys-from` or `--replace-added-keys`.
 - Private keys: file or stdin only, never environment or argv; nothing about a key is printed. Tests use throwaway keys in `t.TempDir()`.
+- `sign` never signs unconfirmed (review debt 1, fixed): every signature needs `--expect-sha256 <hash>` or, at a terminal (`env.interactive`, `term.IsTerminal(stdin)`),
+  typing the first 12 characters of the payload sha256; no flag and no terminal (or `--key -`, which uses stdin for the key) refuses. Tests use `runSign` (adds the flag) or `runTTY`.
 - The partial document (`sencai-fleet-trust-partial/1`) is the tool's own working format; only the finished frame is a wire format.
 
 ## Tech stack

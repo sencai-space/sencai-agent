@@ -79,7 +79,14 @@ fleet-trust sign --in trust-update.json --key root-a.key --expect-sha256 <hash f
 ```
 
 Signs with **one** root. Run it once per root, each on the machine that holds that root; the file is carried
-between them (a USB stick). It prints what it is about to sign (epoch, why, every kid revoked/added, the payload hash) first.
+between them (a USB stick). It prints what it is about to sign (epoch, why, every kid revoked/added, the payload hash) first;
+read it before the signature is made.
+
+**Every signature needs a confirmation, the primary one too.** Either `--expect-sha256 HASH` (the hash the author of the
+update printed, told to you over another channel than the file), or, when standard input is a terminal and the flag is
+missing, typing the first 12 characters of the payload sha256 when asked. With neither, `sign` refuses and writes nothing:
+a script, `</dev/null`, or `--key -` (standard input carries the key, so there is no one to ask) is a refusal, not a silent
+signature. A forged update that nobody compared would otherwise get a root's signature as easily as the real one.
 
 - `--key FILE` is the PEM private key (`EC PRIVATE KEY` as `openssl ecparam -genkey` writes it, or an unencrypted PKCS#8).
   `--key -` reads it from standard input, which is the way to use an encrypted key without leaving it unencrypted on disk:
@@ -87,8 +94,8 @@ between them (a USB stick). It prints what it is about to sign (epoch, why, ever
   The key is **never** taken from an environment variable or from the command line; a value that looks like pasted
   key text is rejected and not echoed.
 - The key must be one of the trusted roots (`--roots`, default compiled in); a second signature by the same key is refused.
-- `--expect-sha256 HASH` refuses to sign unless the payload has that hash. The second signer uses it with the hash that
-  the author of the update (or the first signer) told them over another channel.
+- `--expect-sha256 HASH` (all 64 hex characters, any case) refuses to sign unless the payload has that hash. Each signer uses it
+  with the hash that the author of the update told them over another channel.
 - Without `--out` the input file is replaced (atomically); with `--out` it stays and the result goes to the new file.
 - The file is a *partial document* until the primary root has signed; from then on it is the **finished frame**
   (`type: signed_command`, `kid`, `payload`, `sig`, `cosigs`). Order does not matter: the cosigner may sign first.

@@ -105,6 +105,48 @@ func run(t *testing.T, stdin string, args ...string) result {
 	return result{code, out.String(), errb.String()}
 }
 
+// runTTY is run with a person at the terminal: stdin is what they type and the tool sees a terminal.
+func runTTY(t *testing.T, stdin string, args ...string) result {
+	t.Helper()
+	var out, errb bytes.Buffer
+	code := runWith(args, &env{stdin: strings.NewReader(stdin), stdout: &out, stderr: &errb, now: func() time.Time { return tNow }, interactive: true})
+	return result{code, out.String(), errb.String()}
+}
+
+// payloadHash is the SHA-256 the author of an update prints and a signer compares: of the
+// payload bytes of the document in the file, or "" when the file is not a document.
+func payloadHash(t *testing.T, file string) string {
+	t.Helper()
+	d, err := readDoc("--in", file)
+	if err != nil {
+		return ""
+	}
+	return d.payloadSHA256()
+}
+
+// runSign runs `sign` and confirms it the way a careful operator does: with --expect-sha256 of
+// the payload in --in (unless the caller passes its own, or the file is not a document).
+func runSign(t *testing.T, stdin string, args ...string) result {
+	t.Helper()
+	have := false
+	in := ""
+	for i, a := range args {
+		if a == "--expect-sha256" {
+			have = true
+		}
+		if a == "--in" && i+1 < len(args) {
+			in = args[i+1]
+		}
+	}
+	full := append([]string{"sign"}, args...)
+	if !have && in != "" {
+		if h := payloadHash(t, in); h != "" {
+			full = append(full, "--expect-sha256", h)
+		}
+	}
+	return run(t, stdin, full...)
+}
+
 func (r result) mustOK(t *testing.T) result {
 	t.Helper()
 	if r.code != 0 {

@@ -280,10 +280,18 @@ image, not built by `release.yml`, not in sencai-backend.
    For a later update use `--epoch N --carry-keys-from <previous trust-update.json>`; without it `build`
    refuses, because an update replaces the keys added by earlier ones. To retire a key add `--revoke <kid>`
    (a revocation-only update needs one root, but keep both signatures for the record).
-2. **Root A's machine**: `fleet-trust sign --in trust-update.json --key root-a.key`. Read what it prints.
+2. **Root A's machine**: `fleet-trust sign --in trust-update.json --key root-a.key --expect-sha256 <hash from step 1>`.
+   **Read what it prints before it signs** (epoch, why, every revoked and added kid) and compare every kid with the
+   ones their owners gave you; the check of the hash only proves the file is the one whose hash you were told.
    Carry the file to root B's machine.
-3. **Root B's machine**: `fleet-trust sign --in trust-update.json --key root-b.key --expect-sha256 <hash from step 1>`
-   (the hash told over a different channel than the file). The file is now the finished frame.
+3. **Root B's machine**: the same command with `--key root-b.key` and the hash told over a different channel than the
+   file. The file is now the finished frame.
+
+   Every signature, the primary one too, needs this confirmation: `--expect-sha256 <hash>`, or, at a terminal and
+   without the flag, typing the first 12 characters of the payload sha256 when asked. With neither (a script,
+   `</dev/null`, or `--key -`, which uses standard input for the key) `sign` refuses and writes nothing. Without this a
+   forged `trust-update.json` would get a root's signature as easily as the real one. The hash is only as good as the
+   channel it came over: do not take it from the same USB stick as the file.
 4. **Verify** with the agent's own code: `fleet-trust verify --in trust-update.json` must print `ACCEPTED`. For
    epoch 2 and up also `--after <previous trust-update.json>`. `fleet-trust show --in trust-update.json` must
    show both signatures `valid`.

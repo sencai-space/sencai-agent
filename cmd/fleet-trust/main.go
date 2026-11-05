@@ -15,6 +15,8 @@ import (
 	"io"
 	"os"
 	"time"
+
+	"golang.org/x/term"
 )
 
 // env is what a command may touch besides its flags: tests replace all of it.
@@ -22,6 +24,9 @@ type env struct {
 	stdin          io.Reader
 	stdout, stderr io.Writer
 	now            func() time.Time
+	// interactive is true when standard input is a terminal, so that a person can answer the
+	// confirmation question of "sign". /dev/null and a pipe are not interactive.
+	interactive bool
 }
 
 // Exit codes: 0 done, 1 the request is valid but cannot be done (bad key, refused frame),
@@ -33,14 +38,15 @@ const (
 )
 
 func main() {
-	os.Exit(runWith(os.Args[1:], &env{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr, now: time.Now}))
+	os.Exit(runWith(os.Args[1:], &env{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr, now: time.Now,
+		interactive: term.IsTerminal(int(os.Stdin.Fd()))}))
 }
 
 const usageText = `fleet-trust - build, sign, verify and show a trust_update for the sencai-agent fleet
 
 Usage:
   fleet-trust build   --primary-root ROOT.pub --epoch N --out FILE [options]
-  fleet-trust sign    --in FILE --key ROOT.key [--out FILE] [options]
+  fleet-trust sign    --in FILE --key ROOT.key --expect-sha256 HASH [--out FILE] [options]
   fleet-trust verify  --in FILE [--roots ROOTS.pem] [options]
   fleet-trust show    --in FILE [--roots ROOTS.pem]
   fleet-trust help
@@ -50,7 +56,8 @@ build   writes the not yet signed document (payload only). Which key signs first
 sign    adds the signature of ONE root. Run it once per root, each on the machine
         that holds that root; the file moves between them. When the primary root has
         signed, the file is the finished frame (trust-update.json), before that it
-        is a partial document.
+        is a partial document. Every signature needs --expect-sha256 (or, at a terminal,
+        typing the start of the hash); nothing is signed unconfirmed.
 verify  checks a finished frame with the code the agent runs (internal/fleetsig), against
         the roots compiled into this tool's agent build or against --roots.
 show    prints what the file says, and the state of each signature.

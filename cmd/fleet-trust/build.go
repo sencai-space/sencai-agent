@@ -303,8 +303,8 @@ func cmdBuild(args []string, e *env) int {
 	fmt.Fprintf(w, "  payload sha256 %s\n", d.payloadSHA256())
 	fmt.Fprintf(w, "\nAfter this update an agent trusts, besides the keys compiled into it, exactly the %d added key(s) above\n", len(adds))
 	fmt.Fprintf(w, "(an update replaces the earlier added set; revocations only ever accumulate).\n")
-	fmt.Fprintf(w, "\nNext: each root holder runs `fleet-trust sign --in FILE --key ROOT.key`, then `fleet-trust verify --in FILE`.\n")
-	fmt.Fprintf(w, "Compare the payload sha256 above on every machine before signing (--expect-sha256).\n")
+	fmt.Fprintf(w, "\nNext: each root holder runs `fleet-trust sign --in FILE --key ROOT.key --expect-sha256 HASH`, then `fleet-trust verify --in FILE`.\n")
+	fmt.Fprintf(w, "HASH is the payload sha256 above; give it to every signer over a channel other than the file. A signature is not made without it.\n")
 	return exitOK
 }
 

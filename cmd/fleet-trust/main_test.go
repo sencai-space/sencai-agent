@@ -30,7 +30,7 @@ func (f *fixture) signed(t *testing.T, name string, signers ...*testKey) string 
 	out := f.path(name)
 	run(t, "", f.buildArgs(out)...).mustOK(t)
 	for _, k := range signers {
-		run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", k.keyPath).mustOK(t)
+		runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", k.keyPath).mustOK(t)
 	}
 	return out
 }
@@ -71,13 +71,13 @@ func TestBuildSignVerifyRoundTripIsAcceptedByTheAgentCode(t *testing.T) {
 			t.Fatalf("build must print %s:\n%s", want, br.stdout)
 		}
 	}
-	sr := run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.b.keyPath).mustOK(t)
+	sr := runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", f.b.keyPath).mustOK(t)
 	for _, want := range []string{f.cmd.kid, strings.Repeat("cd", 32), "add the production command key"} {
 		if !strings.Contains(sr.stdout, want) {
 			t.Fatalf("sign must print what it signs (%s):\n%s", want, sr.stdout)
 		}
 	}
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustOK(t)
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustOK(t)
 	run(t, "", "verify", "--roots", f.rootsPath, "--in", out).mustOK(t)
 	run(t, "", "build", "--roots", f.rootsPath, "--primary-root", f.a.pubPath, "--epoch", "1", "--out", out, "--force",
 		"--add-command-key", f.cmd.pubPath).mustOK(t)
@@ -87,8 +87,8 @@ func TestBuildSignVerifyRoundTripIsAcceptedByTheAgentCode(t *testing.T) {
 	run(t, "", "verify", "--roots", f.rootsPath, "--in", out).mustFail(t, "primary")
 
 	// the two operators sign one after another on their own media
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustOK(t)
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.b.keyPath).mustOK(t)
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustOK(t)
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", f.b.keyPath).mustOK(t)
 
 	r := run(t, "", "verify", "--roots", f.rootsPath, "--in", out).mustOK(t)
 	if !strings.Contains(r.stdout, "ACCEPTED") || !strings.Contains(r.stdout, "epoch 1") {
@@ -132,12 +132,12 @@ func TestSigningOrderDoesNotMatterAndPartialIsNotAFrame(t *testing.T) {
 	out := f.path("u.json")
 	run(t, "", f.buildArgs(out)...).mustOK(t)
 	// the cosigner (root B) signs first: the file stays a partial, not a frame
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.b.keyPath).mustOK(t)
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", f.b.keyPath).mustOK(t)
 	raw, _ := os.ReadFile(out)
 	if !strings.Contains(string(raw), partialFormat) || strings.Contains(string(raw), `"type"`) {
 		t.Fatalf("expected a partial after the cosigner alone: %s", raw)
 	}
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustOK(t)
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustOK(t)
 	run(t, "", "verify", "--roots", f.rootsPath, "--in", out).mustOK(t)
 	if res, _ := agentProcess(t, f.rootsPath, out, tNow, nil); !res.Accepted {
 		t.Fatalf("agent refused: %v", res)
@@ -200,7 +200,7 @@ func TestRollbackOfTheEpochIsRefused(t *testing.T) {
 	e2 := f.path("e2.json")
 	run(t, "", f.buildArgs(e2, "--epoch", "2", "--carry-keys-from", e1, "--revoke", strings.Repeat("ab", 32))...).mustOK(t)
 	for _, k := range []*testKey{f.a, f.b} {
-		run(t, "", "sign", "--roots", f.rootsPath, "--in", e2, "--key", k.keyPath).mustOK(t)
+		runSign(t, "", "--roots", f.rootsPath, "--in", e2, "--key", k.keyPath).mustOK(t)
 	}
 
 	// an agent that applied epoch 2 refuses the older epoch 1
@@ -267,7 +267,7 @@ func TestRevocationNeedsOnlyOneRoot(t *testing.T) {
 	out := f.path("revoke.json")
 	run(t, "", "build", "--roots", f.rootsPath, "--primary-root", f.a.pubPath, "--epoch", "1", "--revoke", f.cmd.kid,
 		"--why", "lost key", "--out", out).mustOK(t)
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustOK(t)
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustOK(t)
 	run(t, "", "verify", "--roots", f.rootsPath, "--in", out).mustOK(t)
 }
 
@@ -277,7 +277,7 @@ func TestScopedShortLivedKeyIsRestrictiveAndNeedsOneRoot(t *testing.T) {
 	naf := tNow.Add(30 * time.Minute).Unix()
 	spec := "file=" + f.cmd.pubPath + ",scope=quarantine+quarantine_release,naf=" + itoa(naf)
 	run(t, "", "build", "--roots", f.rootsPath, "--primary-root", f.a.pubPath, "--epoch", "1", "--add-key", spec, "--out", out).mustOK(t)
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustOK(t)
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustOK(t)
 	run(t, "", "verify", "--roots", f.rootsPath, "--in", out).mustOK(t)
 	r := run(t, "", "show", "--roots", f.rootsPath, "--in", out).mustOK(t)
 	if !strings.Contains(r.stdout, "quarantine") {
@@ -381,13 +381,13 @@ func TestBadKeyFilesGiveClearErrorsNotPanics(t *testing.T) {
 	run(t, "", "build", "--roots", f.rootsPath, "--primary-root", f.a.pubPath, "--epoch", "1", "--add-command-key", f.cmd.pubPath, "--out", out).mustOK(t)
 	badKey := map[string]string{garbage: "PEM", empty: "PEM", key384: "P-256", f.a.pubPath: "public"}
 	for p, want := range badKey {
-		r := run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", p).mustFail(t, want)
+		r := runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", p).mustFail(t, want)
 		if strings.Contains(r.err, "goroutine") || strings.Contains(r.err, "panic") {
 			t.Fatalf("panic in the output: %s", r.err)
 		}
 	}
 	// a damaged / absent input document
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", garbage, "--key", f.a.keyPath).mustFail(t, "neither")
+	runSign(t, "", "--roots", f.rootsPath, "--in", garbage, "--key", f.a.keyPath).mustFail(t, "neither")
 	run(t, "", "verify", "--roots", f.rootsPath, "--in", garbage).mustFail(t, "neither")
 	run(t, "", "show", "--in", f.path("nope.json")).mustFail(t, "nope.json")
 	// a broken roots file
@@ -401,10 +401,10 @@ func TestEncryptedPrivateKeyIsExplained(t *testing.T) {
 	kder, _ := x509.MarshalECPrivateKey(f.a.priv)
 	enc := f.path("enc.key")
 	_ = os.WriteFile(enc, pem.EncodeToMemory(&pem.Block{Type: "ENCRYPTED PRIVATE KEY", Bytes: kder}), 0o600)
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", enc).mustFail(t, "encrypted", "--key -")
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", enc).mustFail(t, "encrypted", "--key -")
 	legacy := f.path("legacy.key")
 	_ = os.WriteFile(legacy, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Headers: map[string]string{"Proc-Type": "4,ENCRYPTED", "DEK-Info": "AES-256-CBC,00"}, Bytes: kder}), 0o600)
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", legacy).mustFail(t, "encrypted")
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", legacy).mustFail(t, "encrypted")
 }
 
 func TestKeyFromStdinAndPKCS8AndEcParametersBlock(t *testing.T) {
@@ -415,10 +415,10 @@ func TestKeyFromStdinAndPKCS8AndEcParametersBlock(t *testing.T) {
 	// `openssl ecparam -genkey` without -noout writes the parameters block first
 	withParams := append(pem.EncodeToMemory(&pem.Block{Type: "EC PARAMETERS", Bytes: []byte{0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07}}),
 		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder})...)
-	run(t, string(withParams), "sign", "--roots", f.rootsPath, "--in", out, "--key", "-").mustOK(t)
+	runSign(t, string(withParams), "--roots", f.rootsPath, "--in", out, "--key", "-").mustOK(t)
 
 	p8, _ := x509.MarshalPKCS8PrivateKey(f.b.priv)
-	run(t, string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: p8})), "sign", "--roots", f.rootsPath, "--in", out, "--key", "-").mustOK(t)
+	runSign(t, string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: p8})), "--roots", f.rootsPath, "--in", out, "--key", "-").mustOK(t)
 	run(t, "", "verify", "--roots", f.rootsPath, "--in", out).mustOK(t)
 }
 
@@ -428,7 +428,7 @@ func TestKeyMaterialIsNeverTakenFromTheCommandLineOrEchoed(t *testing.T) {
 	run(t, "", f.buildArgs(out)...).mustOK(t)
 	kb, _ := os.ReadFile(f.a.keyPath)
 	// somebody pastes the key text into --key: refused, and the text is not echoed back
-	r := run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", string(kb)).mustFail(t, "PATH")
+	r := runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", string(kb)).mustFail(t, "PATH")
 	body := strings.Split(string(kb), "\n")[1]
 	if strings.Contains(r.stdout+r.err, body) {
 		t.Fatal("the secret was echoed")
@@ -436,10 +436,10 @@ func TestKeyMaterialIsNeverTakenFromTheCommandLineOrEchoed(t *testing.T) {
 	// no flag reads key material from the environment
 	t.Setenv("FLEET_TRUST_KEY", string(kb))
 	t.Setenv("SENCAI_ROOT_KEY", string(kb))
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out).mustFail(t, "--key")
+	runSign(t, "", "--roots", f.rootsPath, "--in", out).mustFail(t, "--key")
 
 	// a successful signing prints no key bytes and no signature of the key
-	r = run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustOK(t)
+	r = runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustOK(t)
 	kder, _ := x509.MarshalECPrivateKey(f.a.priv)
 	secret := base64.StdEncoding.EncodeToString(kder)
 	if strings.Contains(r.stdout+r.err, secret) || strings.Contains(r.stdout+r.err, secret[:30]) {
@@ -459,13 +459,13 @@ func TestSigningRules(t *testing.T) {
 
 	// a key that is not a trusted root is refused...
 	stranger := newTestKey(t, f.dir, "stranger")
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", stranger.keyPath).mustFail(t, "not one of the trusted roots")
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", stranger.keyPath).mustFail(t, "not one of the trusted roots")
 	// ...unless the operator says so on purpose (a new root being introduced); verify then refuses it
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", stranger.keyPath, "--allow-unknown-root").mustOK(t)
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", stranger.keyPath, "--allow-unknown-root").mustOK(t)
 
 	// the same key twice
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustOK(t)
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustFail(t, "already")
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustOK(t)
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustFail(t, "already")
 }
 
 func TestSignDefaultsToTheCompiledInRoots(t *testing.T) {
@@ -473,7 +473,7 @@ func TestSignDefaultsToTheCompiledInRoots(t *testing.T) {
 	out := f.path("x.json")
 	run(t, "", f.buildArgs(out)...).mustOK(t)
 	// without --roots the compiled-in production roots decide: a test key is not one of them
-	run(t, "", "sign", "--in", out, "--key", f.a.keyPath).mustFail(t, "not one of the trusted roots")
+	runSign(t, "", "--in", out, "--key", f.a.keyPath).mustFail(t, "not one of the trusted roots")
 }
 
 func TestExpectSha256ProtectsTheSecondSigner(t *testing.T) {
@@ -489,8 +489,8 @@ func TestExpectSha256ProtectsTheSecondSigner(t *testing.T) {
 	if !strings.Contains(r.stdout, hexSum) {
 		t.Fatalf("build must print the payload hash:\n%s", r.stdout)
 	}
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath, "--expect-sha256", strings.Repeat("0", 64)).mustFail(t, "sha256")
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath, "--expect-sha256", hexSum).mustOK(t)
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath, "--expect-sha256", strings.Repeat("0", 64)).mustFail(t, "sha256")
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath, "--expect-sha256", hexSum).mustOK(t)
 }
 
 func TestOutputFilesAreNotOverwrittenSilently(t *testing.T) {
@@ -502,12 +502,12 @@ func TestOutputFilesAreNotOverwrittenSilently(t *testing.T) {
 
 	// sign to a different file leaves the input alone and refuses an existing target
 	signed := f.path("signed.json")
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath, "--out", signed).mustOK(t)
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath, "--out", signed).mustOK(t)
 	before, _ := os.ReadFile(out)
 	if strings.Contains(string(before), `"type"`) {
 		t.Fatal("the input must stay untouched when --out is given")
 	}
-	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath, "--out", signed).mustFail(t, "exists")
+	runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath, "--out", signed).mustFail(t, "exists")
 }
 
 func TestShowPrintsTheContentAndSignatureState(t *testing.T) {
@@ -566,9 +566,75 @@ func TestAtFlagMovesTheClockForKeyValidity(t *testing.T) {
 	spec := "file=" + later.pubPath + ",nbf=" + itoa(tNow.Add(48*time.Hour).Unix())
 	run(t, "", "build", "--roots", f.rootsPath, "--primary-root", f.a.pubPath, "--epoch", "1", "--add-key", spec, "--out", out).mustOK(t)
 	for _, k := range []*testKey{f.a, f.b} {
-		run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", k.keyPath).mustOK(t)
+		runSign(t, "", "--roots", f.rootsPath, "--in", out, "--key", k.keyPath).mustOK(t)
 	}
 	run(t, "", "verify", "--roots", f.rootsPath, "--in", out).mustOK(t)
 	run(t, "", "verify", "--roots", f.rootsPath, "--in", out, "--at", tNow.Add(72*time.Hour).UTC().Format(time.RFC3339)).mustOK(t)
 	run(t, "", "verify", "--roots", f.rootsPath, "--in", out, "--at", "notatime").mustFail(t, "--at")
+}
+
+// signing is the decision of a person: with nothing that proves one looked at the payload, and
+// nobody to ask, `sign` must not sign (a forged update once got a second root's signature and
+// `verify` accepted it, because the second signer ran the command with </dev/null).
+func TestSignRefusesToSignWithoutConfirmation(t *testing.T) {
+	f := newFixture(t)
+	out := f.path("x.json")
+	run(t, "", f.buildArgs(out)...).mustOK(t)
+	before, _ := os.ReadFile(out)
+
+	// the primary root and a cosigner alike: no flag and no terminal is a refusal
+	for name, k := range map[string]*testKey{"primary": f.a, "cosigner": f.b} {
+		run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", k.keyPath).mustFail(t, "--expect-sha256")
+		if after, _ := os.ReadFile(out); string(after) != string(before) {
+			t.Fatalf("%s: a refused sign changed the file", name)
+		}
+	}
+	// a key piped on stdin leaves nothing to answer a question with, even at a terminal
+	pem, _ := os.ReadFile(f.a.keyPath)
+	runTTY(t, string(pem), "sign", "--roots", f.rootsPath, "--in", out, "--key", "-").mustFail(t, "--expect-sha256")
+	if after, _ := os.ReadFile(out); string(after) != string(before) {
+		t.Fatal("a refused sign changed the file")
+	}
+
+	// the right hash signs, the wrong one does not (also in upper case; a prefix is no hash)
+	h := payloadHash(t, out)
+	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.b.keyPath, "--expect-sha256", strings.Repeat("0", 64)).mustFail(t, "do not sign")
+	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.b.keyPath, "--expect-sha256", h[:12]).mustFail(t, "do not sign")
+	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.b.keyPath, "--expect-sha256", strings.ToUpper(h)).mustOK(t)
+}
+
+func TestSignAtATerminalAsksForTheStartOfTheHash(t *testing.T) {
+	f := newFixture(t)
+	out := f.path("x.json")
+	run(t, "", f.buildArgs(out)...).mustOK(t)
+	h := payloadHash(t, out)
+	before, _ := os.ReadFile(out)
+
+	// nothing typed, a wrong answer, a too short answer and an answer for another payload
+	for name, typed := range map[string]string{"empty": "", "newline": "\n", "wrong": strings.Repeat("0", 12) + "\n", "short": h[:6] + "\n", "yes": "yes\n"} {
+		r := runTTY(t, typed, "sign", "--roots", f.rootsPath, "--in", out, "--key", f.b.keyPath).mustFail(t, "not signed")
+		if !strings.Contains(r.stdout, "first 12 characters") {
+			t.Fatalf("%s: the question must say what to type:\n%s", name, r.stdout)
+		}
+		if after, _ := os.ReadFile(out); string(after) != string(before) {
+			t.Fatalf("%s: a refused sign changed the file", name)
+		}
+	}
+	// the first 12 characters, any case, signs
+	runTTY(t, strings.ToUpper(h[:12])+"\n", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.b.keyPath).mustOK(t)
+	if after, _ := os.ReadFile(out); string(after) == string(before) {
+		t.Fatal("the confirmed sign did not write")
+	}
+}
+
+// the forged update of the review: a second root signs a document nobody compared.
+func TestForgedPayloadIsNotSignedWithoutTheHashOfTheRealOne(t *testing.T) {
+	f := newFixture(t)
+	real, evil := f.path("real.json"), f.path("evil.json")
+	run(t, "", f.buildArgs(real)...).mustOK(t)
+	evilCmd := newTestKey(t, f.dir, "evilcmd")
+	run(t, "", "build", "--roots", f.rootsPath, "--primary-root", f.a.pubPath, "--epoch", "1", "--why", "add the production command key",
+		"--add-command-key", evilCmd.pubPath, "--out", evil).mustOK(t)
+	run(t, "", "sign", "--roots", f.rootsPath, "--in", evil, "--key", f.b.keyPath).mustFail(t, "--expect-sha256")
+	run(t, "", "sign", "--roots", f.rootsPath, "--in", evil, "--key", f.b.keyPath, "--expect-sha256", payloadHash(t, real)).mustFail(t, "do not sign")
 }

@@ -1,12 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"crypto/ecdsa"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 )
+
+// confirmChars is how much of the payload hash a person types to confirm a signature at a terminal.
+const confirmChars = 12
 
 func cmdSign(args []string, e *env) int {
 	fs := newFlags("sign", e)
@@ -20,7 +25,7 @@ func cmdSign(args []string, e *env) int {
 	fs.StringVar(&keyPath, "key", "", "PEM private key FILE of ONE root ('-' reads it from standard input); never an environment variable")
 	fs.StringVar(&rootsPath, "roots", "", "PEM file with the trusted root public keys (default: the roots compiled into this build)")
 	fs.BoolVar(&allowUnknown, "allow-unknown-root", false, "sign with a key that is not among the trusted roots")
-	fs.StringVar(&expect, "expect-sha256", "", "refuse unless the payload has this SHA-256 (compare it with the value the author of the update printed)")
+	fs.StringVar(&expect, "expect-sha256", "", "refuse unless the payload has this SHA-256 (the value the author of the update printed). Every signature needs this or, at a terminal, the typed start of the hash")
 	if code, stop := parseFlags(fs, args); stop {
 		return code
 	}
@@ -70,6 +75,16 @@ func cmdSign(args []string, e *env) int {
 	}
 	fmt.Fprintln(w)
 
+	// A signature is a decision. Either the operator names the hash they compared with the one
+	// the author of the update printed, or a person at a terminal types its start. With neither
+	// (a script, </dev/null, a key on standard input) nothing is signed: a forged payload would
+	// otherwise get its signature as easily as the real one.
+	if expect == "" {
+		if err := confirmAtTerminal(e, d.payloadSHA256(), keyPath == "-"); err != nil {
+			return failErr(e, err)
+		}
+	}
+
 	dg := signingDigest(d.payload)
 	sig, err := ecdsa.SignASN1(rand.Reader, k.Priv, dg[:])
 	if err != nil {
@@ -102,4 +117,28 @@ func cmdSign(args []string, e *env) int {
 	}
 	fmt.Fprintf(w, "Next: `fleet-trust verify --in %s`.\n", quoteArg(target))
 	return exitOK
+}
+
+// confirmAtTerminal asks the person at the terminal to type the first characters of the payload
+// hash. It returns an error, and nothing is signed, when there is no person to ask or the answer
+// is not the start of the hash.
+func confirmAtTerminal(e *env, hash string, keyOnStdin bool) error {
+	how := "pass --expect-sha256 with the payload sha256 printed by the author of the update (`fleet-trust build`)"
+	switch {
+	case keyOnStdin:
+		return fmt.Errorf("not signed: the key is read from standard input, so there is no way to ask you; %s", how)
+	case !e.interactive:
+		return fmt.Errorf("not signed: no terminal to confirm at and no --expect-sha256; %s", how)
+	}
+	fmt.Fprintf(e.stdout, "Compare the payload sha256 above with the one the author of the update gave you over another channel.\n"+
+		"To sign, type the first %d characters of the payload sha256 and press Enter (anything else cancels): ", confirmChars)
+	line, err := bufio.NewReader(io.LimitReader(e.stdin, 4096)).ReadString('\n')
+	fmt.Fprintln(e.stdout)
+	if err != nil && line == "" {
+		return errors.New("not signed: no answer")
+	}
+	if !strings.EqualFold(strings.TrimSpace(line), hash[:confirmChars]) {
+		return errors.New("not signed: the answer is not the start of the payload sha256")
+	}
+	return nil
 }
