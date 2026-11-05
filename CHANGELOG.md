@@ -8,6 +8,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+## [0.3.1] — 2026-11-05
+
 ### Changed (2026-11-05, download mirror moved from GCS to Hetzner Object Storage)
 
 - **`install.sh`, `internal/update/updater.go`, `release.yml`, README/RELEASE:** artifacts are published to and downloaded from `https://sencai-agent-downloads.hel1.your-objectstorage.com` (bucket `sencai-agent-downloads`, public read) instead of `storage.googleapis.com`. Signing stays on the GCP KMS key `agent-signing`; the upload step needs the repository secrets `HETZNER_S3_ACCESS_KEY` and `HETZNER_S3_SECRET_KEY`. Agents on an older version keep updating from the old GCS URL until the GCS bucket is retired, so that bucket stays until the fleet runs this release.
