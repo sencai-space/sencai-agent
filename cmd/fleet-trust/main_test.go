@@ -638,3 +638,57 @@ func TestForgedPayloadIsNotSignedWithoutTheHashOfTheRealOne(t *testing.T) {
 	run(t, "", "sign", "--roots", f.rootsPath, "--in", evil, "--key", f.b.keyPath).mustFail(t, "--expect-sha256")
 	run(t, "", "sign", "--roots", f.rootsPath, "--in", evil, "--key", f.b.keyPath, "--expect-sha256", payloadHash(t, real)).mustFail(t, "do not sign")
 }
+
+// Revoking one of two roots leaves ONE: the agent then takes the next change of trust (a new
+// command key, a new root) with a single signature (`nBefore < 2` in internal/fleetsig). That can
+// be what the operator wants after losing a root, but never by accident.
+func TestBuildRefusesToLeaveFewerThanTwoRootsUnlessAcknowledged(t *testing.T) {
+	f := newFixture(t)
+	out := f.path("one-root.json")
+	args := func(extra ...string) []string {
+		return append([]string{"build", "--roots", f.rootsPath, "--primary-root", f.b.pubPath, "--epoch", "1", "--why", "retire root A", "--out", out}, extra...)
+	}
+
+	// revoking root A: refused, nothing written, the message names the flag and the consequence
+	run(t, "", args("--revoke", f.a.kid)...).mustFail(t, "--i-understand-single-root", "ONE signature")
+	if _, err := os.Stat(out); err == nil {
+		t.Fatal("a refused build wrote a file")
+	}
+	// the same through --revoke-file
+	rf := f.path("revoke.txt")
+	if err := os.WriteFile(rf, []byte("# lost\n"+f.a.kid+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run(t, "", args("--revoke-file", rf)...).mustFail(t, "--i-understand-single-root")
+
+	// acknowledged: written, with a warning on the screen
+	r := run(t, "", args("--revoke", f.a.kid, "--i-understand-single-root")...).mustOK(t)
+	if !strings.Contains(r.stdout+r.err, "WARNING") || !strings.Contains(r.stdout+r.err, "1 trusted root") {
+		t.Fatalf("the acknowledged build must warn:\n%s%s", r.stdout, r.err)
+	}
+	if _, err := os.Stat(out); err != nil {
+		t.Fatalf("the acknowledged build wrote nothing: %v", err)
+	}
+
+	// the flag is not needed when two roots remain: a replacement root is added
+	k3 := newTestKey(t, f.dir, "root-c")
+	out2 := f.path("replace.json")
+	r = run(t, "", "build", "--roots", f.rootsPath, "--primary-root", f.b.pubPath, "--epoch", "1", "--why", "replace root A",
+		"--revoke", f.a.kid, "--add-key", "file="+k3.pubPath+",role=root", "--out", out2).mustOK(t)
+	if strings.Contains(r.stdout+r.err, "WARNING") {
+		t.Fatalf("two roots remain, no warning expected:\n%s%s", r.stdout, r.err)
+	}
+	// and not when no root is touched
+	run(t, "", "build", "--roots", f.rootsPath, "--primary-root", f.a.pubPath, "--epoch", "1", "--revoke", f.cmd.kid, "--out", f.path("cmdonly.json")).mustOK(t)
+	// revoking every root stays an error the flag does not excuse
+	run(t, "", args("--revoke", f.a.kid, "--revoke", f.b.kid, "--i-understand-single-root", "--out", f.path("none.json"))...).mustFail(t, "would_orphan_roots")
+}
+
+// a trust roster that already holds one root (a test or a repaired fleet) is also "fewer than two".
+func TestBuildWithASingleRootRosterNeedsTheAcknowledgementToo(t *testing.T) {
+	f := newFixture(t)
+	one := rootsFile(t, f.dir, "one.pem", f.a)
+	args := []string{"build", "--roots", one, "--primary-root", f.a.pubPath, "--epoch", "1", "--revoke", f.cmd.kid, "--out", f.path("x.json")}
+	run(t, "", args...).mustFail(t, "--i-understand-single-root")
+	run(t, "", append(args, "--i-understand-single-root", "--force")...).mustOK(t)
+}

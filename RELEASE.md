@@ -279,7 +279,10 @@ image, not built by `release.yml`, not in sencai-backend.
    Check that the printed `add` kid is the kid of the key's owner, and note the printed payload sha256.
    For a later update use `--epoch N --carry-keys-from <previous trust-update.json>`; without it `build`
    refuses, because an update replaces the keys added by earlier ones. To retire a key add `--revoke <kid>`
-   (a revocation-only update needs one root, but keep both signatures for the record).
+   (a revocation-only update needs one root, but keep both signatures for the record). If the update would leave
+   fewer than two roots (retiring a lost root without a replacement), `build` refuses unless you add a replacement
+   root (`--add-key file=NEW-ROOT.pub,role=root`) or say `--i-understand-single-root`: with one root left the agent
+   takes the next change of trust, even a new command key, on ONE signature.
 2. **Root A's machine**: `fleet-trust sign --in trust-update.json --key root-a.key --expect-sha256 <hash from step 1>`.
    **Read what it prints before it signs** (epoch, why, every revoked and added kid) and compare every kid with the
    ones their owners gave you; the check of the hash only proves the file is the one whose hash you were told.

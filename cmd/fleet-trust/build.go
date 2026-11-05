@@ -103,7 +103,7 @@ func cmdBuild(args []string, e *env) int {
 	var (
 		out, primary, rootsPath, carryFrom, why, iatS, revokeFile string
 		epoch                                                     int64
-		force, allowUnknown, replaceAdded                         bool
+		force, allowUnknown, replaceAdded, singleRoot             bool
 		revokes, addCmd, addSpec                                  multiFlag
 	)
 	fs.StringVar(&out, "out", "", "file to write (the partial document)")
@@ -120,6 +120,7 @@ func cmdBuild(args []string, e *env) int {
 	fs.Var(&addSpec, "add-key", "add a key with attributes: file=PATH[,role=command|root][,scope=KIND+KIND][,nbf=T][,naf=T]; repeatable")
 	fs.StringVar(&carryFrom, "carry-keys-from", "", "earlier trust-update file whose added keys stay (an update REPLACES the added set)")
 	fs.BoolVar(&replaceAdded, "replace-added-keys", false, "acknowledge that the keys added by earlier updates are dropped")
+	fs.BoolVar(&singleRoot, "i-understand-single-root", false, "allow an update after which fewer than two trusted roots remain; the agent then accepts the next change of trust with ONE signature")
 	if code, stop := parseFlags(fs, args); stop {
 		return code
 	}
@@ -269,6 +270,14 @@ func cmdBuild(args []string, e *env) int {
 	if left == 0 {
 		return failErr(e, errors.New("this update would leave no trusted root; an agent refuses it (would_orphan_roots)"))
 	}
+	// With fewer than two roots the agent needs ONE signature for the next widening change of
+	// trust (internal/fleetsig/trust.go: nBefore < 2 -> required = 1): whoever holds the last
+	// root alone can add a command key or a root. Sometimes right (a root is lost), never by accident.
+	if left < 2 && !singleRoot {
+		return failErr(e, fmt.Errorf("after this update %d trusted root remains; an agent then accepts the next change of trust (a new command key, a new root) "+
+			"with ONE signature, so the holder of that single root alone controls the fleet. Add a replacement root (--add-key file=PATH,role=root) "+
+			"or, if this is what you want, say so with --i-understand-single-root", left))
+	}
 
 	revoked := make([]string, 0, len(revSet))
 	for r := range revSet {
@@ -297,6 +306,9 @@ func cmdBuild(args []string, e *env) int {
 	fmt.Fprintf(w, "Wrote the partial trust_update to %s (not signed yet).\n", quoteArg(out))
 	fmt.Fprintf(w, "  epoch          %d\n  issued         %s\n  primary root   %s (signs first)\n", epoch, fmtUnix(iat), pk.KID)
 	printKeys(w, body)
+	if left < 2 {
+		fmt.Fprintf(w, "  WARNING        after this update %d trusted root remains: the next change of trust needs only ONE signature\n", left)
+	}
 	if carried > 0 {
 		fmt.Fprintf(w, "  (%d of the added keys carried over from %s)\n", carried, quoteArg(carryFrom))
 	}

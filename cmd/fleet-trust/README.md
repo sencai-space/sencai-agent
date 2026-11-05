@@ -65,6 +65,7 @@ fleet-trust build --primary-root root-a.pub --epoch 1 --out trust-update.json \
 | `--iat T` | Issue time, default now. |
 | `--roots FILE` | The trusted roots (PEM, one or more `PUBLIC KEY` blocks); default: compiled in. |
 | `--allow-unknown-root` | Allow a primary root that is not among the trusted roots. |
+| `--i-understand-single-root` | Allow an update after which **fewer than two** trusted roots remain (for instance revoking a lost root without adding a replacement). The agent then accepts the next change of trust, a new command key or a new root, with **one** signature, so the holder of the last root alone controls the fleet. Without the flag `build` refuses; with it, it prints a warning. Prefer adding a replacement root (`--add-key file=PATH,role=root`) in the same update. Revoking every root stays refused. |
 
 `build` prints every kid it revokes or adds and the **SHA-256 of the payload**. Before writing, it
 runs the body through the agent's verifier with two throwaway roots, so content the agent would refuse

@@ -8,6 +8,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed (2026-11-05 - VM-207b review follow-up 2: `fleet-trust build` does not silently leave a single root)
+
+- **`build --revoke <root A>` passed without a word.** Afterwards one root remained and the agent (`internal/fleetsig/trust.go`: `nBefore < 2 -> required = 1`) accepts the next change of trust, even a new command key or root, on ONE signature. `build` now refuses an update that leaves fewer than two trusted roots (counting roots added by the same update) unless `--i-understand-single-root` is given, and then prints a `WARNING` line with the summary. Revoking every root is still `would_orphan_roots`. Documented in the tool README (option table), `RELEASE.md` section 7 step 1 and `CLAUDE.md`.
+- **Verified:** red first (the new tests failed with an unknown flag / success without a flag), then green: revoking one of two roots by `--revoke` and by `--revoke-file` is refused with nothing written, the acknowledged build writes the file and warns, replacing the root (revoke A + add root C) needs no flag and prints no warning, a build that touches no root needs none, revoking both roots is refused even with the flag, and a roster that already holds one root needs the acknowledgement too. **Not verified:** the state of an agent after such an update beyond what `internal/fleetsig` tests already cover.
+
+### Accepted debt of the VM-207b review (items 3 to 8, no change made)
+
+- The remaining review notes 3 to 8 on `fleet-trust` were judged acceptable and are deliberately not addressed in this change; the review report that lists them is the record. (Items 1 and 2 are the two entries above.)
+
 ### Fixed (2026-11-05 - VM-207b review follow-up 1: `fleet-trust sign` never signs unconfirmed)
 
 - **`sign` asked nothing.** The review signed a forged `evil.json` with the second root using `</dev/null` and no flag, and `verify` then said ACCEPTED. Now every signature, the primary one too, needs a confirmation: `--expect-sha256 <hash>` (all 64 hex characters), or, when standard input is a terminal, typing the first 12 characters of the payload sha256 at the question. No flag and no terminal, or `--key -` (standard input carries the key, nobody can be asked), is a refusal that writes nothing. The summary (epoch, why, every revoked and added kid, the hash) is still printed before the decision. `golang.org/x/term` (already in the module graph) became a direct dependency for the terminal check. The confirmation is as good as the channel the hash came over; `RELEASE.md` section 7 and the tool README say so, and put "read what it prints" before the signature in step 2.
