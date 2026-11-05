@@ -107,6 +107,7 @@ systemd/sencai-agent.service  # systemd unit (root, CAP_NET_ADMIN)
 install.sh                    # root installer (curl|bash)
 Dockerfile                    # multi-stage → scratch — host-fleet sencai-agent binary
 cmd/k8sagent/main.go          # entrypoint — separate binary, see section below
+cmd/fleet-trust/              # operator tool: build/sign/verify/show a trust_update (not in either image), see "Embedded fleet keys"
 internal/k8s/                 # config, register/heartbeat HTTP client, client-go collector, Run loop,
                               # command channel (commands.go) and Secret Injection
                               # (secretinject.go, material.go, seal.go, secretmeta.go, capability.go)
@@ -1451,8 +1452,9 @@ environment `SENCAI_FIRST_SCAN_INVENTORY_SECONDS`, `_PATCHES_SECONDS`, `_CIS_SEC
   no scans, exec, patching or log shipping, until it receives a signed capability lease from a key it trusts.
 - **How the production command key (Vault Transit) arrives:** either a later release compiles its public half into
   `command-keys.pub` (the simplest, and the only way that needs no tooling), or a `trust_update` signed by **both**
-  roots adds it (the operator tool `fleet-trust` that assembles that frame does not exist yet; the backend also needs the
-  `fleet-trust` ConfigMap mounted at `FLEET_TRUST_DIR`, `/etc/fleet-trust`). A development host can trust a dev key
+  roots adds it (the operator tool `cmd/fleet-trust` assembles, signs and verifies that frame, see below; the backend also
+  needs the `fleet-trust` ConfigMap mounted at `FLEET_TRUST_DIR`, `/etc/fleet-trust`, and delivery of the frame has the gaps
+  listed in `RELEASE.md` section 7). A development host can trust a dev key
   today without any of that: `SENCAI_AGENT_ALLOW_EXTRA_KEYS=true` in the service environment and
   `extra-command-keys.pub` in the config directory (`install.sh --extra-keys-dir`).
 - **Protocol level.** This build reports command protocol level 2 (`scan`). The patch kinds of the fix program
@@ -1460,8 +1462,23 @@ environment `SENCAI_FIRST_SCAN_INVENTORY_SECONDS`, `_PATCHES_SECONDS`, `_CIS_SEC
 
 **Not implemented here (from the same design, deferred):** the second trust-update channel (hourly
 download from locations independent of the gateway), `update-pending` + return to `.bak` +
-selftest inside the update healthchecks, `jti` in result frames, `fleet-trust` tooling, the
-backend signer and the gateway relay.
+selftest inside the update healthchecks, `jti` in result frames. (The backend signer, the gateway relay
+and the `fleet-trust` tool exist since VM-207; the signer and relay live in the other repositories.)
+
+**`cmd/fleet-trust` (VM-207b, 2026-11-05) - the operator tool for a `trust_update`.** A separate `package main` in this
+module, deliberately NOT built into either image and not by `release.yml`; it runs where the root keys are.
+`build` / `sign` / `verify` / `show`, README in the directory, procedure in `RELEASE.md` section 7. Facts that matter when
+touching it or `internal/fleetsig/trust.go`:
+
+- `verify` and the preflight of `build` call `fleetsig.New(...).Process(frame)`; the tool has no copy of the verification.
+  Anything it does re-implement (the scope list `scopeKinds`, the add-key rules in `makeAddKey`) is pinned to the agent by a test,
+  but a new command kind in `args.go` has to be added to `scopeKinds` by hand.
+- The kid of the primary root is INSIDE the signed payload (`kid` must equal the outer `kid`), so `build` takes `--primary-root`
+  and a different root cannot become primary later. The other roots sign the same payload bytes as cosignatures.
+- `add_keys` replaces the whole added set (`processTrust`: `ns.Trust = Trust{... Extra: adds}`), revocations accumulate. `build` refuses
+  epoch 2+ without `--carry-keys-from` or `--replace-added-keys`.
+- Private keys: file or stdin only, never environment or argv; nothing about a key is printed. Tests use throwaway keys in `t.TempDir()`.
+- The partial document (`sencai-fleet-trust-partial/1`) is the tool's own working format; only the finished frame is a wire format.
 
 ## Tech stack
 

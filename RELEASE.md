@@ -239,4 +239,85 @@ Recompute them from a checkout with
   the release guard and the self-test; **a host running v0.3.0 in `required` mode (the default
   of `enroll` for a production-keyed build) can report but cannot be commanded** until the
   production command key arrives, either in a later release that compiles it into
-  `command-keys.pub` or through a `trust_update` signed by both roots.
+  `command-keys.pub` or through a `trust_update` signed by both roots (the operator tool is
+  `cmd/fleet-trust`, procedure in section 7).
+
+---
+
+## 7. Changing the command keys without a release: `fleet-trust`
+
+A new command key (for example the production Vault Transit key) can reach the fleet in two ways:
+a new agent release that compiles its public half into `internal/fleetsig/command-keys.pub` (section
+2; the only way that needs no extra tooling), or a **trust update**: a frame signed by **both**
+trust roots that adds the key to every agent that trusts those roots. The tool for the second way is
+`cmd/fleet-trust` (see its `README.md` for every option). It is a separate binary: not in the agent
+image, not built by `release.yml`, not in sencai-backend.
+
+### What you need
+
+- Both root private keys, each on its own offline machine (kids in section 6). **As of 2026-11-04 the
+  roots were still on the maintainer's machine; moving them to separate offline media is a human step
+  that nothing here has checked.** Do not run this procedure with both roots on one machine unless you
+  accept that machine as a single point of compromise.
+- `fleet-trust` built from the commit of the agent release the fleet runs (its default roots are the
+  ones compiled into that commit): `./scripts/go-docker.sh build -o /tmp/fleet-trust ./cmd/fleet-trust`,
+  copied to both signing machines; compare `sha256sum fleet-trust` on them.
+- The public key of the new command key as PEM, and its kid from its owner. For the Vault key:
+  `vault read -format=json sencai-fleet-signing/keys/fleet-command`, field `keys.<version>.public_key`
+  into `fleet-command.pub`; the kid is what `internal/fleetsign/vault-fleet-signing-setup.sh kids`
+  prints.
+- The epoch of the last applied update (the first update is epoch 1) and, from epoch 2 on, the file of
+  the previous update. Keep every trust update you ever made.
+
+### Steps
+
+1. **Build** (any machine; only public data), epoch 1 shown:
+   ```bash
+   fleet-trust build --primary-root root-a.pub --epoch 1 --out trust-update.json \
+       --why "add the production command key" --add-command-key fleet-command.pub
+   ```
+   Check that the printed `add` kid is the kid of the key's owner, and note the printed payload sha256.
+   For a later update use `--epoch N --carry-keys-from <previous trust-update.json>`; without it `build`
+   refuses, because an update replaces the keys added by earlier ones. To retire a key add `--revoke <kid>`
+   (a revocation-only update needs one root, but keep both signatures for the record).
+2. **Root A's machine**: `fleet-trust sign --in trust-update.json --key root-a.key`. Read what it prints.
+   Carry the file to root B's machine.
+3. **Root B's machine**: `fleet-trust sign --in trust-update.json --key root-b.key --expect-sha256 <hash from step 1>`
+   (the hash told over a different channel than the file). The file is now the finished frame.
+4. **Verify** with the agent's own code: `fleet-trust verify --in trust-update.json` must print `ACCEPTED`. For
+   epoch 2 and up also `--after <previous trust-update.json>`. `fleet-trust show --in trust-update.json` must
+   show both signatures `valid`.
+5. **Deliver** (below), and keep the finished file with the previous ones.
+
+### How the frame reaches the agents (what exists in the code, and what does not)
+
+What exists, read from the code (sencai-backend `internal/fleetsign`, `internal/fleetstate`; agent-gateway
+`internal/server/signing.go`; this repository `internal/ws/fleet.go`):
+
+- The backend reads the optional file **`trust-update.json`** from the directory of the ConfigMap `fleet-trust`
+  (mounted at `/etc/fleet-trust`) every five minutes, verifies it against `roots.pem` and remembers its epoch and
+  the keys it adds and revokes. It hands the verbatim frame to the gateway in the signed state of each agent that
+  signs in the signed mode; the gateway sends it first (before the capability lease), and sends it again when the
+  agent reports another trust epoch. The agent verifies it with `internal/fleetsig` and reports the first 16 hex
+  characters of every command key it trusts. A frame produced by this tool was loaded by the backend's
+  `LoadTrust` in a test run (epoch, added key and etag read correctly).
+- The backend signs with a key added this way only when at least 99 % of the recently reporting agents report that
+  they trust it. Until then it reports `kid_not_allowed` and signs nothing.
+
+What does not exist or has not been done:
+
+- **No tool or job puts the file into the ConfigMap.** It is a manual `kubectl`/manifest change of `fleet-trust`
+  (key `trust-update.json`). The orchestration gate (rule R10 of `scripts/ci/check-findings-flags.sh`) today
+  insists that the ConfigMap holds exactly `roots.pem` and `embedded-kids`; adding the key needs that rule
+  changed in the same commit.
+- **`embedded-kids` must name at least one release or the backend loads nothing at all**, including
+  `trust-update.json` (`no_trust`, "names no release"). Production ships it without a release line on purpose, so
+  on production a trust update cannot be delivered until a line exists (the bootstrap release `v0.3.0` with the
+  bootstrap kid from section 6 would be the line that matches what the deployed agents embed).
+- **There is no second, hourly channel** independent of the gateway (listed as deferred in the design), and no
+  alert for an agent that has not applied an update. Nobody has delivered a trust update to a live agent: this
+  was verified with the agent's verifier and the backend's loader, not end to end.
+- An agent that is offline is sent the frame when it connects. An agent that loses its state file starts from the
+  compiled-in keys again and reports epoch 0, which makes the backend ask the gateway to resend (read from the code,
+  not exercised); `signing reset` keeps the trust state.
+
