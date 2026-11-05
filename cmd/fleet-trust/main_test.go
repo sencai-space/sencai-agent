@@ -64,7 +64,24 @@ func agentProcess(t *testing.T, rootsPath, frameFile string, now time.Time, prel
 func TestBuildSignVerifyRoundTripIsAcceptedByTheAgentCode(t *testing.T) {
 	f := newFixture(t)
 	out := f.path("trust-update.json")
-	run(t, "", f.buildArgs(out)...).mustOK(t)
+	br := run(t, "", f.buildArgs(out, "--revoke", strings.Repeat("cd", 32))...).mustOK(t)
+	// the people who sign compare these against `vault-fleet-signing-setup.sh kids`: they must be on the screen
+	for _, want := range []string{f.cmd.kid, strings.Repeat("cd", 32), f.a.kid} {
+		if !strings.Contains(br.stdout, want) {
+			t.Fatalf("build must print %s:\n%s", want, br.stdout)
+		}
+	}
+	sr := run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.b.keyPath).mustOK(t)
+	for _, want := range []string{f.cmd.kid, strings.Repeat("cd", 32), "add the production command key"} {
+		if !strings.Contains(sr.stdout, want) {
+			t.Fatalf("sign must print what it signs (%s):\n%s", want, sr.stdout)
+		}
+	}
+	run(t, "", "sign", "--roots", f.rootsPath, "--in", out, "--key", f.a.keyPath).mustOK(t)
+	run(t, "", "verify", "--roots", f.rootsPath, "--in", out).mustOK(t)
+	run(t, "", "build", "--roots", f.rootsPath, "--primary-root", f.a.pubPath, "--epoch", "1", "--out", out, "--force",
+		"--add-command-key", f.cmd.pubPath).mustOK(t)
+	out = f.path("trust-update.json")
 
 	// after build there is no signature yet: not a frame
 	run(t, "", "verify", "--roots", f.rootsPath, "--in", out).mustFail(t, "primary")

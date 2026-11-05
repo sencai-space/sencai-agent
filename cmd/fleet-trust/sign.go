@@ -61,7 +61,8 @@ func cmdSign(args []string, e *env) int {
 	// the person who decides
 	w := e.stdout
 	fmt.Fprintf(w, "Signing a trust_update:\n  epoch          %d\n  issued         %s\n  why            %q\n", body.Epoch, fmtUnix(body.Iat), body.Why)
-	fmt.Fprintf(w, "  revokes        %d key(s)\n  adds           %d key(s)\n  payload sha256 %s\n  signing as     kid %s", len(body.Args.RevokeKids), len(body.Args.AddKeys), d.payloadSHA256(), k.KID)
+	printKeys(w, *body)
+	fmt.Fprintf(w, "  payload sha256 %s\n  signing as     kid %s", d.payloadSHA256(), k.KID)
 	if k.KID == d.primaryKid {
 		fmt.Fprintf(w, " (the primary root)")
 	} else {

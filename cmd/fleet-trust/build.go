@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"sort"
 	"strconv"
 	"strings"
@@ -295,11 +296,11 @@ func cmdBuild(args []string, e *env) int {
 	w := e.stdout
 	fmt.Fprintf(w, "Wrote the partial trust_update to %s (not signed yet).\n", quoteArg(out))
 	fmt.Fprintf(w, "  epoch          %d\n  issued         %s\n  primary root   %s (signs first)\n", epoch, fmtUnix(iat), pk.KID)
-	fmt.Fprintf(w, "  revokes        %d key(s)\n  adds           %d key(s)", len(revoked), len(adds))
+	printKeys(w, body)
 	if carried > 0 {
-		fmt.Fprintf(w, " (%d carried over from %s)", carried, quoteArg(carryFrom))
+		fmt.Fprintf(w, "  (%d of the added keys carried over from %s)\n", carried, quoteArg(carryFrom))
 	}
-	fmt.Fprintf(w, "\n  payload sha256 %s\n", d.payloadSHA256())
+	fmt.Fprintf(w, "  payload sha256 %s\n", d.payloadSHA256())
 	fmt.Fprintf(w, "\nAfter this update an agent trusts, besides the keys compiled into it, exactly the %d added key(s) above\n", len(adds))
 	fmt.Fprintf(w, "(an update replaces the earlier added set; revocations only ever accumulate).\n")
 	fmt.Fprintf(w, "\nNext: each root holder runs `fleet-trust sign --in FILE --key ROOT.key`, then `fleet-trust verify --in FILE`.\n")
@@ -465,4 +466,19 @@ func preflight(b trustBody, now time.Time) error {
 		return fmt.Errorf("the agent would refuse this content (reason %s); nothing was written. %s", res.Reason, explainReason(res.Reason))
 	}
 	return nil
+}
+
+// printKeys lists every key id the update revokes or adds, so that the people who sign can
+// compare them with the ids they got from the key's owner (for the Vault key:
+// `vault-fleet-signing-setup.sh kids`).
+func printKeys(w io.Writer, b trustBody) {
+	fmt.Fprintf(w, "  revokes        %d key(s)\n", len(b.Args.RevokeKids))
+	for _, r := range b.Args.RevokeKids {
+		fmt.Fprintf(w, "    revoke %s\n", r)
+	}
+	fmt.Fprintf(w, "  adds           %d key(s)\n", len(b.Args.AddKeys))
+	for _, a := range b.Args.AddKeys {
+		fmt.Fprintf(w, "    add    %s  role %s, valid from %s, until %s, limited to %s\n", a.Kid, a.Role,
+			orDash(a.Nbf, "always"), orDash(a.Naf, "no end"), scopeText(a.Scope))
+	}
 }
