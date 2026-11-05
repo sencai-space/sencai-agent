@@ -129,7 +129,7 @@ Published to the GitHub Release, to
 
 ```bash
 VERSION=v0.1.0
-BASE=https://storage.googleapis.com/sencai-agent-downloads/${VERSION}
+BASE=https://sencai-agent-downloads.hel1.your-objectstorage.com/${VERSION}
 
 curl -fsSLO ${BASE}/sencai-agent-linux-amd64
 curl -fsSLO ${BASE}/sencai-agent-linux-amd64.sig

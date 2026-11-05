@@ -53,7 +53,7 @@ var ErrDowngrade = errors.New("refusing to downgrade")
 // DownloadBaseURL is the base URL release artifacts are downloaded from —
 // the same public GCS mirror install.sh and .github/workflows/release.yml
 // already use (gs://sencai-agent-downloads, mirrored to
-// https://storage.googleapis.com/sencai-agent-downloads). The sencai-agent
+// https://sencai-agent-downloads.hel1.your-objectstorage.com). The sencai-agent
 // GitHub repo stays private on purpose (see install.sh's own comment), so
 // it cannot serve anonymous/unauthenticated downloads — this mirror is the
 // only fetchable source. Layout: <DownloadBaseURL>/<version>/<artifact>,
@@ -62,7 +62,7 @@ var ErrDowngrade = errors.New("refusing to downgrade")
 //
 // var, not const, so tests can point it at an httptest.Server instead of
 // making real network calls.
-var DownloadBaseURL = "https://storage.googleapis.com/sencai-agent-downloads"
+var DownloadBaseURL = "https://sencai-agent-downloads.hel1.your-objectstorage.com"
 
 // resolveExecPath returns the path of the currently running binary,
 // resolved through symlinks — the file CheckAndApply will atomically

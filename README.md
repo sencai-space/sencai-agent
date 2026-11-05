@@ -124,7 +124,7 @@ cosign verify-blob --key cosign.pub \
 ### Universal (curl)
 
 ```bash
-curl -fsSL https://storage.googleapis.com/sencai-agent-downloads/latest/install.sh | SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 SENCAI_TOKEN=<token> bash
+curl -fsSL https://sencai-agent-downloads.hel1.your-objectstorage.com/latest/install.sh | SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 SENCAI_TOKEN=<token> bash
 ```
 
 `install.sh` itself is mirrored to the same public GCS bucket as the
@@ -163,7 +163,7 @@ works](#how-it-works).
 Run on the target host as **root**:
 
 ```bash
-curl -fsSL https://storage.googleapis.com/sencai-agent-downloads/latest/install.sh \
+curl -fsSL https://sencai-agent-downloads.hel1.your-objectstorage.com/latest/install.sh \
   | SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 \
     SENCAI_GATEWAY_FINGERPRINT=<sha256> SENCAI_TOKEN=xxx bash
 ```

@@ -6,7 +6,7 @@
 # with agent-gateway, and starts the service.
 #
 # Usage:
-#   curl -fsSL https://storage.googleapis.com/sencai-agent-downloads/latest/install.sh \
+#   curl -fsSL https://sencai-agent-downloads.hel1.your-objectstorage.com/latest/install.sh \
 #     | SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 \
 #       SENCAI_GATEWAY_FINGERPRINT=<sha256> SENCAI_TOKEN=xxx bash
 #
@@ -273,7 +273,7 @@ log "detected architecture: ${ARCH}"
 # .github/workflows/release.yml). That mirror carries the binary,
 # checksums.txt and the .sig files. It does NOT supply the key the signature
 # is checked against: that key is pinned inside this script (below).
-GCS_BASE_URL="https://storage.googleapis.com/sencai-agent-downloads"
+GCS_BASE_URL="https://sencai-agent-downloads.hel1.your-objectstorage.com"
 BINARY_URL="${BINARY_URL:-${GCS_BASE_URL}/latest/sencai-agent-linux-${ARCH}}"
 CHECKSUMS_URL="${CHECKSUMS_URL:-${GCS_BASE_URL}/latest/checksums.txt}"
 SIG_URL="${SIG_URL:-${BINARY_URL}.sig}"

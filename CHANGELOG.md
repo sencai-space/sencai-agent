@@ -8,6 +8,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Changed (2026-11-05, download mirror moved from GCS to Hetzner Object Storage)
+
+- **`install.sh`, `internal/update/updater.go`, `release.yml`, README/RELEASE:** artifacts are published to and downloaded from `https://sencai-agent-downloads.hel1.your-objectstorage.com` (bucket `sencai-agent-downloads`, public read) instead of `storage.googleapis.com`. Signing stays on the GCP KMS key `agent-signing`; the upload step needs the repository secrets `HETZNER_S3_ACCESS_KEY` and `HETZNER_S3_SECRET_KEY`. Agents on an older version keep updating from the old GCS URL until the GCS bucket is retired, so that bucket stays until the fleet runs this release.
+
 ### Fixed (2026-11-05 - VM-207b review follow-up 2: `fleet-trust build` does not silently leave a single root)
 
 - **`build --revoke <root A>` passed without a word.** Afterwards one root remained and the agent (`internal/fleetsig/trust.go`: `nBefore < 2 -> required = 1`) accepts the next change of trust, even a new command key or root, on ONE signature. `build` now refuses an update that leaves fewer than two trusted roots (counting roots added by the same update) unless `--i-understand-single-root` is given, and then prints a `WARNING` line with the summary. Revoking every root is still `would_orphan_roots`. Documented in the tool README (option table), `RELEASE.md` section 7 step 1 and `CLAUDE.md`.
