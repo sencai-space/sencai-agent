@@ -180,6 +180,10 @@ type Client struct {
 
 	// scans holds the runners of the on-demand scans (scan.go, VM-204).
 	scans scanRunners
+
+	// patch is the state of the patch v2 handlers and of the apply result reporter
+	// (patchv2.go, patchreport.go).
+	patch patchState
 }
 
 // FirstConnected returns a channel that is closed when the agent's connection to the
@@ -392,6 +396,9 @@ type cisScanResultMsg struct {
 // Returns nil on a clean shutdown (ctx cancel or revoke), otherwise an error.
 func (c *Client) Run(ctx context.Context) error {
 	c.setRootContext(ctx)
+	// The apply result reporter lives as long as the process, not as long as a connection:
+	// it keeps reporting across reconnects (fix-design 8.5.4).
+	go c.runPatchReporter(ctx)
 	wsURL, err := deriveWSURL(c.cfg.GatewayURL)
 	if err != nil {
 		return err
@@ -471,6 +478,7 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer, wsURL st
 	}
 	log.Println("ws: connected")
 	c.markConnected()
+	c.patchOnConnect()
 
 	c.mu.Lock()
 	c.conn = conn
@@ -652,6 +660,11 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 			if err := c.handleSignedFrame(ctx, data); err != nil {
 				return err
 			}
+			continue
+		}
+		if probeType.Type == "result_ack" {
+			// Unsigned and informational (fix-design 7.5): at worst it stops a resend.
+			c.handleResultAck(data)
 			continue
 		}
 
@@ -1185,98 +1198,6 @@ func (c *Client) handleUpdateAvailable(msg serverMsg) {
 			// Already set (shouldn't happen, one occurrence per process run) —
 			// nothing else to do, runOnce will terminate anyway.
 		}
-	}()
-}
-
-// patchApplyResultMsg reports the outcome of a server-triggered
-// "apply_patches" command (F2.AGT.04) back to the gateway. status is one of
-// "completed" (patch.Apply ran, AppliedCount/Error reflect its outcome —
-// note a package-manager error surfaces as status "failed", not a
-// "completed" with a non-empty Error, to keep this consistent with
-// exec_result's own completed/failed distinction), "blocked" (agent lacks
-// patch_management:apply), or "skipped" (capability granted, but the
-// current time is outside every window in maintenance_windows — not an
-// error, just not the right moment).
-type patchApplyResultMsg struct {
-	Type         string `json:"type"`
-	ResultID     string `json:"result_id"`
-	AppliedCount int    `json:"applied_count"`
-	PackageMgr   string `json:"package_mgr,omitempty"`
-	Error        string `json:"error,omitempty"`
-	Status       string `json:"status"`
-}
-
-// sendPatchApplyResult sends the patch_apply_result message back to the gateway
-// (fire-and-forget, sendResult already handles the mutex-guarded write).
-func (c *Client) sendPatchApplyResult(resultID, status string, appliedCount int, pkgMgr, errMsg string) {
-	c.sendResult("patch_apply_result", patchApplyResultMsg{
-		Type:         "patch_apply_result",
-		ResultID:     resultID,
-		AppliedCount: appliedCount,
-		PackageMgr:   pkgMgr,
-		Error:        errMsg,
-		Status:       status,
-	})
-}
-
-// handleApplyPatches handles the server-push apply_patches message (F2.AGT.04,
-// patch management — sent from agent-gateway's POST
-// /dispatch-patch-apply). Unlike patch.Scan (cmd/start.go's 24h
-// goroutine, always runs), patch.Apply is a destructive/disruptive operation, gated
-// TWICE:
-//  1. a locally granted "patch_management:apply" capability (SEC-192
-//     defense in depth, the same pattern as runbook:execute/exec/
-//     quarantine:*/agent:update above — the gateway itself also checks the
-//     capability before dispatching; this is a second, independent gate).
-//  2. `patch.InMaintenanceWindow(msg.MaintenanceWindows)` — MUST be true.
-//     `InMaintenanceWindow` returns `false` for an EMPTY window list (no
-//     window configured = never apply, not "any time") — the caller
-//     (gateway/operator) must explicitly send at least one window that the
-//     current time falls within, otherwise apply always refuses with
-//     "skipped", even with the capability granted.
-//
-// The package manager is determined with a fresh `patch.Scan` right before `patch.Apply`
-// (not from the result of the earlier 24h scan goroutine) — simpler and more reliable
-// than sharing state across independent goroutines just for one field.
-func (c *Client) handleApplyPatches(ctx context.Context, msg serverMsg) {
-	if msg.ResultID == "" {
-		log.Printf("ws: apply_patches: missing result_id, ignoring")
-		return
-	}
-
-	if !hasCapability(c.effectiveCaps(), "patch_management:apply") {
-		log.Printf("ws: apply_patches: result_id=%s denied — agent lacks patch_management:apply capability", msg.ResultID)
-		c.sendPatchApplyResult(msg.ResultID, "blocked", 0, "", "denied: agent lacks patch_management:apply capability grant")
-		return
-	}
-
-	if !patch.InMaintenanceWindow(msg.MaintenanceWindows) {
-		log.Printf("ws: apply_patches: result_id=%s skipped — outside all configured maintenance windows", msg.ResultID)
-		c.sendPatchApplyResult(msg.ResultID, "skipped", 0, "", "current time is outside every configured maintenance window")
-		return
-	}
-
-	done := c.workStart()
-	go func() {
-		defer done()
-		log.Printf("ws: apply_patches: result_id=%s starting (maintenance_windows=%v)", msg.ResultID, msg.MaintenanceWindows)
-
-		scanResult := patch.Scan(ctx)
-		if scanResult.Error != "" {
-			log.Printf("ws: apply_patches: result_id=%s package manager detection failed: %s", msg.ResultID, scanResult.Error)
-			c.sendPatchApplyResult(msg.ResultID, "failed", 0, "", scanResult.Error)
-			return
-		}
-
-		count, errStr := patch.Apply(ctx, scanResult.PackageMgr)
-		if errStr != "" {
-			log.Printf("ws: apply_patches: result_id=%s apply failed: %s", msg.ResultID, errStr)
-			c.sendPatchApplyResult(msg.ResultID, "failed", count, scanResult.PackageMgr, errStr)
-			return
-		}
-
-		log.Printf("ws: apply_patches: result_id=%s completed (package_mgr=%s)", msg.ResultID, scanResult.PackageMgr)
-		c.sendPatchApplyResult(msg.ResultID, "completed", count, scanResult.PackageMgr, "")
 	}()
 }
 
