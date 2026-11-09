@@ -315,6 +315,24 @@ func (c *Client) dispatchSigned(ctx context.Context, cmd *fleetsig.Command) erro
 			return err
 		}
 		c.handleScanRequest(cmd.CID, a.Scans)
+	case fleetsig.KindPatchPreview:
+		a, err := fleetsig.DecodePatchPreviewArgs(cmd.Args)
+		if err != nil {
+			return err
+		}
+		c.handlePatchPreview(cmd, a)
+	case fleetsig.KindPatchApply:
+		a, err := fleetsig.DecodePatchApplyArgs(cmd.Args)
+		if err != nil {
+			return err
+		}
+		c.handlePatchApply(cmd, a)
+	case fleetsig.KindGateCheck:
+		a, err := fleetsig.DecodeGateCheckArgs(cmd.Args)
+		if err != nil {
+			return err
+		}
+		c.handleGateCheck(cmd, a)
 	case fleetsig.KindQuarantine, fleetsig.KindQuarantineRelease:
 		var a struct {
 			Reason string `json:"reason"`

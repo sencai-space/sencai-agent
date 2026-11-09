@@ -150,6 +150,12 @@ type Client struct {
 	workN      atomic.Int64
 	drainUntil atomic.Int64
 
+	// rootCtx is the agent process context handed to Run (signal based). The patch v2 and gate
+	// handlers run on it, never on the per-connection context: a reconnect must not cancel an
+	// apply (fix-design 8.1). Read it through rootContext().
+	rootMu  sync.RWMutex
+	rootCtx context.Context
+
 	// statusKick asks runStatusLoop for a command_status report soon.
 	statusKick chan struct{}
 
@@ -385,6 +391,7 @@ type cisScanResultMsg struct {
 //
 // Returns nil on a clean shutdown (ctx cancel or revoke), otherwise an error.
 func (c *Client) Run(ctx context.Context) error {
+	c.setRootContext(ctx)
 	wsURL, err := deriveWSURL(c.cfg.GatewayURL)
 	if err != nil {
 		return err
@@ -1601,4 +1608,21 @@ func cleanCtxErr(err error) error {
 		return nil
 	}
 	return err
+}
+
+func (c *Client) setRootContext(ctx context.Context) {
+	c.rootMu.Lock()
+	c.rootCtx = ctx
+	c.rootMu.Unlock()
+}
+
+// rootContext returns the process context Run was started with, or context.Background()
+// while Run has not started (tests that build a Client directly).
+func (c *Client) rootContext() context.Context {
+	c.rootMu.RLock()
+	defer c.rootMu.RUnlock()
+	if c.rootCtx == nil {
+		return context.Background()
+	}
+	return c.rootCtx
 }
