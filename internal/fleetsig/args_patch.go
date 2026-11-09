@@ -58,7 +58,7 @@ const (
 
 var (
 	rePkgName   = regexp.MustCompile(patchTargetNameRe)
-	rePkgArch   = regexp.MustCompile(`^[a-z0-9-]{1,16}$`)
+	rePkgArch   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,15}$`)
 	rePkgVer    = regexp.MustCompile(`^[0-9A-Za-z.+~:-]{1,128}$`)
 	reExclude   = regexp.MustCompile(`^[a-z0-9*+.?-]{1,128}$`)
 	reCheckID   = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
@@ -67,6 +67,30 @@ var (
 	gatePhases  = map[string]bool{PhasePreSnapshot: true, PhasePre: true, PhasePost: true}
 	patchOrigin = map[string]bool{OriginSecurityOnly: true, OriginAny: true}
 )
+
+// validPkgName is the package-name rule of fix-design 7.2 plus the apt-modifier rule: apt
+// reads a trailing '-' on a package argument as REMOVE and a single trailing '+' as the
+// install modifier (a second spelling of the same package, which would also slip past the
+// duplicate and allow_deps-disjoint checks), and `--` does not switch either off
+// (measured in a Debian 13 container: `apt-get -s install -- dash-` removes dash). Real
+// packages such as g++ and libstdc++6 stay valid: only the last character decides.
+func validPkgName(s string) bool {
+	if !rePkgName.MatchString(s) {
+		return false
+	}
+	switch s[len(s)-1] {
+	case '-':
+		return false
+	case '+':
+		return len(s) >= 2 && s[len(s)-2] == '+'
+	}
+	return true
+}
+
+// validPkgArch: the same trailing-'-' hazard exists after a colon (`dash:amd64-` removes).
+func validPkgArch(s string) bool {
+	return rePkgArch.MatchString(s) && s[len(s)-1] != '-'
+}
 
 // PatchItem is one package of an approved list.
 type PatchItem struct {
@@ -185,7 +209,7 @@ func validPkgNames(raw json.RawMessage, max int) ([]string, bool) {
 		return nil, false
 	}
 	for _, s := range l {
-		if !rePkgName.MatchString(s) {
+		if !validPkgName(s) {
 			return nil, false
 		}
 	}
@@ -222,8 +246,8 @@ func validItems(raw json.RawMessage) (map[string]bool, bool) {
 		arch, o2 := gStr(it["arch"])
 		minV, o3 := gStr(it["min_version"])
 		pinV, o4 := gStr(it["pin_version"])
-		if !o1 || !o2 || !o3 || !o4 || !rePkgName.MatchString(name) ||
-			(arch != "" && !rePkgArch.MatchString(arch)) ||
+		if !o1 || !o2 || !o3 || !o4 || !validPkgName(name) ||
+			(arch != "" && !validPkgArch(arch)) ||
 			!rePkgVer.MatchString(minV) || (pinV != "" && !rePkgVer.MatchString(pinV)) {
 			return nil, false
 		}

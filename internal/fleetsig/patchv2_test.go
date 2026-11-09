@@ -14,7 +14,7 @@ import (
 
 // patchVectorsSHA256 pins testdata/fleet-vectors-patch-v1.json. The same file is copied into
 // the backend and the gateway; the three copies must stay byte-identical.
-const patchVectorsSHA256 = "9b82f4a1525188b84439be2506d1095344044cf7e3fcf71a9690de0998c333ba"
+const patchVectorsSHA256 = "5eeff24ba8eaedf2ae95561e68a1cd9868a0136552203a1af0e359636eb7a9e1"
 
 const patchVectorsPath = "testdata/fleet-vectors-patch-v1.json"
 
@@ -241,6 +241,10 @@ func TestPatchArgsAreExact(t *testing.T) {
 		{"preview: refresh string", KindPatchPreview, `"refresh":true`, `"refresh":"true"`},
 		{"preview: item with an upper-case name", KindPatchPreview, `"name":"openssl"`, `"name":"OpenSSL"`},
 		{"preview: item name starting with a dash", KindPatchPreview, `"name":"openssl"`, `"name":"-openssl"`},
+		{"preview: item name that apt reads as a removal (trailing dash)", KindPatchPreview, `"name":"openssl"`, `"name":"openssl-"`},
+		{"preview: item name with the apt install modifier (trailing plus)", KindPatchPreview, `"name":"openssl"`, `"name":"openssl+"`},
+		{"preview: item arch that apt reads as a removal (trailing dash)", KindPatchPreview, `"arch":""`, `"arch":"amd64-"`},
+		{"preview: item arch starting with a dash", KindPatchPreview, `"arch":""`, `"arch":"-amd64"`},
 		{"preview: item arch with a space", KindPatchPreview, `"arch":""`, `"arch":"amd 64"`},
 		{"preview: min_version empty", KindPatchPreview, `"min_version":"3.5.1-1"`, `"min_version":""`},
 		{"preview: min_version with a shell character", KindPatchPreview, `"min_version":"3.5.1-1"`, `"min_version":"1;id"`},
@@ -262,6 +266,9 @@ func TestPatchArgsAreExact(t *testing.T) {
 		{"apply: restore point that is not a document id", KindPatchApply, `"restore_point":""`, `"restore_point":"../x"`},
 		{"apply: allow_deps is an item", KindPatchApply, `"allow_deps":[]`, `"allow_deps":["openssl"]`},
 		{"apply: allow_deps twice", KindPatchApply, `"allow_deps":[]`, `"allow_deps":["libx","libx"]`},
+		{"apply: allow_deps name that apt reads as a removal (trailing dash)", KindPatchApply, `"allow_deps":[]`, `"allow_deps":["libx-"]`},
+		{"apply: allow_deps name with the apt install modifier (trailing plus)", KindPatchApply, `"allow_deps":[]`, `"allow_deps":["libx+"]`},
+		{"apply: allow_deps spelling an item name with the install modifier", KindPatchApply, `"allow_deps":[]`, `"allow_deps":["openssl+"]`},
 		{"apply: allow_deps name with an upper-case letter", KindPatchApply, `"allow_deps":[]`, `"allow_deps":["LibX"]`},
 		{"apply: window_start negative", KindPatchApply, `"window_start":1790000000`, `"window_start":-1`},
 		{"apply: window_start a float", KindPatchApply, `"window_start":1790000000`, `"window_start":1790000000.0`},
@@ -329,5 +336,35 @@ func TestDecodedPatchArgsCarryTheSignedValues(t *testing.T) {
 func TestScopedKeyMustListThePatchKinds(t *testing.T) {
 	if !commandKinds[KindPatchPreview] || !commandKinds[KindPatchApply] || !commandKinds[KindGateCheck] {
 		t.Fatal("trust_update scopes are validated against commandKinds; the new kinds must be in it")
+	}
+}
+
+// The package-name rule (fix-design 7.2, tightened after review B2): apt reads a trailing
+// '-' on a package argument as REMOVE and a single trailing '+' as the install modifier,
+// and `--` does not switch that off. Names such as g++ and libstdc++6 are real packages
+// and stay valid; only the last character decides.
+func TestPackageNameRuleRefusesAptModifiers(t *testing.T) {
+	for _, ok := range []string{"openssl", "libstdc++6", "g++", "gobjc++", "libssl3t64", "python3.13", "a", "lib-foo", "0ad"} {
+		if !validPkgName(ok) {
+			t.Errorf("%q is a legitimate package name", ok)
+		}
+	}
+	for _, bad := range []string{"", "dash-", "dash+", "libx-", "g+++-", "-dash", "+dash", ".dash", "Dash", "da sh", "dash=1", "dash:amd64", "dash/stable", "dash*", "dash_"} {
+		if validPkgName(bad) {
+			t.Errorf("%q must be refused", bad)
+		}
+	}
+	if validPkgName(strings.Repeat("a", 129)) || !validPkgName(strings.Repeat("a", 128)) {
+		t.Error("the length bound is 128")
+	}
+	for _, ok := range []string{"amd64", "arm64", "i386", "armhf", "all"} {
+		if !validPkgArch(ok) {
+			t.Errorf("arch %q is legitimate", ok)
+		}
+	}
+	for _, bad := range []string{"amd64-", "-amd64", "a--", "AMD64", "amd 64", "", strings.Repeat("a", 17)} {
+		if validPkgArch(bad) {
+			t.Errorf("arch %q must be refused", bad)
+		}
 	}
 }

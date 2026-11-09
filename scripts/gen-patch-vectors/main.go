@@ -10,9 +10,10 @@
 // the backend test proves it for every well-formed vector.
 //
 // Keys: the private halves of the fleet-vectors-v1.json keys are held by nobody, so this
-// file has its own TEST keys, derived from a published seed (anyone can re-sign). They are
-// never compiled into a build and never appear in testKIDs; they exist only inside the
-// vector file and test key sets.
+// file has its own TEST keys, derived from a published seed (anyone can re-sign). They must
+// never be compiled into a release: because anyone can sign with them they are listed in
+// testKIDs (internal/fleetsig/status.go) and scripts/check-fleet-keys.sh reads this file
+// too, so a build that embeds one reports test_keys and a tag build is refused.
 //
 // Usage: go run ./scripts/gen-patch-vectors > internal/fleetsig/testdata/fleet-vectors-patch-v1.json
 package main
@@ -317,6 +318,14 @@ func main() {
 			sign(ks.prefix+"15", ks.kind+": the same name:arch twice", now, nil,
 				ev(ks.base.set("items", arr(item("openssl", "", "1.0", ""), item("openssl", "", "2.0", ""))), nil), rej("bad_payload"))
 			sign(ks.prefix+"16", ks.kind+": exclude glob with a slash", now, nil, ev(ks.base.set("exclude", strs("a/b")), nil), rej("bad_payload"))
+			sign(ks.prefix+"17", ks.kind+": an item name apt reads as a removal (trailing dash)", now, nil,
+				ev(ks.base.set("items", arr(item("dash-", "", "1.0", ""))), nil), rej("bad_payload"))
+			sign(ks.prefix+"18", ks.kind+": an item name with the apt install modifier (trailing plus)", now, nil,
+				ev(ks.base.set("items", arr(item("dash+", "", "1.0", ""))), nil), rej("bad_payload"))
+			sign(ks.prefix+"19", ks.kind+": an item arch apt reads as a removal (trailing dash)", now, nil,
+				ev(ks.base.set("items", arr(item("dash", "amd64-", "1.0", ""))), nil), rej("bad_payload"))
+			sign(ks.prefix+"20", ks.kind+": real package names ending in ++ and a plus inside (g++, libstdc++6)", now, nil,
+				ev(ks.base.set("items", arr(item("g++", "", "4:14.2.0-1", ""), item("libstdc++6", "amd64", "14.2.0-19", ""))), nil), acc)
 		case "patch_apply":
 			sign(ks.prefix+"11", ks.kind+": window_end equals window_start", now, nil, ev(ks.base.set("window_end", num(iat0+60)), nil), rej("bad_payload"))
 			sign(ks.prefix+"12", ks.kind+": window_end before the envelope iat", now, nil,
@@ -334,6 +343,18 @@ func main() {
 			sign(ks.prefix+"22", ks.kind+": a window longer than 24 h", now, nil, ev(ks.base.set("window_end", num(iat0+60+86401)), nil), rej("bad_payload"))
 			sign(ks.prefix+"23", ks.kind+": no restore point and 400 allow_deps", now, nil,
 				ev(ks.base.set("restore_point", str("")).set("allow_deps", manyNames(400)), nil), acc)
+			sign(ks.prefix+"24", ks.kind+": an allow_deps name apt reads as a removal (trailing dash)", now, nil,
+				ev(ks.base.set("allow_deps", strs("dash-")), nil), rej("bad_payload"))
+			sign(ks.prefix+"25", ks.kind+": an allow_deps name with the apt install modifier (trailing plus)", now, nil,
+				ev(ks.base.set("allow_deps", strs("dash+")), nil), rej("bad_payload"))
+			sign(ks.prefix+"26", ks.kind+": an allow_deps entry spelling an item name with the install modifier", now, nil,
+				ev(ks.base.set("allow_deps", strs("openssl+")), nil), rej("bad_payload"))
+			sign(ks.prefix+"27", ks.kind+": an item name apt reads as a removal (trailing dash)", now, nil,
+				ev(ks.base.set("items", arr(item("dash-", "", "1.0", ""))), nil), rej("bad_payload"))
+			sign(ks.prefix+"28", ks.kind+": an item arch apt reads as a removal (trailing dash)", now, nil,
+				ev(ks.base.set("items", arr(item("dash", "amd64-", "1.0", ""))), nil), rej("bad_payload"))
+			sign(ks.prefix+"29", ks.kind+": allow_deps names ending in ++ and with a plus inside", now, nil,
+				ev(ks.base.set("allow_deps", strs("g++", "libstdc++6")), nil), acc)
 		case "gate_check":
 			many := make([]string, 17)
 			for i := range many {
