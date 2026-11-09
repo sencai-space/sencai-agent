@@ -1,0 +1,9 @@
+Reading package lists...
+Building dependency tree...
+Reading state information...
+The following held packages will be changed:
+  apt
+The following packages will be upgraded:
+  apt libapt-pkg7.0 tzdata
+3 upgraded, 0 newly installed, 0 to remove and 1 not upgraded.
+E: Held packages were changed and -y was used without --allow-change-held-packages.

@@ -1,0 +1,3 @@
+bash	amd64	install ok installed	5.2.37-2+b10
+dash	amd64	install ok installed	0.5.12-12
+libssl3t64	amd64	install ok installed	3.5.7-1~deb13u3
