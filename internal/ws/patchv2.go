@@ -271,6 +271,10 @@ func (c *Client) runPatchPreview(ctx context.Context, cid string, a fleetsig.Pat
 	}
 	defer lock.Close()
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		// Refused because of an apply, not because of a preview: do not use up the allowance.
+		c.patch.mu.Lock()
+		c.patch.lastPreview = time.Time{}
+		c.patch.mu.Unlock()
 		c.refusePreview(cid, reasonAnotherApply)
 		return
 	}
