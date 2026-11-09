@@ -423,3 +423,65 @@ func (d *Dir) removeFiles(cid string, exts ...string) error {
 	}
 	return nil
 }
+
+// LockName is the file inside the patch directory that serialises the package manager work of
+// the agent: one apply per host, no preview or package-list refresh under it.
+//
+// It lives HERE and not in /run/lock (where it was): that directory is sticky and world
+// writable, so any local user could create the file first and keep every apply refused. The
+// patch directory is 0700 and owned by the agent's user, and the file is held to the same rules
+// as a journal.
+const LockName = "patch.lock"
+
+// OpenLock opens (creating it) the lock file of the patch directory and proves it is ours: a
+// regular file, owned by the agent's user, mode 0600, one link, never reached through a
+// symbolic link. The caller takes the flock; closing the file releases it.
+func (d *Dir) OpenLock() (*os.File, error) {
+	dir, err := d.openDir(true)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	fd, err := unix.Openat(int(dir.Fd()), LockName, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("patchjournal: open %s: %w", LockName, err)
+	}
+	f := os.NewFile(uintptr(fd), LockName)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("patchjournal: stat %s: %w", LockName, err)
+	}
+	switch {
+	case st.Mode&unix.S_IFMT != unix.S_IFREG:
+		err = fmt.Errorf("%w: %s is not a regular file", ErrUnsafe, LockName)
+	case st.Uid != d.owner:
+		err = fmt.Errorf("%w: %s is owned by uid %d, expected %d", ErrUnsafe, LockName, st.Uid, d.owner)
+	case st.Mode&0o7777 != 0o600:
+		err = fmt.Errorf("%w: %s has mode %04o, expected 0600", ErrUnsafe, LockName, st.Mode&0o7777)
+	case st.Nlink != 1:
+		err = fmt.Errorf("%w: %s is hard-linked", ErrUnsafe, LockName)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// TryLock takes the patch lock without waiting. release gives it up (closing the file does the
+// same, so a crash releases it). ErrLockBusy means another holder has it.
+func (d *Dir) TryLock() (release func(), err error) {
+	f, err := d.OpenLock()
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, ErrLockBusy
+		}
+		return nil, fmt.Errorf("patchjournal: flock %s: %w", LockName, err)
+	}
+	return func() { _ = f.Close() }, nil
+}

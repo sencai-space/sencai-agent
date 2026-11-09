@@ -5,6 +5,7 @@ package patchjournal
 import (
 	"encoding/json"
 	"errors"
+	"golang.org/x/sys/unix"
 	"os"
 	"path/filepath"
 	"strings"
@@ -252,5 +253,52 @@ func TestConcurrentWritersLeaveACompleteFile(t *testing.T) {
 	wg.Wait()
 	if _, err := d.ReadJournal(cidA); err != nil {
 		t.Fatalf("a reader never sees half a file: %v", err)
+	}
+}
+
+func TestLockFileLivesInTheSafeDirectoryAndIsChecked(t *testing.T) {
+	d, _, _ := newDir(t)
+	f, err := d.OpenLock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, _ := f.Stat()
+	f.Close()
+	if st.Mode().Perm() != 0o600 || !st.Mode().IsRegular() || filepath.Dir(filepath.Join(d.Path(), LockName)) != d.Path() {
+		t.Fatalf("mode %v", st.Mode())
+	}
+	// two opens see the same lock
+	a, _ := d.OpenLock()
+	b, _ := d.OpenLock()
+	defer a.Close()
+	defer b.Close()
+	if err := unix.Flock(int(a.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(int(b.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
+		t.Fatal("the second holder must not get the lock")
+	}
+	// wrong mode, a hard link, a symbolic link: refused, never used
+	lock := filepath.Join(d.Path(), LockName)
+	if err := os.Chmod(lock, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.OpenLock(); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("mode: %v", err)
+	}
+	_ = os.Chmod(lock, 0o600)
+	if err := os.Link(lock, filepath.Join(d.Path(), "other")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.OpenLock(); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("link: %v", err)
+	}
+	_ = os.Remove(filepath.Join(d.Path(), "other"))
+	_ = os.Remove(lock)
+	if err := os.Symlink("/etc/passwd", lock); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.OpenLock(); err == nil {
+		t.Fatal("a symbolic link must not be followed")
 	}
 }

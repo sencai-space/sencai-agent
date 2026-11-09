@@ -28,7 +28,7 @@ func TestSystemdArgvKeepsTheHelperOutsideTheAgentSandbox(t *testing.T) {
 	if s.Mode() != ModeSystemd {
 		t.Fatalf("mode = %s", s.Mode())
 	}
-	h, err := s.Start(Request{CID: cidA, SpecPath: "/etc/sencai-agent/patch/" + cidA + ".spec.json"})
+	h, err := s.Start(Request{CID: cidA, SpecPath: "/etc/sencai-agent/patch/" + cidA + ".spec.json", StopTimeoutS: StopTimeoutFor(3600)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +37,7 @@ func TestSystemdArgvKeepsTheHelperOutsideTheAgentSandbox(t *testing.T) {
 	}
 	want := []string{
 		"--unit=sencai-patch-01234567", "--description=Sencai patch apply 01234567", "--collect", "--quiet",
-		"--property=Type=exec", "--property=KillMode=process", "--property=TimeoutStopSec=infinity",
+		"--property=Type=exec", "--property=KillMode=process", "--property=TimeoutStopSec=5400",
 		"--", "/usr/local/bin/sencai-agent", "patch-run", "--spec", "/etc/sencai-agent/patch/" + cidA + ".spec.json",
 	}
 	if gotName != "/usr/bin/systemd-run" || !reflect.DeepEqual(gotArgv, want) {
@@ -267,5 +267,69 @@ func TestPolicyRC(t *testing.T) {
 	}
 	if removed, err := CleanStalePolicyRC(p, func(string) bool { return false }); !removed || err != nil {
 		t.Fatalf("a dead helper's file goes: %v %v", removed, err)
+	}
+}
+
+// A stop request must not wait for ever, and must not cut a helper that is within its budget.
+func TestTimeoutStopSecIsFiniteAndFitsMaxRun(t *testing.T) {
+	for _, c := range []struct{ maxRun, want int64 }{{3600, 5400}, {300, 2100}, {14400, 16200}, {0, DefaultStopTimeoutS}} {
+		if got := StopTimeoutFor(c.maxRun); got != c.want {
+			t.Errorf("StopTimeoutFor(%d) = %d, want %d", c.maxRun, got, c.want)
+		}
+	}
+	var argv []string
+	s := Starter{Exe: "/x/agent", SystemdDir: t.TempDir(), LookPath: func(n string) (string, error) { return "/usr/bin/" + n, nil },
+		RunSystemd: func(_ context.Context, _ string, a []string) error { argv = a; return nil }}
+	if _, err := s.Start(Request{CID: cidA, SpecPath: "/etc/sencai-agent/patch/" + cidA + ".spec.json"}); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(argv, " ")
+	if strings.Contains(joined, "infinity") || !strings.Contains(joined, "--property=TimeoutStopSec=16200") || !strings.Contains(joined, "--property=KillMode=process") {
+		t.Fatalf("argv = %q", argv)
+	}
+}
+
+// A policy-rc.d the host creates at any moment before our link is never overwritten and never
+// removed by us (the old code looked first and renamed later, so it could clobber it).
+func TestPolicyRCIsCreatedWithoutReplacingAnything(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "policy-rc.d")
+	const host = "#!/bin/sh\nexit 0\n"
+	policyBeforeLink = func() { _ = os.WriteFile(p, []byte(host), 0o755) }
+	defer func() { policyBeforeLink = nil }()
+	if err := WritePolicyRC(p, cidA); !errors.Is(err, ErrForeignPolicyRC) {
+		t.Fatalf("err = %v", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != host {
+		t.Fatalf("the host's policy-rc.d was overwritten: %q", b)
+	}
+	if removed, _ := RemovePolicyRC(p, cidA); removed {
+		t.Fatal("a policy that is not ours is never removed")
+	}
+	if b, _ := os.ReadFile(p); string(b) != host {
+		t.Fatal("the host's policy-rc.d was removed")
+	}
+	if _, err := os.Stat(p + ".sencai-tmp"); err == nil {
+		t.Fatal("the temporary file must not be left behind")
+	}
+}
+
+// Removal is by identity: a file that replaced ours between the read and the unlink stays.
+func TestPolicyRCIsRemovedOnlyWhileItIsTheFileWeWrote(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "policy-rc.d")
+	if err := WritePolicyRC(p, cidA); err != nil {
+		t.Fatal(err)
+	}
+	if err := WritePolicyRC(p, cidA); err != nil {
+		t.Fatalf("our own marker for the same command is not an error: %v", err)
+	}
+	// a stale marker of another command is replaced
+	if err := WritePolicyRC(p, cidB); err != nil {
+		t.Fatalf("a stale policy of ours is replaced: %v", err)
+	}
+	if o, ours := PolicyRCOwner(p); !ours || o != cidB {
+		t.Fatalf("%s %v", o, ours)
+	}
+	if st, _ := os.Stat(p); st.Mode().Perm() != 0o755 {
+		t.Fatalf("mode %o", st.Mode().Perm())
 	}
 }

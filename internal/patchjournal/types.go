@@ -194,6 +194,8 @@ var (
 	ErrUnsafe = errors.New("patchjournal: unsafe journal directory")
 	// ErrNotExist is returned for a file that does not exist (or was discarded as unsafe).
 	ErrNotExist = errors.New("patchjournal: no such file")
+	// ErrLockBusy is returned by TryLock while another holder has the patch lock.
+	ErrLockBusy = errors.New("patchjournal: the patch lock is held by another process")
 	// ErrBadCID is returned for a command id that cannot be a file name here.
 	ErrBadCID = errors.New("patchjournal: invalid command id")
 	// ErrUnsupported is returned on a platform without the needed system calls.

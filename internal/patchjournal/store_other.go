@@ -2,6 +2,8 @@
 
 package patchjournal
 
+import "os"
+
 // Dir is a stub: patch apply v2 is Linux only.
 type Dir struct{ path string }
 
@@ -19,3 +21,10 @@ func (d *Dir) ReadAck(string) (Ack, error)          { return Ack{}, ErrUnsupport
 func (d *Dir) List() ([]string, error)              { return nil, ErrUnsupported }
 func (d *Dir) RemoveSpec(string) error              { return ErrUnsupported }
 func (d *Dir) Remove(string) error                  { return ErrUnsupported }
+
+func (d *Dir) OpenLock() (*os.File, error) { return nil, ErrUnsupported }
+
+// LockName is the lock file inside the patch directory.
+const LockName = "patch.lock"
+
+func (d *Dir) TryLock() (func(), error) { return nil, ErrUnsupported }

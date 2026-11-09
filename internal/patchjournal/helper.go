@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -32,6 +34,24 @@ var reUnitName = regexp.MustCompile(`^sencai-patch-[a-z0-9]{8}$`)
 type Request struct {
 	CID      string
 	SpecPath string // absolute path of <cid>.spec.json
+	// StopTimeoutS is the TimeoutStopSec of the transient unit: how long systemd waits after a
+	// stop request before it kills the helper (the helper process only; KillMode=process leaves
+	// apt and dpkg alone). It must outlast max_run_s plus the verification, so a stop never cuts
+	// off a helper that is within its budget; 0 means DefaultStopTimeoutS.
+	StopTimeoutS int64
+}
+
+// DefaultStopTimeoutS is the longest max_run_s the contract allows (4 h) plus half an hour for
+// the verification and the restart detection.
+const DefaultStopTimeoutS = 14400 + 1800
+
+// StopTimeoutFor is the TimeoutStopSec for an apply with the given max_run_s: that budget plus
+// half an hour, never infinity.
+func StopTimeoutFor(maxRunS int64) int64 {
+	if maxRunS <= 0 {
+		return DefaultStopTimeoutS
+	}
+	return maxRunS + 1800
 }
 
 // Starter starts the helper `sencai-agent patch-run --spec <path>` so that it is NOT a child
@@ -41,7 +61,7 @@ type Request struct {
 //   - with systemd: `systemd-run` asks PID 1 for a transient unit. That unit lives in PID 1's
 //     namespace, not in the agent's: it has neither ProtectSystem=full nor NoNewPrivileges
 //     (which make /usr and /etc read-only for anything the shipped agent unit starts), and it
-//     survives an agent restart or self-update (KillMode=process, TimeoutStopSec=infinity).
+//     survives an agent restart or self-update (KillMode=process, a finite TimeoutStopSec).
 //   - without systemd (containers, minimal hosts): a child in its own session
 //     (Setsid), released from the agent, which keeps running when the agent exits.
 //
@@ -142,11 +162,15 @@ func (s Starter) Start(req Request) (Helper, error) {
 			return Helper{}, err
 		}
 		unit := UnitName(req.CID)
+		stop := req.StopTimeoutS
+		if stop <= 0 {
+			stop = DefaultStopTimeoutS
+		}
 		argv := []string{
 			"--unit=" + unit,
 			"--description=Sencai patch apply " + unit[len("sencai-patch-"):],
 			"--collect", "--quiet",
-			"--property=Type=exec", "--property=KillMode=process", "--property=TimeoutStopSec=infinity",
+			"--property=Type=exec", "--property=KillMode=process", "--property=TimeoutStopSec=" + strconv.FormatInt(stop, 10),
 			"--", exe,
 		}
 		argv = append(argv, args...)
@@ -339,57 +363,118 @@ var ErrForeignPolicyRC = errors.New("patchjournal: a policy-rc.d that is not our
 // PolicyRCOwner reports whether path is a policy-rc.d written by WritePolicyRC and for which
 // command.
 func PolicyRCOwner(path string) (cid string, ours bool) {
-	st, err := os.Lstat(path)
-	if err != nil || !st.Mode().IsRegular() || st.Size() > 1024 {
-		return "", false
-	}
-	b, err := os.ReadFile(path)
+	cid, ours, _ = policyRCOwnerStat(path)
+	return cid, ours
+}
+
+// policyRCOwnerStat is PolicyRCOwner that also returns the identity (device, inode) of the file
+// it read; the file is opened without following a link and read through that descriptor.
+func policyRCOwnerStat(path string) (cid string, ours bool, id fileID) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return "", false
+		return "", false, fileID{}
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 1024 {
+		return "", false, fileID{}
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+		id = fileID{dev: uint64(sys.Dev), ino: sys.Ino}
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 1025))
+	if err != nil {
+		return "", false, fileID{}
 	}
 	lines := strings.Split(string(b), "\n")
 	if len(lines) < 2 || lines[0] != "#!/bin/sh" || !strings.HasPrefix(lines[1], policyMarker) {
-		return "", false
+		return "", false, fileID{}
 	}
 	cid = strings.TrimPrefix(lines[1], policyMarker)
 	if !ValidCID(cid) {
-		return "", false
+		return "", false, fileID{}
 	}
-	return cid, true
+	return cid, true, id
 }
 
+type fileID struct {
+	dev uint64
+	ino uint64
+}
+
+// policyBeforeLink is a test seam: it runs between the finished temporary file and the link.
+var policyBeforeLink func()
+
 // WritePolicyRC writes the deferring policy (invoke-rc.d exit code 101 = "action forbidden
-// by policy": service restarts in package scripts are skipped) with our marker. It refuses
-// to replace a policy-rc.d that is not ours.
+// by policy": service restarts in package scripts are skipped) with our marker.
+//
+// The file is created WITHOUT replacing anything: the finished temporary file is hard-linked to
+// path, and link(2) fails when path exists. A policy-rc.d the host puts there at any moment
+// before that (not only before we looked) is therefore never overwritten, and ErrForeignPolicyRC
+// is returned. A leftover of ours from an earlier run is removed and replaced.
 func WritePolicyRC(path, cid string) error {
 	if !ValidCID(cid) {
 		return ErrBadCID
 	}
-	if _, err := os.Lstat(path); err == nil {
-		if _, ours := PolicyRCOwner(path); !ours {
+	tmp := path + ".sencai-tmp"
+	_ = os.Remove(tmp) // our own leftover; a plain unlink never follows a link
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o755)
+	if err != nil {
+		return err
+	}
+	_, werr := f.WriteString("#!/bin/sh\n" + policyMarker + cid + "\nexit 101\n")
+	cerr := f.Chmod(0o755)
+	if e := f.Close(); werr == nil {
+		werr = e
+	}
+	if werr != nil || cerr != nil {
+		_ = os.Remove(tmp)
+		if werr == nil {
+			werr = cerr
+		}
+		return werr
+	}
+	defer os.Remove(tmp)
+	if policyBeforeLink != nil {
+		policyBeforeLink()
+	}
+	for attempt := 0; ; attempt++ {
+		err := os.Link(tmp, path)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		owner, ours := PolicyRCOwner(path)
+		if !ours || attempt > 0 {
 			return ErrForeignPolicyRC
 		}
+		if owner == cid {
+			return nil // already ours for this command
+		}
+		if _, err := RemovePolicyRC(path, owner); err != nil {
+			return err
+		}
 	}
-	tmp := path + ".sencai-tmp"
-	if err := os.WriteFile(tmp, []byte("#!/bin/sh\n"+policyMarker+cid+"\nexit 101\n"), 0o755); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp, 0o755); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
 }
 
-// RemovePolicyRC removes the policy written for cid; anything else is left alone.
+// RemovePolicyRC removes the policy written for cid; anything else is left alone. The file is
+// removed only if it is still the file that was read as ours.
 func RemovePolicyRC(path, cid string) (bool, error) {
-	owner, ours := PolicyRCOwner(path)
+	owner, ours, id := policyRCOwnerStat(path)
 	if !ours || owner != cid {
 		return false, nil
+	}
+	var st syscall.Stat_t
+	if err := syscall.Lstat(path, &st); err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			return false, nil
+		}
+		return false, err
+	}
+	if (fileID{dev: uint64(st.Dev), ino: st.Ino}) != id {
+		return false, nil // replaced since we read it
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
