@@ -374,11 +374,16 @@ func TestPatchPreviewRefusals(t *testing.T) {
 
 	// a running apply holds the lock: the preview must not refresh lists under it
 	e = newPatchEnv(t, false)
-	lock := holdLock(t, e.p.client.patchLockPath())
-	defer lock()
+	release := holdLock(t, e.p.client.patchLockPath())
 	e.p.pushFrame(t, e.a.frame(t, "patch_preview", "pv-z", previewArgs, nil))
 	if m := e.p.next(t, "patch_preview_result"); m["reason"] != "another_apply_running" {
 		t.Fatalf("%v", m)
+	}
+	// A refusal because of an apply does not use up the one-per-ten-minutes allowance.
+	release()
+	e.p.pushFrame(t, e.a.frame(t, "patch_preview", "pv-z2", previewArgs, nil))
+	if m := e.p.next(t, "patch_preview_result"); m["status"] != "completed" {
+		t.Fatalf("the allowance was used up by a lock refusal: %v", m)
 	}
 }
 
@@ -392,6 +397,13 @@ func TestPatchApplyRefusalsAreJournalledAndSent(t *testing.T) {
 	}{
 		{"window not yet open", cidApply, applyArgsFor(now+3600, now+3600+7200), "outside_window", nil},
 		{"window too short", cidApply, applyArgsFor(now-3000, now+500), "window_too_short", nil},
+		{"systemd without systemd-run", cidApply, applyArgs(), "helper_start_failed", func(e *patchEnv) {
+			e.p.client.patch.starter = &patchjournal.Starter{Exe: "/x/agent", SystemdDir: t.TempDir(), LookPath: func(string) (string, error) { return "", fmt.Errorf("not found") },
+				Detach: func(string, []string) (int, error) {
+					t.Error("a child of the agent must never be the helper under systemd")
+					return 0, nil
+				}}
+		}},
 		{"no apt", cidApply, applyArgs(), "unsupported_package_manager", func(e *patchEnv) { e.p.client.patch.haveApt = func() bool { return false } }},
 	}
 	for _, c := range cases {
@@ -577,6 +589,10 @@ func reconnect(t *testing.T, c *Client) *gw {
 	c.mu.Lock()
 	c.conn = cl
 	c.mu.Unlock()
+	// The client reads the new connection like runOnce would: gateway frames (result_ack) reach it.
+	rctx, rcancel := context.WithCancel(context.Background())
+	t.Cleanup(rcancel)
+	go func() { _ = c.readLoop(rctx, cl) }()
 	c.patchOnConnect()
 	return g
 }
@@ -749,6 +765,47 @@ func TestALiveHelperIsNeverReportedInterrupted(t *testing.T) {
 	j, _ := e.p.client.patchDir().ReadJournal(cidApply)
 	if j.Final {
 		t.Fatalf("a helper that is alive must not be declared interrupted: %+v", j)
+	}
+	e.helper.release()
+}
+
+// A probe that says "not active" once must not be enough to declare a helper gone: it has to
+// stay dead for the whole dead-after period.
+func TestAHelperThatLooksDeadOnlyBrieflyIsNotInterrupted(t *testing.T) {
+	e := newPatchEnv(t, false)
+	e.p.client.patch.deadAfter = time.Second
+	e.p.pushFrame(t, e.a.frame(t, "patch_apply", cidApply, applyArgs(), nil))
+	<-e.helper.started
+	e.helper.mu.Lock()
+	e.helper.alive[cidApply] = false // the unit is reported inactive ...
+	e.helper.mu.Unlock()
+	time.Sleep(300 * time.Millisecond)
+	e.helper.mu.Lock()
+	e.helper.alive[cidApply] = true // ... and then active again
+	e.helper.mu.Unlock()
+	time.Sleep(1500 * time.Millisecond)
+	j, _ := e.p.client.patchDir().ReadJournal(cidApply)
+	if j.Final {
+		t.Fatalf("a helper that was dead for 300 ms of a one second limit must not be declared interrupted: %+v", j.Result)
+	}
+	e.helper.release()
+}
+
+// After a reconnect the current state of a running apply is sent again, even though nothing
+// changed in the journal since it was last sent.
+func TestProgressIsSentAgainAfterAReconnect(t *testing.T) {
+	e := newPatchEnv(t, false)
+	e.p.pushFrame(t, e.a.frame(t, "patch_apply", cidApply, applyArgs(), nil))
+	<-e.helper.started
+	first := waitFrame(t, e.p.frames, "patch_apply_progress", func(m map[string]any) bool { return m["phase"] == "installing" })
+	seq := first["result_seq"]
+	time.Sleep(200 * time.Millisecond) // sent once; the reporter has nothing new to say
+	dropConnection(e.p.client)
+	_ = e.p.srv.Close()
+	g := reconnect(t, e.p.client)
+	again := waitFrame(t, g.frames, "patch_apply_progress", func(m map[string]any) bool { return m["phase"] == "installing" })
+	if again["result_seq"] != seq || again["cid"] != cidApply {
+		t.Fatalf("the current state must be sent again on the new connection: %v (was %v)", again, first)
 	}
 	e.helper.release()
 }
