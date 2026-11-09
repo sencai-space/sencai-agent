@@ -955,7 +955,7 @@ Allowed capabilities (complete list):
 
 ```text
 monitor, monitor:metrics, monitor:processes, monitor:services
-patch_management:scan, patch_management:apply
+patch_management:scan, patch_management:apply, patch_management:gate
 inventory:scan
 cis:scan
 log_shipping:system, log_shipping:app
@@ -1400,16 +1400,25 @@ update` on apt hosts (refreshes the package lists, takes the apt lock, up to 2 m
 embedded command keys carry no scope, so the production key can send `scan`; a scoped extra key
 delivered by a trust update (for example the short quarantine-only JIT keys) cannot (`scope_violation`).
 
-**Command protocol levels (contract with the fix program, binding for VM-A02).** VM-204 lands first:
-agent `ProtoVersion = 2` (backend `ProtoScan = 2`) for the signed kind `scan`; `ProtoSigned = 1` stays.
-Levels are cumulative and monotone: level N verifies every kind introduced at levels <= N and none
-above. So the patch v2 kinds of the fix program (VM-A02, `patch_preview` / `patch_apply` /
-`gate_check`) take level **3**; the backend's `planV2` requires `>= ProtoPatchV2` (3) while
-`DispatchScan` keeps requiring `>= ProtoScan` (2). VM-A02 must change these tests to 3 when it lands:
-`TestStatusReportsProtocolLevelTwoBecauseThisBuildVerifiesScan` (rename it) and
-`TestStatusReportsWhatTheBackendNeeds` in `internal/fleetsig`, the protocol assertion in
-`internal/ws/fleet_test.go`, and in sencai-backend `TestProtocolLevelThatCarriesScan`
-(`internal/fleetsign`).
+**Command protocol levels (VM-A02, `command_proto` 3).** Levels are cumulative and monotone: level N
+verifies every kind introduced at levels <= N and none above. 1 = the kinds of `fleet-vectors-v1.json`,
+2 = also `scan` (VM-204), **3 = also `patch_preview`, `patch_apply`, `gate_check`** (VM-A02; `ProtoVersion = 3`).
+The backend sends the three kinds only to an agent that reports 3 or more (`planV2`); a build below 3
+answers `bad_payload` to every one of them, which `TestPatchKindsAreRefusedByABuildThatPredatesThem`
+and a replay of the real level 1 and level 2 sources prove. The three kinds exist only signed: there is no
+legacy frame, an unsigned frame of those names is an unknown type and ignored. Args are exact member sets
+(`args_patch.go`, regexes and bounds of fix-design 7.2, cross-field rules included: window span 60..86400 s,
+`window_end` after the envelope `iat`, `min_remaining_s` within the span, no duplicate `name:arch`, `allow_deps`
+disjoint from the items, `post_scan` true, `args` only on `probe` checks). `patch_apply` and `gate_check` wait for
+an update drain, `patch_preview` does not. Normative vectors: `testdata/fleet-vectors-patch-v1.json`
+(`patchVectorsSHA256`), generated once by `scripts/gen-patch-vectors` with its own TEST keys (the private halves
+of the v1 keys are held by nobody); the same bytes live in sencai-backend `internal/fleetsign/testdata/` and
+agent-gateway `internal/server/testdata/`. A `trust_update` that scopes a key to the new kinds is `bad_payload`
+for a build below 3, so scope a production key to them only once the fleet runs this release.
+`internal/ws/patchv2.go` and `gatecheck_handler.go` hold refusal-only stubs of `handlePatchPreview`,
+`handlePatchApply`, `handleGateCheck` (answer `refused` with `capability_missing` or `not_implemented`); VM-A01
+and VM-A07 replace the bodies. The handlers belong on `Client.rootContext()` (the process context `Run` was
+started with), never on the connection context. `Verifier.AuthenticatedNow()` is the clock the apply window uses.
 
 **Rescans after an apply go through the SAME runners (contract with the fix program, D23).** The
 post-apply rescan of the fix program (`PostApplyRescan`, fix-design D23 / 8.5.5) must call
@@ -1457,8 +1466,8 @@ environment `SENCAI_FIRST_SCAN_INVENTORY_SECONDS`, `_PATCHES_SECONDS`, `_CIS_SEC
   listed in `RELEASE.md` section 7). A development host can trust a dev key
   today without any of that: `SENCAI_AGENT_ALLOW_EXTRA_KEYS=true` in the service environment and
   `extra-command-keys.pub` in the config directory (`install.sh --extra-keys-dir`).
-- **Protocol level.** This build reports command protocol level 2 (`scan`). The patch kinds of the fix program
-  (VM-A02) need level 3, i.e. a further agent release; see "Command protocol levels" above.
+- **Protocol level.** This build reports command protocol level 3 (`scan` and the patch v2 kinds); see "Command
+  protocol levels" above. A host on an older release must be updated before the backend can send it a patch v2 kind.
 
 **Not implemented here (from the same design, deferred):** the second trust-update channel (hourly
 download from locations independent of the gateway), `update-pending` + return to `.bak` +
