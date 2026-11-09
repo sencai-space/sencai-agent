@@ -257,17 +257,49 @@ the given capability, otherwise the scan/action does not run.
 ### Patch management
 
 `internal/patch` detects `apt`/`dnf`/`zypper` and always lists available updates
-(`Scan()`) on its own 24h ticker, regardless of the `patch_management:apply`
-capability's state — it is the separate `patch_management:scan` capability that
-gates only whether the scan result gets sent (see JSON contracts). `Apply()`
-installs the available updates, but **does not run on its own** — it requires a
-server-push `apply_patches` message (F2.AGT.04, added
-2026-08-08 — previously, granting `patch_management:apply` was a complete no-op,
-because nothing ever sent or handled that message) — see "JSON
-contracts" below for the exact shape and the dual gating (capability AND maintenance
-window). `InMaintenanceWindow()` parses a simplified cron format (hour +
-day of week) for scheduled maintenance windows — an empty window list means
-"never", not "anytime".
+(`Scan()`) on its own 24h ticker, regardless of any apply capability; the separate
+`patch_management:scan` capability gates only whether the scan result gets sent (see JSON
+contracts). It installs nothing.
+
+**Installing is controlled fix, apply v2 (apt only, `command_proto` 3).** Three signed
+kinds, no unsigned form: `patch_preview` (simulates a transaction with `apt-get -s` and
+reports it; capability `patch_management:scan`), `patch_apply` (installs exactly an approved
+list; capability `patch_management:apply`, **sensitive**) and `gate_check` (capability
+`patch_management:gate`, handled by VM-A07). What `patch_apply` does and refuses:
+
+- installs only the approved items plus the dependency names the approval allows
+  (`allow_deps`); a package outside them, a **removal**, a **held** package or any package
+  of the hard deny list (kernel, Docker/containerd/runc, k3s/Kubernetes, MongoDB, PostgreSQL,
+  MySQL/MariaDB, Redis/Valkey, also as a dependency) refuses the whole run before apt
+  changes anything. The signed `exclude` list can only add to the deny list;
+- never reboots, never restarts a service (a temporary `policy-rc.d` defers restarts unless
+  the signed command says `allow`; a `policy-rc.d` the host already has is left alone and
+  reported), never edits `sources.list`, never uses `-f`, `--allow-downgrades`,
+  `--allow-remove-essential`, `dist-upgrade` or `autoremove`;
+- the **window** is the absolute `[window_start, window_end)` of the command, checked in the
+  agent against `max(wall clock, highest authenticated iat)` and again in the helper against
+  the wall clock. It is a *start* constraint: a started install is never signalled;
+  `max_run_s` only raises `overran_max_run` in the result;
+- the install runs in a **detached helper**, `sencai-agent patch-run --spec <file>` (hidden;
+  started by `systemd-run` as a transient unit, or as a `setsid` child where there is no
+  systemd), not in the agent and not in the websocket session. It writes a journal in
+  `<config dir>/patch/` (`<cid>.spec.json`, `<cid>.json`, `<cid>.ack`; mode 0600 in a 0700 directory).
+  The agent reports what the journal says and keeps reporting across a dropped connection or
+  an agent restart: the current state after every (re)connect, the final result again every
+  60 s until the gateway sends `result_ack`. A helper that is gone without a result is
+  reported as `interrupted` after 15 s, with `dpkg --audit` and the restart facts; **nothing
+  repairs dpkg automatically**;
+- packages named explicitly keep their *automatic* install mark (apt would otherwise turn it
+  manual), and the result carries real counts: `applied_count` is the number of items whose
+  installed version equals the simulated one;
+- after the final result the agent asks for a fresh inventory and patch scan through the
+  registered scan runners (`post_scan`); the result says `scheduled` or `skipped`;
+- the legacy `apply_patches` frame and the signed kind `patches` (which carried no package
+  list and ran `apt-get upgrade -y`) are only **refused**: `blanket_upgrade_retired`.
+
+The helper needs root, `apt-get`, `dpkg-query` and `apt-mark` and, for the transient unit,
+`systemd-run`; without systemd it runs as a `setsid` child. See "systemd" below for why it
+must not simply be a child of the agent.
 
 ### Software inventory + EOL detection
 
@@ -656,6 +688,16 @@ relies on that: the default prefix is `/run/sencai-secrets/`, env files live
 under `/run/sencai-agent/env/`, and drop-ins under `/run/systemd/system/`. (This
 paragraph used to say only `/etc/sencai-agent` was writable, which is not what
 `ProtectSystem=full` does.)
+
+**This sandbox is why the patch apply helper is not a child of the agent.** Anything the
+agent starts inherits `ProtectSystem=full` and `NoNewPrivileges=true`, so `/usr` and `/etc`
+are read-only for it and `apt-get install` would fail halfway (the retired `patch.Apply`
+could never have installed anything under this unit). `patch_apply` therefore starts its helper
+with `systemd-run` (a transient unit in PID 1's namespace: no `ProtectSystem`, not in the agent's
+cgroup, so it also survives an agent restart or self-update). The unit file is unchanged. Apply
+v2 needs `systemd-run`, or a host/container without systemd, where the helper is a `setsid`
+child. Release note: this has been derived from systemd's documentation and from a container
+without systemd; the `systemd-run` path has not yet been run on a real systemd host.
 
 ---
 

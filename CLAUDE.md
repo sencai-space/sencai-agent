@@ -78,7 +78,12 @@ internal/
   inventory/                  # software inventory v2 (packages with source package, host facts, limits) + EOL detection + Docker/K8s-node BOM
   logshipper/                  # log shipping to Loki with PII redaction
   metrics/collector.go        # gopsutil collection (cpu/mem/disk/host)
-  patch/                      # patch scan + apply + maintenance window
+  patch/                      # patch SCAN only (apply v2 lives in patchv2/, patchjournal/, restartneeded/, window/)
+  patchv2/                    # apply v2 (VM-A01): apt driver (parse `apt-get -s`, verdict, hard deny list, dpkg version compare), the preview, and the detached helper `patch-run` (Helper.Main)
+  patchjournal/               # durable journal/spec/ack files of one apply (root-safe, atomic), helper start (systemd-run / setsid), liveness, policy-rc.d guard
+  restartneeded/              # pending kernel, reboot-required marker, units that map replaced libraries (read-only)
+  window/                     # Check(now, start, end, minRemaining): the absolute signed window, replaces the cron matcher
+  itest/                      # integration-suite helpers, build tag `integration` only (throwaway Debian 13 container)
   scanrun/                    # one run of a scan kind at a time (daily timer + on-demand `scan` command share it); Periodic = first scan 60 to 120 s / 2 to 4 min / 3 to 6 min after the first gateway connection, then 24 h + up to 5 %; Reporter = the first result of a process is offered again while only the capability lease is missing
   netproxy/                   # HTTPS_PROXY / NO_PROXY for the gateway link and enrollment (http:// proxies only), credential scrubbing; proxytest/ = test CONNECT proxy + CA
   spool/                      # on-disk newest-per-kind spool of scan results kept while offline (root-safe: O_NOFOLLOW, owner/mode checks, 8 MiB)
@@ -1415,10 +1420,64 @@ an update drain, `patch_preview` does not. Normative vectors: `testdata/fleet-ve
 of the v1 keys are held by nobody); the same bytes live in sencai-backend `internal/fleetsign/testdata/` and
 agent-gateway `internal/server/testdata/`. A `trust_update` that scopes a key to the new kinds is `bad_payload`
 for a build below 3, so scope a production key to them only once the fleet runs this release.
-`internal/ws/patchv2.go` and `gatecheck_handler.go` hold refusal-only stubs of `handlePatchPreview`,
-`handlePatchApply`, `handleGateCheck` (answer `refused` with `capability_missing` or `not_implemented`); VM-A01
-and VM-A07 replace the bodies. The handlers belong on `Client.rootContext()` (the process context `Run` was
-started with), never on the connection context. `Verifier.AuthenticatedNow()` is the clock the apply window uses.
+`internal/ws/gatecheck_handler.go` still holds the refusal-only stub of `handleGateCheck` (VM-A07). The handlers
+belong on `Client.rootContext()` (the process context `Run` was started with), never on the connection
+context. `Verifier.AuthenticatedNow()` is the clock the apply window uses.
+
+**Patch apply v2 (VM-A01, fix-design 8).** Read this before touching any of it; it runs as root on customer hosts.
+
+- *Shape.* `handlePatchApply` (ws/patchv2.go) does steps 1 to 8 of fix-design 8.5.1 on the root context in a goroutine
+  (capability, apt, cid shape, window against `AuthenticatedNow()`, journal `accepted`, spec, helper start) and
+  returns. It never runs apt. `patchjournal.Starter` starts `sencai-agent patch-run --spec <file> [--config <path>]`
+  as a transient systemd unit (`systemd-run --collect --property=Type=exec KillMode=process TimeoutStopSec=infinity`) when
+  `/run/systemd/system` and `systemd-run` exist, else as a `setsid` child (reaped by a goroutine, no parent-death
+  signal). **No fallback from the first to the second**: under the shipped unit a child of the agent would inherit
+  `ProtectSystem=full`/`NoNewPrivileges` and fail halfway into `apt-get install`.
+- *The helper* (`patchv2.Helper.Main`, cmd/patchrun.go, hidden) refuses unless: root, the spec is `<patch dir>/<cid>.spec.json`
+  (regular, our owner, 0600, one link, no symlink), `created_at` within 300 s of the wall clock, the args pass the strict
+  decoder again and match the spec window. Then: flock `/var/lock/sencai-patch.lock` (`another_apply_running`), window against the
+  WALL clock, `apt-get update`, two simulations (the second with exact `name=version`, its verdict counts), disk space,
+  `policy-rc.d` defer (marker `# sencai-patch-defer <cid>`, a foreign one is left alone), install, restore the
+  automatic marks, verify, `dpkg --audit`, restart detection, final. It ignores SIGTERM/SIGINT/SIGHUP. Nothing ever
+  signals apt or dpkg, also not at `max_run_s` (only `overran_max_run`).
+- *Install argv* is exactly `-y -q --only-upgrade --no-install-recommends -o Dpkg::Options::=--force-confold -o
+  Dpkg::Options::=--force-confdef -o DPkg::Lock::Timeout=300 -o Acquire::Retries=2 install -- name[:arch]=<simulated version>...`
+  for the ITEMS that have a pending change. Dependencies are never named (apt pulls them; naming them would mark them
+  manual). Tests assert there is no `-f`, `--allow-downgrades`, `--allow-remove-essential`, `--force-yes`, `dist-upgrade`,
+  `full-upgrade`, `autoremove`, no removal and no shell. Names come from the decoder (no trailing `-` or single `+`);
+  versions in the argv come from apt's own output and are re-validated by the parser (`Unparsed > 0` fails the simulation).
+- *Why the automatic marks are restored.* Measured in Debian 13: `apt-get install --only-upgrade zlib1g=...` turns an
+  automatic package into a manual one. The helper records `apt-mark showauto` for the items first and runs `apt-mark auto`
+  afterwards.
+- *Why `--allow-change-held-packages` is in the SIMULATION only.* With `-y`, apt aborts the whole simulation on a held
+  package (`E: Held packages were changed`), which would hide every other item. The simulation shows the transaction, the
+  hold set (`apt-mark showhold` plus the "held packages will be changed" block) is intersected with it, and a held
+  package refuses the run (`held_package`). The real install does not carry the flag.
+- *Journal, single writer.* After the helper started only the helper writes a journal (progress, final); the agent writes it when
+  it creates it and when it has PROVEN the helper dead (`patchjournal.Probe`: `systemctl is-active` for the unit, or
+  `/proc/<pid>` start time plus `patch-run` in cmdline; 15 s in a row; a setsid helper that never recorded a pid is given 60 s) and then
+  writes `interrupted`/`helper_exited`. A final is terminal; `jwriter.update` re-reads the file before every write and
+  stops if it is final. The check-then-write is not atomic (accepted: it needs a misjudged liveness and a collision).
+  `result_seq` rises on every write. The reporter (`ws/patchreport.go`, started in `Run`, independent of the session)
+  sends the current state when `result_seq > last_sent_seq`, after every (re)connect, and re-sends an unacknowledged final
+  every 60 s until `result_ack{kind:"patch_apply_result",cid,seq}`. Acks are unsigned and can only stop a resend; an ack
+  for a sequence the agent never produced, for another kind or for an invalid cid is ignored.
+- *Post-apply rescan.* `post_scan` (`scheduled`|`skipped`) is decided once, when the final is first sent, and stored in
+  `<cid>.ack`; `PostApplyRescan` calls `Request()` on the registered `scanrun.Runner`s AFTER the final was handed to the
+  connection, once (`Scanned`).
+- *Policy-rc.d.* Removed by the helper (defer) and, if a helper dies, by `patchRecoverOnStart` / after a synthesised
+  final, but only when no live helper owns the marker.
+- *Added reason codes* (not in fix-design 8.2): `apt_simulation_failed`, `apt_install_failed`; added result members:
+  `service_restarts_effective`, `restart.unreadable`. The backend must treat an unknown reason as class H (10.4.2a).
+- *Legacy.* `apply_patches` (unsigned, or via the signed kind `patches`) answers `patch_apply_result{cid:<result_id>,
+  status:"refused", reason:"blanket_upgrade_retired"}` and nothing else; `patch.Apply` and `patch/window.go` are gone.
+- *Tests.* Unit: `go test ./...` (fake apt, fake helper, real websocket pairs). Integration:
+  `scripts/integration-debian13.sh` (throwaway `debian:13` container with a local flat apt repo built by
+  `scripts/test-apt-repo/build-repo.sh`; refuses to run outside a container) proves the parser and the verdicts against the
+  real apt/dpkg, the helper end to end, the helper surviving SIGKILL of its starter and ignoring SIGTERM, a websocket killed
+  mid-install and an agent restart mid-install with delivery after the reconnect, and a killed helper reported as
+  interrupted. **Not proven:** `systemd-run` under the shipped hardened unit (no systemd in the container), `lock_timeout`
+  against a real unattended-upgrades, a real reboot, a real customer host, the real backend and gateway end to end.
 
 **Rescans after an apply go through the SAME runners (contract with the fix program, D23).** The
 post-apply rescan of the fix program (`PostApplyRescan`, fix-design D23 / 8.5.5) must call
@@ -1597,33 +1656,18 @@ what it reads: `readLoop` sets `SetReadLimit(4 MiB)`
 (`maxServerMessageBytes`), so an oversized server-push frame ends the session
 (the agent reconnects) instead of being buffered in memory.
 
-Patch apply (`POST /dispatch-patch-apply` on agent-gateway). Before this
-was wired up, the `patch_management:apply` capability could be granted
-from the UI, but the agent never reacted to any server-push message of
-this type (`patch.Apply`/`patch.InMaintenanceWindow` had no caller) —
-the grant was a complete no-op:
+Patch apply. **Retired 2026-11-09 (VM-A01).** The frame `{ "type": "apply_patches", "result_id": "...", "maintenance_windows": [...] }`
+(F2.AGT.04) and its signed twin, the kind `patches`, ran `apt-get upgrade -y` for every package with no list. They are
+still decoded and now only answer a refusal:
 
 ```json
-{ "type": "apply_patches", "result_id": "...", "maintenance_windows": ["* 2-4 * * *"] }
+{ "type": "patch_apply_result", "agent_id": "...", "cid": "<result_id>", "result_seq": 1, "final": true, "status": "refused", "reason": "blanket_upgrade_retired" }
 ```
 
-Requires **two** independent conditions: a locally granted
-`patch_management:apply` capability AND
-`patch.InMaintenanceWindow(maintenance_windows)` returning `true` for
-the current time — **an empty/missing `maintenance_windows` means "no
-window configured", not "anytime"**, so apply always gets refused with
-`status: "skipped"`, even with the capability granted. The package
-manager (apt/dnf/zypper) is detected with a fresh `patch.Scan`
-immediately before `patch.Apply`. Response:
-
-```json
-{ "type": "patch_apply_result", "result_id": "...", "applied_count": 1, "package_mgr": "apt", "error": "", "status": "completed" }
-```
-
-`status` is one of `completed`/`failed`/`blocked`/`skipped`. The gateway
-today only logs this message as an audit line — sencai-backend has no
-dedicated ingest route for apply results (only a scan-report endpoint
-for scans).
+The replacement is the signed kinds `patch_preview` / `patch_apply` (see "Patch apply v2" above). Their result messages
+(`patch_preview_result`, `patch_apply_progress`, `patch_apply_result`) and the gateway's `result_ack` are specified in
+fix-design 7.5; the agent's exact shapes are in `internal/patchv2/preview.go` (`PreviewResult`),
+`internal/patchjournal/types.go` (`ApplyResult`) and `internal/ws/patchreport.go` (envelope fields).
 
 Network isolation — **live, not just a defined contract.**
 sencai-backend's quarantine handlers call agent-gateway's bulk
