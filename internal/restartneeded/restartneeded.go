@@ -279,13 +279,42 @@ func deletedLibs(mapsPath string) []string {
 		if m == nil || !isLibraryPath(m[1]) {
 			continue
 		}
-		base := filepath.Base(m[1])
-		if !seen[base] {
+		base := SanitizeLib(filepath.Base(m[1]))
+		if base != "" && !seen[base] {
 			seen[base] = true
 			out = append(out, base)
 		}
 	}
 	return out
+}
+
+// SanitizeUnit makes a unit or command name fit what the backend stores, [A-Za-z0-9@_.:\\-]
+// up to 128 bytes: anything else (a space in "Web Content", a parenthesis in "(sd-pam)") becomes
+// '_'. The backend drops a unit outside that pattern, which would hide a service that still
+// runs a replaced library.
+func SanitizeUnit(s string) string {
+	return sanitizeWith(s, 128, "@_.:\\-")
+}
+
+// SanitizeLib makes a library name fit [A-Za-z0-9+._-], up to 128 bytes.
+func SanitizeLib(s string) string {
+	return sanitizeWith(s, 128, "+._-")
+}
+
+func sanitizeWith(s string, max int, extra string) string {
+	if len(s) > max {
+		s = s[:max]
+	}
+	b := []byte(s)
+	for i, c := range b {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.IndexByte(extra, c) >= 0:
+		default:
+			b[i] = '_'
+		}
+	}
+	return string(b)
 }
 
 // unitOf maps a process to its systemd service through /proc/<pid>/cgroup, or to its command
@@ -295,14 +324,14 @@ func unitOf(procDir string) string {
 		for _, line := range strings.Split(string(b), "\n") {
 			if i := strings.LastIndexByte(line, '/'); i >= 0 {
 				if seg := line[i+1:]; strings.HasSuffix(seg, ".service") && len(seg) > len(".service") {
-					return seg
+					return SanitizeUnit(seg)
 				}
 			}
 		}
 	}
 	if b, err := os.ReadFile(filepath.Join(procDir, "comm")); err == nil {
 		if c := strings.TrimSpace(string(b)); c != "" {
-			return c
+			return SanitizeUnit(c)
 		}
 	}
 	return "unknown"

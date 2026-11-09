@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -207,5 +208,37 @@ func TestUnreadableProcRootIsReported(t *testing.T) {
 	r := d.Detect(context.Background())
 	if len(r.Units) != 0 || !reflect.DeepEqual(r.Unreadable, []string{"units"}) {
 		t.Fatalf("%+v", r)
+	}
+}
+
+// A command name or a library with a character the backend does not store would make it drop
+// the unit, and a service that still runs a replaced library would vanish from the result.
+func TestUnitAndLibraryNamesFitTheBackendPatterns(t *testing.T) {
+	d, proc, _ := detector(t, "6.12.57-amd64", "")
+	writeProc(t, proc, 100, "Web Content", "0::/user.slice/session-3.scope", mapLine("/usr/lib/x86_64-linux-gnu/libssl.so.3 (deleted)"))
+	writeProc(t, proc, 101, "(sd-pam)", "0::/user.slice/user@1000.service/init.scope", mapLine("/usr/lib/x86_64-linux-gnu/libodd name.so.1 (deleted)"))
+	r := d.Detect(context.Background())
+	reUnit := regexp.MustCompile(`^[A-Za-z0-9@_.:\\-]{1,128}$`)
+	reLib := regexp.MustCompile(`^[A-Za-z0-9+._-]{1,128}$`)
+	got := map[string][]string{}
+	for _, u := range r.Units {
+		if !reUnit.MatchString(u.Unit) {
+			t.Errorf("unit %q would be dropped by the backend", u.Unit)
+		}
+		for _, l := range u.Libs {
+			if !reLib.MatchString(l) {
+				t.Errorf("lib %q would be dropped by the backend", l)
+			}
+		}
+		got[u.Unit] = u.Libs
+	}
+	if len(r.Units) != 2 || got["Web_Content"] == nil || got["_sd-pam_"] == nil {
+		t.Fatalf("units = %+v", r.Units)
+	}
+	if got["_sd-pam_"][0] != "libodd_name.so.1" {
+		t.Fatalf("libs = %v", got["_sd-pam_"])
+	}
+	if SanitizeUnit(strings.Repeat("a", 300)) != strings.Repeat("a", 128) {
+		t.Fatal("units are cut at 128 bytes")
 	}
 }
