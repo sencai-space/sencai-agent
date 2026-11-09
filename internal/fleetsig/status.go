@@ -132,7 +132,10 @@ func (ks *KeySet) hasTestKey() bool {
 	return false
 }
 
-// testKIDs are the test keys of the golden vectors (testdata/fleet-vectors-v1.json).
+// testKIDs are the test keys of EVERY golden vector file: testdata/fleet-vectors-v1.json
+// (private halves discarded) and testdata/fleet-vectors-patch-v1.json (private halves derived
+// from a published seed, so anyone can sign with them: the worse case). keys_test.go
+// iterates all vector files and fails when a key of one is missing here.
 var testKIDs = map[string]bool{
 	"c5539e2ade8c5a52a0efb272ef101bdd6636a1553652c5accdbc99de4ba6f817": true, // command
 	"9ea0420d16a813670d0841a5fdcfff385eb54abe18ac2c4c0d9180aa67dfe156": true, // root
@@ -142,6 +145,10 @@ var testKIDs = map[string]bool{
 	"247198c1fa0e3892b5cfe91e486db3d91d7fcd14c142828d1d74dd26bb4a3ba5": true, // root2
 	"d1e78e6307ac52f087b4cdc8a71641eb042351c27c96bf7b4afcd6e5fb8893f9": true, // cmd2
 	"d538d82b2c5a86bb832803f7a0fc4dc75bd9aefe4709b6fc184cb6c0ec5c6284": true, // rootB
+
+	// fleet-vectors-patch-v1.json (VM-A02): seed-derived, the private halves are public
+	"3ed388907ff9cb8a2bb75956da3cc17672e838aa83c7e0728613cdcddd536700": true, // patch command
+	"e5594c707ed72429a08fb1bf6b25f1a15cd1fe92e7fb703dbcf64eeb138b0434": true, // patch root
 }
 
 // EmbeddedHasTestKeys reports whether this build carries test keys.

@@ -45,18 +45,32 @@ func TestFleetKeysAreNotTheReleaseKey(t *testing.T) {
 	}
 }
 
-// The embedded keys are the published TEST keys until production keys exist; the
-// build must know it (status, check-fleet-keys.sh) rather than pretend otherwise.
+// vectorDocs loads EVERY vector file whose keys are published test keys: a key whose private
+// half anyone can derive or hold must be recognised wherever it is compiled in, so the
+// guards below iterate all files (the patch v2 file has its own seed-derived keys).
+func vectorDocs(t testing.TB) map[string]*vectorDoc {
+	t.Helper()
+	docs := map[string]*vectorDoc{}
+	v1, _ := loadVectors(t)
+	docs["fleet-vectors-v1.json"] = v1
+	patch, _, _ := loadPatchVectors(t)
+	docs["fleet-vectors-patch-v1.json"] = patch
+	return docs
+}
+
+// The embedded keys are the published TEST keys until production keys exist;
+// the build must know it (status, check-fleet-keys.sh) rather than pretend otherwise.
 func TestTestKeysAreRecognisedWhenEmbedded(t *testing.T) {
-	doc, _ := loadVectors(t)
 	ks, _ := EmbeddedKeySet()
 	embeddedTest := false
-	for _, k := range append(ks.Roots(), ks.CommandKeys()...) {
-		for name, vk := range doc.Keys {
-			if vk.Kid == k.KID {
-				embeddedTest = true
-				if !testKIDs[k.KID] {
-					t.Fatalf("test key %q is embedded but not listed in testKIDs", name)
+	for file, doc := range vectorDocs(t) {
+		for _, k := range append(ks.Roots(), ks.CommandKeys()...) {
+			for name, vk := range doc.Keys {
+				if vk.Kid == k.KID {
+					embeddedTest = true
+					if !testKIDs[k.KID] {
+						t.Fatalf("test key %s/%q is embedded but not listed in testKIDs", file, name)
+					}
 				}
 			}
 		}
@@ -64,15 +78,51 @@ func TestTestKeysAreRecognisedWhenEmbedded(t *testing.T) {
 	if embeddedTest != EmbeddedHasTestKeys() {
 		t.Fatalf("EmbeddedHasTestKeys() = %v, but embedded test keys = %v", EmbeddedHasTestKeys(), embeddedTest)
 	}
-	for kid := range testKIDs {
-		found := false
-		for _, vk := range doc.Keys {
-			if vk.Kid == kid {
-				found = true
+}
+
+// Every key of every vector file is listed in testKIDs, and testKIDs lists nothing else.
+func TestTestKIDsCoverEveryVectorFileKey(t *testing.T) {
+	all := map[string]string{}
+	for file, doc := range vectorDocs(t) {
+		for name, vk := range doc.Keys {
+			all[vk.Kid] = file + "/" + name
+			if !testKIDs[vk.Kid] {
+				t.Errorf("vector key %s/%s (%s) is missing from testKIDs: a build embedding it would not report test_keys",
+					file, name, vk.Kid[:16])
 			}
 		}
-		if !found {
-			t.Fatalf("testKIDs lists %s which is not a vector key", kid[:16])
+	}
+	for kid := range testKIDs {
+		if _, ok := all[kid]; !ok {
+			t.Errorf("testKIDs lists %s which is not a key of any vector file", kid[:16])
+		}
+	}
+}
+
+// Regression for review B1: pasting the PATCH vector keys into the embedded key files must
+// be seen as a build with test keys, in the key set, in command_status and in
+// KeySetHasTestKeys (which cmd/enroll.go uses to warn).
+func TestPatchVectorKeysPastedIntoTheKeyFilesAreTestKeys(t *testing.T) {
+	patch, _, _ := loadPatchVectors(t)
+	cmdPEM := append(append([]byte(nil), embeddedCommandPEM...), []byte(patch.Keys["command"].PubPEM)...)
+	rootPEM := append(append([]byte(nil), embeddedRootsPEM...), []byte(patch.Keys["root"].PubPEM)...)
+	for _, c := range []struct {
+		name      string
+		roots, cm []byte
+	}{
+		{"the patch command key", embeddedRootsPEM, cmdPEM},
+		{"the patch root key", rootPEM, embeddedCommandPEM},
+	} {
+		ks, err := ParseKeySet(c.roots, c.cm)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if !KeySetHasTestKeys(ks) {
+			t.Errorf("%s: pasted into the embedded files, the key set is not reported as having test keys", c.name)
+		}
+		v := New(Options{AgentID: patch.Agent.AgentID, Mode: ModeRequired, Keys: ks, Store: &MemStore{}})
+		if !v.Status("test").TestKeys {
+			t.Errorf("%s: command_status test_keys is false for a build that embeds it", c.name)
 		}
 	}
 }
