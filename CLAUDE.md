@@ -1429,26 +1429,39 @@ context. `Verifier.AuthenticatedNow()` is the clock the apply window uses.
 - *Shape.* `handlePatchApply` (ws/patchv2.go) does steps 1 to 8 of fix-design 8.5.1 on the root context in a goroutine
   (capability, apt, cid shape, window against `AuthenticatedNow()`, journal `accepted`, spec, helper start) and
   returns. It never runs apt. `patchjournal.Starter` starts `sencai-agent patch-run --spec <file> [--config <path>]`
-  as a transient systemd unit (`systemd-run --collect --property=Type=exec KillMode=process TimeoutStopSec=infinity`) when
+  as a transient systemd unit (`systemd-run --collect --property=Type=exec KillMode=process TimeoutStopSec=<max_run_s + 1800>`; finite, never `infinity`: a stop request waits for the helper that long, then systemd kills the helper process only, `KillMode=process` leaves apt and dpkg alone) when
   `/run/systemd/system` and `systemd-run` exist, else as a `setsid` child (reaped by a goroutine, no parent-death
   signal). **No fallback from the first to the second**: under the shipped unit a child of the agent would inherit
   `ProtectSystem=full`/`NoNewPrivileges` and fail halfway into `apt-get install`.
 - *The helper* (`patchv2.Helper.Main`, cmd/patchrun.go, hidden) refuses unless: root, the spec is `<patch dir>/<cid>.spec.json`
   (regular, our owner, 0600, one link, no symlink), `created_at` within 300 s of the wall clock, the args pass the strict
-  decoder again and match the spec window. Then: flock `/var/lock/sencai-patch.lock` (`another_apply_running`), window against the
-  WALL clock, `apt-get update`, two simulations (the second with exact `name=version`, its verdict counts), disk space,
-  `policy-rc.d` defer (marker `# sencai-patch-defer <cid>`, a foreign one is left alone), install, restore the
-  automatic marks, verify, `dpkg --audit`, restart detection, final. It ignores SIGTERM/SIGINT/SIGHUP. Nothing ever
-  signals apt or dpkg, also not at `max_run_s` (only `overran_max_run`).
+  decoder again and match the spec window. Then: flock `<patch dir>/patch.lock` (`another_apply_running`; the lock lives in the
+  root-only 0700 patch directory, opened with the journal's owner/mode/link/`O_NOFOLLOW` checks. It used to be
+  `/var/lock/sencai-patch.lock`, in a sticky world-writable directory where any local user could create the file first and block
+  every apply. The same lock is taken, without waiting, by `patch_preview` and by the `apt-get update` of the patch scan
+  (`patch.UpdateLock`, set in `cmd/start.go`: busy means the refresh is skipped), so the package lists never change under a running
+  apply), window against the WALL clock, `apt-get update`, two simulations (the second with exact `name=version`, its verdict counts),
+  disk space, then, in this order and with nothing changed yet: a snapshot of the installed packages, a THIRD `apt-get -s` of the exact
+  install command (its transaction hash must equal the approved one, else `transaction_changed`), `apt-mark showauto`, the window again
+  (`outside_window`/`window_too_short`: the update and the simulations can take minutes), a stop request check (`helper_stopped`),
+  `policy-rc.d` defer (marker `# sencai-patch-defer <cid>`, created with link(2) so a policy of the host's that appears at any moment is
+  never overwritten; a foreign one is left alone), install, **policy-rc.d removed as soon as apt returns**, restore the automatic marks,
+  a second snapshot (a package outside the simulated transaction that changed makes the result `failed`/`transaction_exceeded`, with the
+  names in the excerpt), verify, `dpkg --audit`, restart detection, final. SIGTERM/SIGINT/SIGHUP are recorded (never forwarded to apt or
+  dpkg): before the install begins they end the run as `refused`/`helper_stopped`; once apt runs the helper finishes the transaction,
+  writes the result (the excerpt says the signal was received) and exits. Nothing ever signals apt or dpkg, also not at `max_run_s`
+  (only `overran_max_run`; the progress with `overrun:true` is written when the overrun is first seen and then at most every 60 s).
 - *Install argv* is exactly `-y -q --only-upgrade --no-install-recommends -o Dpkg::Options::=--force-confold -o
-  Dpkg::Options::=--force-confdef -o DPkg::Lock::Timeout=300 -o Acquire::Retries=2 install -- name[:arch]=<simulated version>...`
-  for the ITEMS that have a pending change. Dependencies are never named (apt pulls them; naming them would mark them
-  manual). Tests assert there is no `-f`, `--allow-downgrades`, `--allow-remove-essential`, `--force-yes`, `dist-upgrade`,
-  `full-upgrade`, `autoremove`, no removal and no shell. Names come from the decoder (no trailing `-` or single `+`);
-  versions in the argv come from apt's own output and are re-validated by the parser (`Unparsed > 0` fails the simulation).
+  Dpkg::Options::=--force-confdef -o DPkg::Lock::Timeout=300 -o Acquire::Retries=2 -o APT::Get::Remove=false install --
+  name[:arch]=<simulated version>...` for EVERY `Inst` line of the second simulation (items and dependencies; `name:arch` only for a
+  foreign architecture), so apt can resolve nothing else and may remove nothing. Tests assert there is no `-f`,
+  `--allow-downgrades`, `--allow-remove-essential`, `--force-yes`, `dist-upgrade`, `full-upgrade`, `autoremove` and no shell. Names come from
+  the decoder (no trailing `-` or single `+`); versions in the argv come from apt's own output and are re-validated by the parser
+  (`Unparsed > 0` fails the simulation). A NEW dependency named under `--only-upgrade` is an ignored request that apt then satisfies as a
+  dependency (installed automatic, measured in Debian 13).
 - *Why the automatic marks are restored.* Measured in Debian 13: `apt-get install --only-upgrade zlib1g=...` turns an
-  automatic package into a manual one. The helper records `apt-mark showauto` for the items first and runs `apt-mark auto`
-  afterwards.
+  automatic package into a manual one. Naming dependencies too marks them manual, so the helper records `apt-mark showauto` first and runs `apt-mark auto` afterwards for every
+  NAMED package that was automatic (foreign architectures as `name:arch`, the spelling `showauto` uses).
 - *Why `--allow-change-held-packages` is in the SIMULATION only.* With `-y`, apt aborts the whole simulation on a held
   package (`E: Held packages were changed`), which would hide every other item. The simulation shows the transaction, the
   hold set (`apt-mark showhold` plus the "held packages will be changed" block) is intersected with it, and a held
@@ -1465,12 +1478,24 @@ context. `Verifier.AuthenticatedNow()` is the clock the apply window uses.
 - *Post-apply rescan.* `post_scan` (`scheduled`|`skipped`) is decided once, when the final is first sent, and stored in
   `<cid>.ack`; `PostApplyRescan` calls `Request()` on the registered `scanrun.Runner`s AFTER the final was handed to the
   connection, once (`Scanned`).
-- *Policy-rc.d.* Removed by the helper (defer) and, if a helper dies, by `patchRecoverOnStart` / after a synthesised
+- *Policy-rc.d.* Removed by the helper as soon as apt returns (a defer is only the net for a panic) and, if a helper dies, by `patchRecoverOnStart` / after a synthesised
   final, but only when no live helper owns the marker.
-- *Added reason codes* (not in fix-design 8.2): `apt_simulation_failed`, `apt_install_failed`; added result members:
+- *Added reason codes* (not in fix-design 8.2): `apt_simulation_failed`, `apt_install_failed`, `transaction_changed` (refused: the transaction
+  differs right before the install), `transaction_exceeded` (failed: a package outside the simulated transaction changed), `helper_stopped`
+  (refused: a stop signal before the install); all match the backend's reason pattern `^[a-z0-9_:]{1,48}$`; added result members:
   `service_restarts_effective`, `restart.unreadable`. The backend must treat an unknown reason as class H (10.4.2a).
 - *Legacy.* `apply_patches` (unsigned, or via the signed kind `patches`) answers `patch_apply_result{cid:<result_id>,
   status:"refused", reason:"blanket_upgrade_retired"}` and nothing else; `patch.Apply` and `patch/window.go` are gone.
+- *Wire contract.* `internal/wirecontract` is a test-only copy of what sencai-backend's `internal/fixattempt` accepts (enumerations,
+  patterns, member names; the source files are cited in its header). Every message the agent can send is run through it
+  (`internal/ws/wirecontract_test.go`, `TestHelperResultsKeepTheWireContract`, `TestPreviewOriginFitsTheBackendPattern`). Two classes of bug
+  it catches: a value outside an enumeration (400, the final is resent for 7 days and never acknowledged; the refusals of the agent main
+  process once said `helper:"none"`) and text the backend silently drops (an origin or a unit/library name outside its pattern turns a
+  succeeded apply into `apply_items_missing`; origins, unit names and library names are sanitised on the agent side).
+  `"none"` still exists inside a journal (a journal that never had a helper) and is mapped to `""` on the wire.
+- *Reporter.* Every tick prunes delivered (24 h) and expired (7 days) journals and releases the work counter of every final, whatever their
+  number; it then reports at most 20 journals, not-final first and then unacknowledged finals, each newest first. A directory listing is
+  sorted by random command id, so the old "first 20" could leave a new apply unreported and the self-update drain (`busy()`) unreleased.
 - *Tests.* Unit: `go test ./...` (fake apt, fake helper, real websocket pairs). Integration:
   `scripts/integration-debian13.sh` (throwaway `debian:13` container with a local flat apt repo built by
   `scripts/test-apt-repo/build-repo.sh`; refuses to run outside a container) proves the parser and the verdicts against the

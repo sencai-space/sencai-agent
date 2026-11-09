@@ -274,7 +274,7 @@ list; capability `patch_management:apply`, **sensitive**) and `gate_check` (capa
   changes anything. The signed `exclude` list can only add to the deny list;
 - never reboots, never restarts a service (a temporary `policy-rc.d` defers restarts unless
   the signed command says `allow`; a `policy-rc.d` the host already has is left alone and
-  reported), never edits `sources.list`, never uses `-f`, `--allow-downgrades`,
+  reported; removed as soon as apt is done), never edits `sources.list`, never uses `-f`, `--allow-downgrades`,
   `--allow-remove-essential`, `dist-upgrade` or `autoremove`;
 - the **window** is the absolute `[window_start, window_end)` of the command, checked in the
   agent against `max(wall clock, highest authenticated iat)` and again in the helper against
@@ -289,6 +289,13 @@ list; capability `patch_management:apply`, **sensitive**) and `gate_check` (capa
   60 s until the gateway sends `result_ack`. A helper that is gone without a result is
   reported as `interrupted` after 15 s, with `dpkg --audit` and the restart facts; **nothing
   repairs dpkg automatically**;
+- the install is bound to the simulated transaction: every package of it is named
+  `name[:arch]=version` and apt may remove nothing; right before the install the transaction is
+  simulated once more and the signed window checked again (a repository that moved, or a window
+  that closed meanwhile, refuses the run with nothing changed: `transaction_changed`,
+  `outside_window`); after it, a package outside the transaction that changed fails the result
+  (`transaction_exceeded`). One apply runs per host: the lock is a file in the root-only patch
+  directory, which a preview and the patch scan's `apt-get update` also respect;
 - packages named explicitly keep their *automatic* install mark (apt would otherwise turn it
   manual), and the result carries real counts: `applied_count` is the number of items whose
   installed version equals the simulated one;
