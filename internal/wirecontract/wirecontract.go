@@ -57,6 +57,22 @@ var (
 	postScans      = []string{"", "scheduled", "skipped"}
 )
 
+// List and text caps of sencai-backend internal/fixattempt/types.go (maxItems, maxDeps, maxUnits,
+// maxLibs, maxRebootPackages, maxHeld, maxExcludedHits, maxOutputExcerpt, maxDpkgAudit). The
+// backend keeps the first N and counts the rest as dropped; the agent is expected to cut there
+// itself, so that nothing it sends is silently lost.
+const (
+	MaxItems          = 200
+	MaxDeps           = 400
+	MaxUnits          = 50
+	MaxLibs           = 5
+	MaxRebootPackages = 50
+	MaxHeld           = 400
+	MaxExcludedHits   = 400
+	MaxOutputExcerpt  = 65536
+	MaxDpkgAudit      = 8192
+)
+
 // Members the backend reads (everything else it drops), plus the members this agent adds that
 // the backend ignores on purpose. A member in neither list is a rename or a typo.
 var (
@@ -225,6 +241,15 @@ func (c *checker) integer(m map[string]json.RawMessage, key, where string) {
 	}
 }
 
+// capped is array followed by a cap check.
+func (c *checker) capped(m map[string]json.RawMessage, key, where string, max int) []json.RawMessage {
+	a := c.array(m, key, where)
+	if len(a) > max {
+		c.addf("%s: %s has %d entries, the backend keeps %d and drops the rest", where, key, len(a), max)
+	}
+	return a
+}
+
 func (c *checker) array(m map[string]json.RawMessage, key, where string) []json.RawMessage {
 	raw, ok := m[key]
 	if !ok {
@@ -335,7 +360,7 @@ func (c *checker) preview(top map[string]json.RawMessage, opt Options) {
 	for _, k := range []string{"installs", "upgrades", "removals", "download_bytes", "install_delta_bytes", "estimated_seconds"} {
 		c.integer(top, k, "preview")
 	}
-	for i, raw := range c.array(top, "items", "preview") {
+	for i, raw := range c.capped(top, "items", "preview", MaxItems) {
 		w := fmt.Sprintf("preview item %d", i)
 		it, ok := c.object(w, raw)
 		if !ok {
@@ -366,11 +391,11 @@ func (c *checker) preview(top map[string]json.RawMessage, opt Options) {
 			c.addf("%s: %q is not a package of the request", w, name)
 		}
 	}
-	for i, raw := range c.array(top, "deps", "preview") {
+	for i, raw := range c.capped(top, "deps", "preview", MaxDeps) {
 		c.dep(fmt.Sprintf("preview dep %d", i), raw)
 	}
-	for _, k := range []string{"held", "excluded_hits"} {
-		for i, raw := range c.array(top, k, "preview") {
+	for k, max := range map[string]int{"held": MaxHeld, "excluded_hits": MaxExcludedHits} {
+		for i, raw := range c.capped(top, k, "preview", max) {
 			var n string
 			if json.Unmarshal(raw, &n) != nil || !validName(n) {
 				c.addf("preview: %s[%d] %s would be dropped by the backend", k, i, string(raw))
@@ -425,9 +450,12 @@ func (c *checker) apply(top map[string]json.RawMessage, opt Options) {
 		c.boolean(top, k, w)
 	}
 	c.integer(top, "exit_code", w)
-	for _, k := range []string{"dpkg_audit", "output_excerpt"} {
+	for k, max := range map[string]int{"dpkg_audit": MaxDpkgAudit, "output_excerpt": MaxOutputExcerpt} {
 		var s string
 		c.str(top, k, &s, w)
+		if len(s) > max {
+			c.addf("%s: %s is %d bytes, the backend keeps %d", w, k, len(s), max)
+		}
 	}
 	if raw, ok := top["window"]; ok {
 		if win, ok := c.object(w+" window", raw); ok {
@@ -438,7 +466,7 @@ func (c *checker) apply(top map[string]json.RawMessage, opt Options) {
 	}
 
 	reported := 0
-	for i, raw := range c.array(top, "items", w) {
+	for i, raw := range c.capped(top, "items", w, MaxItems) {
 		iw := fmt.Sprintf("apply item %d", i)
 		it, ok := c.object(iw, raw)
 		if !ok {
@@ -470,7 +498,7 @@ func (c *checker) apply(top map[string]json.RawMessage, opt Options) {
 		c.addf("%s: succeeded with no item of the request: the backend records it as failed (apply_items_missing)", w)
 	}
 	allowed := append(append([]string{}, opt.ItemNames...), opt.AllowDeps...)
-	for i, raw := range c.array(top, "deps_changed", w) {
+	for i, raw := range c.capped(top, "deps_changed", w, MaxDeps) {
 		dw := fmt.Sprintf("apply dep %d", i)
 		c.dep(dw, raw)
 		if opt.ItemNames != nil {
@@ -495,13 +523,13 @@ func (c *checker) apply(top map[string]json.RawMessage, opt Options) {
 			}
 			c.boolean(r, "kernel_reboot_pending", rw)
 			c.boolean(r, "reboot_required_file", rw)
-			for i, p := range c.array(r, "reboot_required_packages", rw) {
+			for i, p := range c.capped(r, "reboot_required_packages", rw, MaxRebootPackages) {
 				var n string
 				if json.Unmarshal(p, &n) != nil || !validName(n) {
 					c.addf("%s: reboot_required_packages[%d] %s would be dropped by the backend", rw, i, string(p))
 				}
 			}
-			for i, ur := range c.array(r, "units", rw) {
+			for i, ur := range c.capped(r, "units", rw, MaxUnits) {
 				uw := fmt.Sprintf("%s unit %d", rw, i)
 				u, ok := c.object(uw, ur)
 				if !ok {
@@ -514,7 +542,7 @@ func (c *checker) apply(top map[string]json.RawMessage, opt Options) {
 					c.addf("%s: unit %q does not match %s, the backend drops it", uw, unit, reUnit)
 				}
 				c.integer(u, "processes", uw)
-				for j, lr := range c.array(u, "libs", uw) {
+				for j, lr := range c.capped(u, "libs", uw, MaxLibs) {
 					var l string
 					if json.Unmarshal(lr, &l) != nil || !reLib.MatchString(l) {
 						c.addf("%s: libs[%d] %s does not match %s, the backend drops it", uw, j, string(lr), reLib)
