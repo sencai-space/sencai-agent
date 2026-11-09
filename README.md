@@ -295,7 +295,8 @@ list; capability `patch_management:apply`, **sensitive**) and `gate_check` (capa
   that closed meanwhile, refuses the run with nothing changed: `transaction_changed`,
   `outside_window`); after it, a package outside the transaction that changed fails the result
   (`transaction_exceeded`). One apply runs per host: the lock is a file in the root-only patch
-  directory, which a preview and the patch scan's `apt-get update` also respect;
+  directory, which a preview and the patch scan's `apt-get update` also respect; an apply that
+  coincides with one of those waits up to 150 s for it before it answers `another_apply_running`;
 - packages named explicitly keep their *automatic* install mark (apt would otherwise turn it
   manual), and the result carries real counts: `applied_count` is the number of items whose
   installed version equals the simulated one;

@@ -1435,8 +1435,8 @@ context. `Verifier.AuthenticatedNow()` is the clock the apply window uses.
   `ProtectSystem=full`/`NoNewPrivileges` and fail halfway into `apt-get install`.
 - *The helper* (`patchv2.Helper.Main`, cmd/patchrun.go, hidden) refuses unless: root, the spec is `<patch dir>/<cid>.spec.json`
   (regular, our owner, 0600, one link, no symlink), `created_at` within 300 s of the wall clock, the args pass the strict
-  decoder again and match the spec window. Then: flock `<patch dir>/patch.lock` (`another_apply_running`; the lock lives in the
-  root-only 0700 patch directory, opened with the journal's owner/mode/link/`O_NOFOLLOW` checks. It used to be
+  decoder again and match the spec window. Then: flock `<patch dir>/patch.lock` (waited for up to 150 s, polling every 2 s, because a patch scan or a preview holds the same lock while it refreshes the package lists; the wait ends early on a stop request (`helper_stopped`) or when the signed window no longer allows the start (the window reason); only after the whole wait `another_apply_running`; the lock lives in the
+  root-only 0700 patch directory, opened with the journal's owner/link/`O_NOFOLLOW` checks; a lock file of ours whose mode is merely wrong, e.g. made under an unusual umask, is set to 0600 instead of refusing for ever, any other deviation is an error. It used to be
   `/var/lock/sencai-patch.lock`, in a sticky world-writable directory where any local user could create the file first and block
   every apply. The same lock is taken, without waiting, by `patch_preview` and by the `apt-get update` of the patch scan
   (`patch.UpdateLock`, set in `cmd/start.go`: busy means the refresh is skipped), so the package lists never change under a running
@@ -1446,8 +1446,8 @@ context. `Verifier.AuthenticatedNow()` is the clock the apply window uses.
   (`outside_window`/`window_too_short`: the update and the simulations can take minutes), a stop request check (`helper_stopped`),
   `policy-rc.d` defer (marker `# sencai-patch-defer <cid>`, created with link(2) so a policy of the host's that appears at any moment is
   never overwritten; a foreign one is left alone), install, **policy-rc.d removed as soon as apt returns**, restore the automatic marks,
-  a second snapshot (a package outside the simulated transaction that changed makes the result `failed`/`transaction_exceeded`, with the
-  names in the excerpt), verify, `dpkg --audit`, restart detection, final. SIGTERM/SIGINT/SIGHUP are recorded (never forwarded to apt or
+  a second snapshot (a package outside the simulated transaction, compared by NAME so an amd64-to-all upgrade is part of it, that is new, gone or at another version makes the result `failed`/`transaction_exceeded`, with the
+  names in the excerpt; both snapshots take every dpkg row whose files are on the disk whatever its state, so a package that was `triggers-pending` and that apt configures during the install is not a change), verify, `dpkg --audit`, restart detection, final. SIGTERM/SIGINT/SIGHUP are recorded (never forwarded to apt or
   dpkg): before the install begins they end the run as `refused`/`helper_stopped`; once apt runs the helper finishes the transaction,
   writes the result (the excerpt says the signal was received) and exits. Nothing ever signals apt or dpkg, also not at `max_run_s`
   (only `overran_max_run`; the progress with `overrun:true` is written when the overrun is first seen and then at most every 60 s).
@@ -1480,9 +1480,11 @@ context. `Verifier.AuthenticatedNow()` is the clock the apply window uses.
   connection, once (`Scanned`).
 - *Policy-rc.d.* Removed by the helper as soon as apt returns (a defer is only the net for a panic) and, if a helper dies, by `patchRecoverOnStart` / after a synthesised
   final, but only when no live helper owns the marker.
-- *Added reason codes* (not in fix-design 8.2): `apt_simulation_failed`, `apt_install_failed`, `transaction_changed` (refused: the transaction
-  differs right before the install), `transaction_exceeded` (failed: a package outside the simulated transaction changed), `helper_stopped`
-  (refused: a stop signal before the install); all match the backend's reason pattern `^[a-z0-9_:]{1,48}$`; added result members:
+- *Added reason codes* (not in fix-design 8.2; **for the owner of the backend reason vocabulary**; all match `^[a-z0-9_:]{1,48}$`):
+  `apt_simulation_failed` (refused/failed: apt could not simulate), `apt_install_failed` (failed: the install exited non-zero), `transaction_changed`
+  (refused: the transaction differs right before the install), `transaction_exceeded` (failed: a package outside the simulated transaction
+  changed), `helper_stopped` (refused: a stop signal before the install, or while waiting for the lock), `helper_exited` (interrupted: the
+  helper was proven dead without a result); added result members:
   `service_restarts_effective`, `restart.unreadable`. The backend must treat an unknown reason as class H (10.4.2a).
 - *Legacy.* `apply_patches` (unsigned, or via the signed kind `patches`) answers `patch_apply_result{cid:<result_id>,
   status:"refused", reason:"blanket_upgrade_retired"}` and nothing else; `patch.Apply` and `patch/window.go` are gone.
@@ -1493,6 +1495,7 @@ context. `Verifier.AuthenticatedNow()` is the clock the apply window uses.
   process once said `helper:"none"`) and text the backend silently drops (an origin or a unit/library name outside its pattern turns a
   succeeded apply into `apply_items_missing`; origins, unit names and library names are sanitised on the agent side).
   `"none"` still exists inside a journal (a journal that never had a helper) and is mapped to `""` on the wire.
+- *Backend caps.* `internal/wirecontract` also carries the list caps of the ingest (items 200, deps 400, units 50, libs per unit 5, reboot packages 50, held 400, excluded hits 400, excerpt 65536 B, audit 8192 B) and the contract tests fail above them. The agent cuts there itself (`deps_changed`, preview `held` and `excluded_hits`; units, libs and reboot packages were already capped; the items cap is the decoder's 200), so nothing is dropped silently by the backend.
 - *Reporter.* Every tick prunes delivered (24 h) and expired (7 days) journals and releases the work counter of every final, whatever their
   number; it then reports at most 20 journals, not-final first and then unacknowledged finals, each newest first. A directory listing is
   sorted by random command id, so the old "first 20" could leave a new apply unreported and the self-update drain (`busy()`) unreleased.
