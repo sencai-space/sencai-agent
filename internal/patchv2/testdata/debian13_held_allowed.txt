@@ -1,0 +1,14 @@
+Reading package lists...
+Building dependency tree...
+Reading state information...
+The following held packages will be changed:
+  apt
+The following packages will be upgraded:
+  apt libapt-pkg7.0 tzdata
+3 upgraded, 0 newly installed, 0 to remove and 1 not upgraded.
+Inst libapt-pkg7.0 [3.0.3] (3.0.4 Debian-Security:13/stable-security [amd64])
+Conf libapt-pkg7.0 (3.0.4 Debian-Security:13/stable-security [amd64])
+Inst apt [3.0.3] (3.0.4 Debian-Security:13/stable-security [amd64])
+Conf apt (3.0.4 Debian-Security:13/stable-security [amd64])
+Inst tzdata [2026e-0+deb13u1] (2026f-0+deb13u1 Debian:13-updates/stable-updates [all])
+Conf tzdata (2026f-0+deb13u1 Debian:13-updates/stable-updates [all])

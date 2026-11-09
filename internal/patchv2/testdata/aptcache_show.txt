@@ -1,0 +1,18 @@
+Package: libapt-pkg7.0
+Version: 3.0.4
+Installed-Size: 3000
+Size: 1000000
+Architecture: amd64
+
+Package: apt
+Version: 3.0.4
+Installed-Size: 4500
+Size: 1500000
+Architecture: amd64
+
+Package: tzdata
+Version: 2026f-0+deb13u1
+Installed-Size: 3300
+Size: 250000
+Architecture: all
+
