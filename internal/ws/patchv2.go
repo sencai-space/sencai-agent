@@ -335,6 +335,10 @@ func (c *Client) startPatchApply(cmd *fleetsig.Command, a fleetsig.PatchApplyArg
 	}
 	starter := c.patchStarter()
 	mode := starter.Mode()
+	if mode == patchjournal.ModeUnavailable {
+		log.Printf("ws: patch_apply: cid=%s: systemd runs but systemd-run is missing; refusing", trimLog(cid))
+		return refuse(reasonHelperStartFailed)
+	}
 	helper := patchjournal.Helper{Mode: mode}
 	specHelper := patchjournal.SpecHelper{Mode: mode}
 	if mode == patchjournal.ModeSystemd {

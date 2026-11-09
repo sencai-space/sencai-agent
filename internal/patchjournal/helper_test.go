@@ -81,12 +81,17 @@ func TestSetsidModeWhenThereIsNoSystemd(t *testing.T) {
 	if gotExe != "/x/agent" || !reflect.DeepEqual(gotArgs, []string{"patch-run", "--spec", "/p/spec.json"}) {
 		t.Fatalf("%s %q", gotExe, gotArgs)
 	}
-	// systemd-run missing from PATH also means setsid
+	// systemd runs but systemd-run cannot be found: no child of the agent (it would inherit the
+	// unit's read-only sandbox and die halfway into an install), an error before anything starts
 	s2 := s
 	s2.SystemdDir = t.TempDir()
 	s2.LookPath = func(string) (string, error) { return "", errors.New("not found") }
-	if s2.Mode() != ModeSetsid {
-		t.Fatalf("mode = %s", s2.Mode())
+	s2.Detach = func(string, []string) (int, error) { t.Fatal("must not start a child of the agent"); return 0, nil }
+	if s2.Mode() != ModeUnavailable {
+		t.Fatalf("mode = %q", s2.Mode())
+	}
+	if _, err := s2.Start(Request{CID: cidA, SpecPath: "/p/spec.json"}); err == nil {
+		t.Fatal("expected an error")
 	}
 }
 

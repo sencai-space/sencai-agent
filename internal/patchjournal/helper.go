@@ -90,12 +90,19 @@ func lookPathFixed(name string) (string, error) {
 // LookPath is lookPathFixed for the callers that need the same fixed resolution.
 func LookPath(name string) (string, error) { return lookPathFixed(name) }
 
-// Mode is the mode Start would use.
+// ModeUnavailable is returned by Mode on a host that runs systemd but has no systemd-run: a
+// setsid child would inherit the agent unit's sandbox (read-only /usr), so it would fail halfway
+// into an install; refusing before anything is written is the safe answer.
+const ModeUnavailable = ""
+
+// Mode is the mode Start would use: systemd where systemd runs, setsid where it does not, and
+// ModeUnavailable where systemd runs but systemd-run cannot be found.
 func (s Starter) Mode() string {
 	if st, err := os.Stat(s.systemdDir()); err == nil && st.IsDir() {
 		if _, err := s.lookPath("systemd-run"); err == nil {
 			return ModeSystemd
 		}
+		return ModeUnavailable
 	}
 	return ModeSetsid
 }
@@ -117,6 +124,9 @@ func (s Starter) Start(req Request) (Helper, error) {
 		}
 	}
 	mode := s.Mode()
+	if mode == ModeUnavailable {
+		return Helper{}, errors.New("patchjournal: systemd is running but systemd-run was not found; a child of the agent would run inside the agent unit's read-only sandbox")
+	}
 	args := []string{"patch-run", "--spec", req.SpecPath}
 	if s.ConfigPath != "" {
 		if !filepath.IsAbs(s.ConfigPath) {
