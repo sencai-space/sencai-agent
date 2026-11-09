@@ -8,13 +8,13 @@ import (
 // ProtoVersion is the command signing protocol this build speaks. The backend
 // reads it from command_status to decide whether it may send an envelope.
 //
-// 1 = the kinds of fleet-vectors-v1.json. 2 = also verifies the "scan" kind (VM-204);
-// the backend sends a scan command only to an agent that reports 2 or more, and an
-// older agent would reject it as bad_payload. Level 2 is shared with the patch v2
-// kinds the fix program adds (VM-A02): whichever lands second keeps the number, and
-// both must ship in the same agent release, or the level would claim a kind a build
-// does not verify.
-const ProtoVersion = 2
+// Levels are cumulative and monotone: level N verifies every kind introduced at levels <= N
+// and none above. 1 = the kinds of fleet-vectors-v1.json. 2 = also the "scan" kind (VM-204);
+// the backend sends a scan command only to an agent that reports 2 or more. 3 = also the
+// patch v2 kinds patch_preview, patch_apply and gate_check (VM-A02, fleet-vectors-patch-v1.json);
+// the backend sends them only to an agent that reports 3 or more, an older agent would
+// reject them as bad_payload.
+const ProtoVersion = 3
 
 // StatusFrameType is the type of the agent-to-gateway report.
 const StatusFrameType = "command_status"

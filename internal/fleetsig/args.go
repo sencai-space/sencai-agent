@@ -18,6 +18,12 @@ const (
 	KindTrustUpdate       = "trust_update"
 	// KindScan (VM-204, command_proto 2): run an inventory scan and/or a patch scan now.
 	KindScan = "scan"
+	// The patch v2 kinds of the controlled-fix module (VM-A02, command_proto 3). They exist only in
+	// signed form: there is no legacy frame for any of them (the unsigned apply_patches stays a
+	// refusal-only type).
+	KindPatchPreview = "patch_preview" // simulate an approved package list, install nothing
+	KindPatchApply   = "patch_apply"   // install exactly the approved package list
+	KindGateCheck    = "gate_check"    // run the checks of a post-fix gate
 )
 
 // The scans a KindScan command may name. A closed set: a name outside it is a bad
@@ -37,6 +43,7 @@ var commandKinds = map[string]bool{
 	KindExec: true, KindRunbook: true, KindPatches: true, KindQuarantine: true,
 	KindQuarantineRelease: true, KindUpdate: true, KindSecretDelivery: true,
 	KindSecretMaterial: true, KindRevoke: true, KindCaps: true, KindProbes: true, KindScan: true,
+	KindPatchPreview: true, KindPatchApply: true, KindGateCheck: true,
 }
 
 // ttlMax is the longest allowed exp-iat per kind, seconds.
@@ -45,6 +52,8 @@ var ttlMax = map[string]int64{
 	KindQuarantineRelease: 900, KindUpdate: 3600, KindRevoke: 3600, KindSecretDelivery: 3600,
 	KindSecretMaterial: 300, KindCaps: leaseMax, KindProbes: leaseMax,
 	KindScan: 300,
+	// patch v2: the envelope life is a ceiling; the backend uses 300 s (preview, gate) and 600 s (apply).
+	KindPatchPreview: 900, KindPatchApply: 900, KindGateCheck: 900,
 }
 
 var actorTypes = map[string]bool{"user": true, "service": true, "policy": true, "apikey": true, "system": true}
@@ -54,6 +63,9 @@ type argsInfo struct {
 	caps         []string
 	probesRaw    json.RawMessage
 	allClearDisk bool // runbook whose every action is clear_disk_space
+	// windowEnd is the patch_apply window_end; verify checks it against the envelope iat
+	// (a window that is already over when it was signed is a bad payload).
+	windowEnd int64
 }
 
 // validateArgs checks args against the exact shape of a kind. Unknown members
@@ -125,6 +137,12 @@ func validateArgs(kind string, a map[string]json.RawMessage) (argsInfo, bool) {
 			}
 		}
 		return info, true
+	case KindPatchPreview:
+		return validatePatchPreview(a)
+	case KindPatchApply:
+		return validatePatchApply(a)
+	case KindGateCheck:
+		return validateGateCheck(a)
 	case KindQuarantine, KindQuarantineRelease, KindRevoke:
 		if !exactKeys(a, []string{"reason"}) {
 			return info, false

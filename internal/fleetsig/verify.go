@@ -74,7 +74,7 @@ type Options struct {
 	// AutoSunsetUnix is the compiled-in end of the auto mode; 0 = none.
 	AutoSunsetUnix int64
 	// KindGate, if set, is asked right before a decision is committed for exec,
-	// runbook, patches, secret_delivery, secret_material and update. A non-empty
+	// runbook, patches, scan, patch_apply, gate_check, secret_delivery, secret_material and update. A non-empty
 	// reason refuses the envelope (agent_updating during an update drain).
 	KindGate func(kind string) Reason
 	// RunningVersion and VersionCmp confirm the running version: once this build
@@ -196,6 +196,15 @@ func (v *Verifier) nowEff() int64 {
 		return v.st.MaxIAT
 	}
 	return n
+}
+
+// AuthenticatedNow is the agent's trusted clock: max(wall clock, highest authenticated iat
+// seen). A clock set back cannot reopen a closed window (the MaxIAT bound), a clock set
+// forward closes it early (fail safe). The apply window check uses it (fix-design 8.8).
+func (v *Verifier) AuthenticatedNow() int64 {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.nowEff()
 }
 
 func (v *Verifier) enforceLocked() bool {
@@ -535,6 +544,10 @@ func (v *Verifier) process(raw []byte, a *attempt) Result {
 	if !argsOK {
 		return v.reject(a, BadPayload)
 	}
+	// patch_apply: a window that is already over when the envelope was signed is not a window
+	if kind == KindPatchApply && info.windowEnd <= iat {
+		return v.reject(a, BadPayload)
+	}
 
 	// 7. the body's kid must be the outer kid (a signature cannot be moved under another key record)
 	if pkid != fkid {
@@ -577,7 +590,7 @@ func (v *Verifier) process(raw []byte, a *attempt) Result {
 	prio := kind == KindRevoke || kind == KindQuarantine || kind == KindQuarantineRelease
 	isQ := kind == KindQuarantine || kind == KindQuarantineRelease
 	cidKey := ""
-	if kind == KindExec || kind == KindRunbook || kind == KindPatches || kind == KindScan {
+	if oneShotCID[kind] {
 		cidKey = "c|" + kind + "|" + cid
 	}
 	applied := true
@@ -720,10 +733,20 @@ func (v *Verifier) process(raw []byte, a *attempt) Result {
 	}}
 }
 
+// gatedKinds are refused while an update drains. patch_preview is deliberately not in the
+// list: it installs nothing (it only refreshes package lists), like a scan it may run while
+// a drain waits; patch_apply and gate_check run privileged work and are drained.
 var gatedKinds = map[string]bool{
 	KindExec: true, KindRunbook: true, KindPatches: true,
 	KindSecretDelivery: true, KindSecretMaterial: true, KindUpdate: true,
-	KindScan: true,
+	KindScan: true, KindPatchApply: true, KindGateCheck: true,
+}
+
+// oneShotCID kinds have a single-use command id on top of the single-use jti: a lost
+// command is re-issued under a new id, never re-sent.
+var oneShotCID = map[string]bool{
+	KindExec: true, KindRunbook: true, KindPatches: true, KindScan: true,
+	KindPatchPreview: true, KindPatchApply: true, KindGateCheck: true,
 }
 
 func parseCosigs(raw json.RawMessage) ([]cosig, bool) {

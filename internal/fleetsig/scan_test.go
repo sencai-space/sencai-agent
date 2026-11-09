@@ -115,10 +115,11 @@ func TestThereIsNoUnsignedFormOfScan(t *testing.T) {
 	}
 }
 
-func TestStatusReportsProtocolLevelTwoBecauseThisBuildVerifiesScan(t *testing.T) {
+// Levels are cumulative: 3 verifies the scan kind (level 2) and the patch v2 kinds (level 3).
+func TestStatusReportsProtocolLevelThreeBecauseThisBuildVerifiesPatchV2(t *testing.T) {
 	e := newTestEnv(t, ModeRequired)
-	if got := e.v.Status("v").Proto; got != 2 {
-		t.Fatalf("proto %d, want 2: the backend sends a scan command only to agents that report 2 or more", got)
+	if got := e.v.Status("v").Proto; got != 3 {
+		t.Fatalf("proto %d, want 3: the backend sends the patch v2 kinds only to agents that report 3 or more", got)
 	}
 }
 
