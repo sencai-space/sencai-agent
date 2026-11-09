@@ -7,7 +7,8 @@
 //
 // The window is a START constraint (decision D11): a transaction that has begun is never
 // signalled or killed when the window ends, because a killed dpkg is worse than a late one.
-// The helper therefore calls Check once, before it takes the package manager, and never again.
+// The helper therefore calls Check before it starts, and once more right before the install
+// begins (the update and the simulations can take minutes); never after the install has begun.
 package window
 
 // Reasons Check returns. They are the stable refusal codes of fix-design 8.2.

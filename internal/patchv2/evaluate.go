@@ -73,6 +73,24 @@ func (d *Driver) installed(ctx context.Context, names []string) ([]Installed, er
 	return ParseInstalled(out.Stdout), nil
 }
 
+// snapshot reads every installed package (name|arch -> version). A package that is not fully
+// installed is absent from it.
+func (d *Driver) snapshot(ctx context.Context) (map[string]string, error) {
+	out, err := d.Run.Run(ctx, Cmd{Name: "dpkg-query", Args: []string{"-W", "-f", "${Package}\t${Architecture}\t${Status}\t${Version}\n"}})
+	if err != nil {
+		return nil, fmt.Errorf("dpkg-query: %w", err)
+	}
+	if out.ExitCode != 0 {
+		return nil, fmt.Errorf("dpkg-query exited %d", out.ExitCode)
+	}
+	rows := ParseInstalled(out.Stdout)
+	m := make(map[string]string, len(rows))
+	for _, r := range rows {
+		m[r.Name+"|"+r.Arch] = r.Version
+	}
+	return m, nil
+}
+
 func (d *Driver) holdSet(ctx context.Context) (map[string]bool, error) {
 	out, err := d.Run.Run(ctx, Cmd{Name: "apt-mark", Args: []string{"showhold"}})
 	if err != nil {
@@ -367,13 +385,31 @@ func (d *Driver) Evaluate(ctx context.Context, in Input) (*Verdict, error) {
 func originLabel(origins []string) string {
 	for _, o := range origins {
 		if IsSecurity([]string{o}) {
-			return truncate(o, 255)
+			return SanitizeOrigin(o)
 		}
 	}
 	if len(origins) > 0 {
-		return truncate(origins[0], 255)
+		return SanitizeOrigin(origins[0])
 	}
 	return ""
+}
+
+// SanitizeOrigin makes an origin label fit what the backend stores: at most 255 bytes of
+// [A-Za-z0-9 :/._+,=-]. Anything else (a non-ASCII letter in a repository label, a quote) is
+// replaced by '_' one byte at a time; the backend would otherwise drop the whole item and a
+// legitimate preview would lose it.
+func SanitizeOrigin(o string) string {
+	o = truncate(o, 255)
+	b := []byte(o)
+	for i, c := range b {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.IndexByte(" :/._+,=-", c) >= 0:
+		default:
+			b[i] = '_'
+		}
+	}
+	return string(b)
 }
 
 func truncate(s string, n int) string {

@@ -12,14 +12,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/sencai/sencai-agent/internal/fleetsig"
 	"github.com/sencai/sencai-agent/internal/patchjournal"
 	"github.com/sencai/sencai-agent/internal/restartneeded"
+	"github.com/sencai/sencai-agent/internal/wirecontract"
 )
 
 const testCID = "0123456789abcdef0123456789abcdef"
@@ -38,6 +38,7 @@ type miniApt struct {
 	audit     string
 	updateOK  bool
 	aptSimOut func(args []string) (Out, bool) // optional override
+	onAudit   func()
 }
 
 type repoPkg struct{ ver, origin string }
@@ -62,6 +63,9 @@ func (m *miniApt) Run(_ context.Context, c Cmd) (Out, error) {
 	switch c.Name {
 	case "dpkg":
 		if len(c.Args) > 0 && c.Args[0] == "--audit" {
+			if m.onAudit != nil {
+				m.onAudit()
+			}
 			return Out{Stdout: m.audit}, nil
 		}
 		return Out{Stdout: "amd64\n"}, nil
@@ -70,7 +74,21 @@ func (m *miniApt) Run(_ context.Context, c Cmd) (Out, error) {
 			return Out{ExitCode: 1}, nil
 		}
 		var b strings.Builder
-		for _, n := range c.Args {
+		names := c.Args
+		for i, a := range c.Args {
+			if a == "--" {
+				names = c.Args[i+1:]
+				break
+			}
+		}
+		if len(names) == len(c.Args) || len(names) == 0 { // no names: every installed package
+			names = names[:0:0]
+			for n := range m.installed {
+				names = append(names, n)
+			}
+			sort.Strings(names)
+		}
+		for _, n := range names {
 			if v, ok := m.installed[n]; ok {
 				b.WriteString(n + "\tamd64\tinstall ok installed\t" + v + "\n")
 			}
@@ -204,7 +222,6 @@ type hFixture struct {
 	nowMu  sync.Mutex
 	args   fleetsig.PatchApplyArgs
 	policy string
-	lock   string
 	logs   string
 }
 
@@ -229,11 +246,10 @@ func newHFixture(t *testing.T) *hFixture {
 	}
 	f := &hFixture{t: t, apt: newMiniApt(), dir: dir, now: time.Date(2026, 11, 9, 10, 0, 0, 0, time.UTC)}
 	f.policy = filepath.Join(t.TempDir(), "policy-rc.d")
-	f.lock = filepath.Join(t.TempDir(), "sencai-patch.lock")
 	f.logs = t.TempDir()
 	proc, run := t.TempDir(), t.TempDir()
 	f.h = &Helper{
-		Dir: dir, Run: f.apt, LockPath: f.lock, PolicyRCPath: f.policy, LogDir: f.logs, Now: f.clock,
+		Dir: dir, Run: f.apt, PolicyRCPath: f.policy, LogDir: f.logs, Now: f.clock,
 		FreeBytes: func(string) (uint64, error) { return 100 << 30, nil },
 		Detector: restartneeded.Detector{
 			ProcRoot: proc, RunDir: run, Compare: CompareVersions,
@@ -341,7 +357,8 @@ func TestHelperInstallsExactlyTheSimulatedTransaction(t *testing.T) {
 	if len(inst) != 1 {
 		t.Fatalf("%d installs", len(inst))
 	}
-	want := "-y -q --only-upgrade --no-install-recommends -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef -o DPkg::Lock::Timeout=300 -o Acquire::Retries=2 install -- openssl=3.5.2-1"
+	// every line of the simulated transaction is named, and apt may remove nothing
+	want := "-y -q --only-upgrade --no-install-recommends -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef -o DPkg::Lock::Timeout=300 -o Acquire::Retries=2 -o APT::Get::Remove=false install -- openssl=3.5.2-1 libssl3t64=3.5.2-1"
 	if got := strings.Join(inst[0].Args, " "); got != want {
 		t.Fatalf("install argv = %q\nwant %q", got, want)
 	}
@@ -372,7 +389,7 @@ func TestHelperPutsBackTheAutomaticMark(t *testing.T) {
 	marks := f.apt.called("apt-mark")
 	var restored bool
 	for _, c := range marks {
-		if c.Args[0] == "auto" && strings.Join(c.Args, " ") == "auto -- openssl" {
+		if c.Args[0] == "auto" && strings.Join(c.Args, " ") == "auto -- libssl3t64 openssl" {
 			restored = true
 		}
 	}
@@ -463,14 +480,11 @@ func TestHelperRefusals(t *testing.T) {
 
 func TestHelperRefusesWhenAnotherApplyHoldsTheLock(t *testing.T) {
 	f := newHFixture(t)
-	lf, err := os.OpenFile(f.lock, os.O_CREATE|os.O_RDWR, 0o600)
+	release, err := f.dir.TryLock()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lf.Close()
-	if err := unix.Flock(int(lf.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		t.Fatal(err)
-	}
+	defer release()
 	code, j := f.runHelper()
 	if code != 0 || j.Result.Status != patchjournal.StatusRefused || j.Result.Reason != ReasonAnotherApply {
 		t.Fatalf("%d %+v", code, j.Result)
@@ -709,5 +723,302 @@ func TestTailBufferKeepsTheEndAndSanitises(t *testing.T) {
 	ex, truncated = tb.Excerpt()
 	if truncated || strings.ContainsAny(ex, "\x1b\x00\r") || !strings.Contains(ex, "progress") {
 		t.Fatalf("%q", ex)
+	}
+}
+
+// ---- review round: install bound to the transaction, window, signals, policy, overrun ------
+
+func thirdSim(args []string) bool {
+	return strings.Contains(strings.Join(args, " "), "APT::Get::Remove=false")
+}
+
+// A foreign-architecture line is named name:arch=version and its automatic mark is put back
+// under the name apt-mark uses for it; a dependency that was automatic goes back too.
+func TestHelperNamesForeignArchitectureLinesAndRestoresTheirMarks(t *testing.T) {
+	f := newHFixture(t)
+	f.apt.auto["libssl3t64:i386"] = true
+	f.apt.aptSimOut = func(args []string) (Out, bool) {
+		return Out{Stdout: "Inst openssl [3.5.1-1] (3.5.2-1 Debian-Security:13/stable-security [amd64])\n" +
+			"Inst libssl3t64:i386 [3.5.1-1] (3.5.2-1 Debian-Security:13/stable-security [i386])\n"}, true
+	}
+	f.args.AllowDeps = []string{"libssl3t64"}
+	f.h.Install = func(argv []string, env []string, out io.Writer) (int, error) {
+		f.apt.installed["openssl"] = "3.5.2-1"
+		delete(f.apt.auto, "libssl3t64:i386") // apt marks every named package manual
+		f.apt.calls = append(f.apt.calls, Cmd{Name: "apt-get(install)", Args: argv})
+		return 0, nil
+	}
+	code, j := f.runHelper()
+	if code != 0 || j.Result.Status != patchjournal.StatusSucceeded {
+		t.Fatalf("%d %+v", code, j.Result)
+	}
+	inst := f.apt.called("apt-get(install)")
+	if len(inst) != 1 || !strings.HasSuffix(strings.Join(inst[0].Args, " "), "install -- openssl=3.5.2-1 libssl3t64:i386=3.5.2-1") {
+		t.Fatalf("%+v", inst)
+	}
+	if !f.apt.auto["libssl3t64:i386"] {
+		t.Fatal("the automatic mark of the foreign-architecture dependency was not restored")
+	}
+}
+
+// The real install is bound to the simulated transaction: no removal is allowed to apt.
+func TestHelperInstallForbidsRemovalsAndNamesEveryLine(t *testing.T) {
+	f := newHFixture(t)
+	code, j := f.runHelper()
+	if code != 0 || j.Result.Status != patchjournal.StatusSucceeded {
+		t.Fatal(j.Result)
+	}
+	argv := strings.Join(f.apt.called("apt-get(install)")[0].Args, " ")
+	for _, want := range []string{"-o APT::Get::Remove=false", "openssl=3.5.2-1", "libssl3t64=3.5.2-1"} {
+		if !strings.Contains(argv, want) {
+			t.Errorf("install argv lacks %q: %s", want, argv)
+		}
+	}
+	for _, bad := range []string{"-f ", "--allow-downgrades", "--allow-remove-essential", "--force-yes", "dist-upgrade", "autoremove", "--allow-change-held"} {
+		if strings.Contains(argv, bad) {
+			t.Errorf("install argv has %q: %s", bad, argv)
+		}
+	}
+}
+
+// A repository (or the installed set) that moved after the approval is caught right before
+// the install, with nothing changed.
+func TestHelperRefusesWhenTheTransactionChangedBeforeTheInstall(t *testing.T) {
+	f := newHFixture(t)
+	f.apt.aptSimOut = func(args []string) (Out, bool) {
+		if thirdSim(args) {
+			return Out{Stdout: "Inst openssl [3.5.1-1] (3.5.2-1 Debian-Security:13/stable-security [amd64])\n" +
+				"Inst libssl3t64 [3.5.1-1] (3.5.3-1 Debian-Security:13/stable-security [amd64])\n"}, true
+		}
+		return Out{}, false
+	}
+	code, j := f.runHelper()
+	if code != 0 || j.Result.Status != patchjournal.StatusRefused || j.Result.Reason != ReasonTransactionChanged {
+		t.Fatalf("%d %+v", code, j.Result)
+	}
+	if len(f.apt.called("apt-get(install)")) != 0 || f.apt.installed["openssl"] != "3.5.1-1" {
+		t.Fatal("nothing may be installed")
+	}
+	if _, err := os.Stat(f.policy); err == nil {
+		t.Fatal("no policy-rc.d after a refusal")
+	}
+}
+
+// Anything that changed outside the simulated transaction fails the apply, with the names.
+func TestHelperFailsWhenTheInstallChangedSomethingOutsideTheTransaction(t *testing.T) {
+	f := newHFixture(t)
+	f.h.Install = func(argv []string, env []string, out io.Writer) (int, error) {
+		code, err := f.apt.install(argv, out)
+		f.apt.mu.Lock()
+		f.apt.installed["curl"] = "8.0-2" // not part of the transaction
+		f.apt.installed["brandnew"] = "1.0"
+		f.apt.mu.Unlock()
+		return code, err
+	}
+	_, j := f.runHelper()
+	if j.Result.Status != patchjournal.StatusFailed || j.Result.Reason != ReasonTransactionExceeded {
+		t.Fatalf("%+v", j.Result)
+	}
+	if !strings.Contains(j.Result.OutputExcerpt, "curl|amd64") || !strings.Contains(j.Result.OutputExcerpt, "brandnew|amd64") {
+		t.Fatalf("the excerpt names the packages: %q", j.Result.OutputExcerpt)
+	}
+	// the transaction itself is reported as it happened
+	if j.Result.Items[0].Status != patchjournal.ItemInstalled {
+		t.Fatalf("%+v", j.Result.Items)
+	}
+}
+
+// The window is checked again right before the install.
+func TestHelperChecksTheWindowAgainRightBeforeTheInstall(t *testing.T) {
+	f := newHFixture(t)
+	f.apt.aptSimOut = func(args []string) (Out, bool) {
+		if thirdSim(args) {
+			f.advance(3 * time.Hour) // the update and the simulations took until after the window
+		}
+		return Out{}, false
+	}
+	code, j := f.runHelper()
+	if code != 0 || j.Result.Status != patchjournal.StatusRefused || j.Result.Reason != "outside_window" {
+		t.Fatalf("%d %+v", code, j.Result)
+	}
+	if len(f.apt.called("apt-get(install)")) != 0 || f.apt.installed["openssl"] != "3.5.1-1" {
+		t.Fatal("nothing may be installed")
+	}
+
+	// and remaining < min_remaining is window_too_short
+	f = newHFixture(t)
+	f.args.WindowStart, f.args.WindowEnd, f.args.MinRemainingS = f.clock().Unix()-3000, f.clock().Unix()+900, 600
+	f.apt.aptSimOut = func(args []string) (Out, bool) {
+		if thirdSim(args) {
+			f.advance(10 * time.Minute)
+		}
+		return Out{}, false
+	}
+	_, j = f.runHelper()
+	if j.Result.Status != patchjournal.StatusRefused || j.Result.Reason != "window_too_short" {
+		t.Fatalf("%+v", j.Result)
+	}
+}
+
+// A stop signal before the install began ends the run without installing; one during the
+// install is noted, the transaction finished, the result written.
+func TestHelperHonoursAStopSignalOnlyBeforeTheInstall(t *testing.T) {
+	f := newHFixture(t)
+	f.apt.aptSimOut = func(args []string) (Out, bool) {
+		if thirdSim(args) {
+			_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+			time.Sleep(300 * time.Millisecond)
+		}
+		return Out{}, false
+	}
+	code, j := f.runHelper()
+	if code != 0 || j.Result.Status != patchjournal.StatusRefused || j.Result.Reason != ReasonStopped {
+		t.Fatalf("%d %+v", code, j.Result)
+	}
+	if len(f.apt.called("apt-get(install)")) != 0 {
+		t.Fatal("nothing may be installed after a stop request")
+	}
+
+	f = newHFixture(t)
+	f.h.Install = func(argv []string, env []string, out io.Writer) (int, error) {
+		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		time.Sleep(300 * time.Millisecond)
+		return f.apt.install(argv, out)
+	}
+	code, j = f.runHelper()
+	if code != 0 || j.Result.Status != patchjournal.StatusSucceeded {
+		t.Fatalf("%d %+v", code, j.Result)
+	}
+	if !strings.Contains(j.Result.OutputExcerpt, "SIGTERM was received during the install") {
+		t.Fatalf("the signal is recorded: %q", j.Result.OutputExcerpt)
+	}
+}
+
+// The deferral of service restarts ends when apt is done, before dpkg --audit and the restart
+// detection.
+func TestHelperRemovesThePolicyBeforeTheVerification(t *testing.T) {
+	f := newHFixture(t)
+	auditSaw, detectSaw := false, false
+	f.apt.onAudit = func() {
+		if _, err := os.Stat(f.policy); err == nil {
+			auditSaw = true
+		}
+	}
+	f.h.Detector.Query = func(context.Context) (string, error) {
+		if _, err := os.Stat(f.policy); err == nil {
+			detectSaw = true
+		}
+		return "linux-image-6.12.57+deb13-amd64\tii \n", nil
+	}
+	_, j := f.runHelper()
+	if j.Result.Status != patchjournal.StatusSucceeded {
+		t.Fatalf("%+v", j.Result)
+	}
+	if auditSaw || detectSaw {
+		t.Fatalf("policy-rc.d still existed during the verification (audit %v, restart detection %v)", auditSaw, detectSaw)
+	}
+}
+
+// Past max_run_s the overrun progress is written at once, then at most every 60 s.
+func TestHelperWritesTheOverrunProgressOnceThenEverySixtySeconds(t *testing.T) {
+	f := newHFixture(t)
+	f.args.MaxRunS = 300
+	release := make(chan struct{})
+	f.h.Install = func(argv []string, env []string, out io.Writer) (int, error) {
+		f.advance(10 * time.Minute)
+		<-release
+		return f.apt.install(argv, out)
+	}
+	done := make(chan struct{})
+	go func() { f.runHelper(); close(done) }()
+	seq := func() int {
+		if cur, err := f.dir.ReadJournal(testCID); err == nil {
+			return cur.ResultSeq
+		}
+		return 0
+	}
+	waitOverrun := func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if cur, err := f.dir.ReadJournal(testCID); err == nil && cur.Progress.Overrun {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("no overrun progress")
+	}
+	waitOverrun()
+	first := seq()
+	time.Sleep(400 * time.Millisecond) // ~80 ticks of 5 ms with the clock standing still
+	if got := seq(); got != first {
+		t.Fatalf("the overrun progress was written again within 60 s: seq %d -> %d", first, got)
+	}
+	f.advance(61 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
+	for seq() == first && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if seq() == first {
+		t.Fatal("after 60 s the overrun progress must be written again")
+	}
+	close(release)
+	<-done
+}
+
+// What the helper writes is what the backend accepts: every refusal and the success, run
+// through the contract of the ingest.
+func TestHelperResultsKeepTheWireContract(t *testing.T) {
+	check := func(t *testing.T, j *patchjournal.Journal) {
+		t.Helper()
+		var body map[string]any
+		b, _ := json.Marshal(j.Result)
+		_ = json.Unmarshal(b, &body)
+		body["type"], body["agent_id"], body["cid"], body["result_seq"], body["final"], body["post_scan"] = "patch_apply_result", "a", testCID, j.ResultSeq, true, "skipped"
+		msg, _ := json.Marshal(body)
+		if probs := wirecontract.Validate(msg, wirecontract.Options{ItemNames: []string{"openssl"}, AllowDeps: []string{"libssl3t64"}}); len(probs) > 0 {
+			t.Fatalf("%s\n%s", wirecontract.Describe(probs), msg)
+		}
+	}
+	t.Run("succeeded", func(t *testing.T) {
+		f := newHFixture(t)
+		_, j := f.runHelper()
+		check(t, j)
+	})
+	cases := map[string]func(f *hFixture){
+		"outside_window":    func(f *hFixture) { f.args.WindowStart, f.args.WindowEnd = f.clock().Unix()-7300, f.clock().Unix()-100 },
+		"apt_update_failed": func(f *hFixture) { f.apt.updateOK = false },
+		"another_apply":     func(f *hFixture) { _, _ = f.dir.TryLock() },
+		"transaction_grew":  func(f *hFixture) { f.args.AllowDeps = []string{} },
+		"transaction_changed": func(f *hFixture) {
+			f.apt.aptSimOut = func(a []string) (Out, bool) {
+				return Out{Stdout: "Inst openssl [3.5.1-1] (3.5.9-1 X:1/x-security [amd64])\n"}, thirdSim(a)
+			}
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newHFixture(t)
+			setup(f)
+			_, j := f.runHelper()
+			if j.Result.Status != patchjournal.StatusRefused {
+				t.Fatalf("%+v", j.Result)
+			}
+			check(t, j)
+		})
+	}
+}
+
+func TestSanitizeOriginFitsWhatTheBackendStores(t *testing.T) {
+	for in, want := range map[string]string{
+		"Debian-Security:13/stable-security": "Debian-Security:13/stable-security",
+		"Dëbian:13/x":                        "D__bian:13/x",
+		"a'b\"c;d":                           "a_b_c_d",
+	} {
+		if got := SanitizeOrigin(in); got != want {
+			t.Errorf("SanitizeOrigin(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := SanitizeOrigin(strings.Repeat("a", 400)); len(got) != 255 {
+		t.Fatalf("len %d", len(got))
 	}
 }

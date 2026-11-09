@@ -298,6 +298,64 @@ func TestIntegrationHelperKeepsAutomaticMarksAndUpgradesTheDependency(t *testing
 	}
 }
 
+// A dependency that is NEW and allowed, named in the install command with its simulated version
+// under --only-upgrade: apt installs it (as a dependency, so automatic) and nothing else moves.
+func TestIntegrationInstallIsBoundToTheSimulatedTransaction(t *testing.T) {
+	itest.Throwaway(t)
+	itest.ResetHost(t)
+	r := applyInProcess(t, itApply{items: []fleetsig.PatchItem{it("sencai-test-dep-user", "1.1")}, allowDeps: []string{"sencai-test-newdep"}})
+	if r.Status != patchjournal.StatusSucceeded || r.AppliedCount != 1 {
+		t.Fatalf("%+v", r)
+	}
+	if v := itest.InstalledVersion("sencai-test-newdep"); v != "1.0" {
+		t.Fatalf("the allowed new dependency: %q", v)
+	}
+	if itest.Manual(t, "sencai-test-newdep") {
+		t.Fatal("a dependency apt pulled in must stay automatic")
+	}
+	if len(r.DepsChanged) != 1 || r.DepsChanged[0].Name != "sencai-test-newdep" || r.DepsChanged[0].Change != "install" {
+		t.Fatalf("%+v", r.DepsChanged)
+	}
+	if strings.Contains(r.OutputExcerpt, "packages outside the simulated transaction") {
+		t.Fatalf("nothing outside the transaction changed: %q", r.OutputExcerpt)
+	}
+	// nothing else moved
+	if itest.InstalledVersion("sencai-test-a") != "1.0" {
+		t.Fatal("an unrelated package changed")
+	}
+}
+
+// A file that any local user can create in /run/lock (sticky, world writable) must not keep the
+// apply from running: the lock lives in the patch directory now. Both old locations are
+// pre-created by another user and held by a process for the whole run (/var/lock is /run/lock).
+func TestIntegrationAForeignFileInRunLockDoesNotBlockAnApply(t *testing.T) {
+	itest.Throwaway(t)
+	itest.ResetHost(t)
+	var holders []*exec.Cmd
+	for _, p := range []string{"/run/lock/sencai-patch.lock"} { // /var/lock is a link to /run/lock
+		_ = os.Remove(p)
+		if out, err := exec.Command("su", "-s", "/bin/sh", "nobody", "-c", "touch "+p).CombinedOutput(); err != nil {
+			t.Fatalf("cannot create %s as nobody: %v %s", p, err, out)
+		}
+		h := exec.Command("flock", "-x", p, "sleep", "600")
+		if err := h.Start(); err != nil {
+			t.Fatal(err)
+		}
+		holders = append(holders, h)
+	}
+	defer func() {
+		for _, h := range holders {
+			_ = h.Process.Kill()
+			_ = h.Wait()
+		}
+	}()
+	time.Sleep(500 * time.Millisecond) // let flock take the locks
+	r := applyInProcess(t, itApply{items: []fleetsig.PatchItem{it("sencai-test-a", "1.1")}})
+	if r.Status != patchjournal.StatusSucceeded || r.AppliedCount != 1 {
+		t.Fatalf("a foreign lock file blocked the apply: %+v", r)
+	}
+}
+
 func TestIntegrationHelperRefusalsLeaveTheHostUntouched(t *testing.T) {
 	itest.Throwaway(t)
 	cases := []struct {
@@ -405,7 +463,8 @@ func TestIntegrationASecondApplyIsRefusedWhileOneRuns(t *testing.T) {
 		j, err := first.ReadJournal(cid1)
 		return err == nil && j.Progress.Phase == patchjournal.PhaseInstalling
 	})
-	second := newDir(t)
+	// the same host, so the same patch directory and the same lock
+	second := first
 	cid2 := itest.NewCID()
 	spec2 := stage(t, second, cid2, itApply{items: []fleetsig.PatchItem{it("sencai-test-a", "1.1")}}.args(), "setsid")
 	h2 := NewHelper(second)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sencai/sencai-agent/internal/fleetsig"
+	"github.com/sencai/sencai-agent/internal/wirecontract"
 )
 
 // fakeRunner answers commands from a table keyed by the tool name; the handler may inspect
@@ -449,5 +450,25 @@ func TestEvaluateCountsARemovedBlockWithoutRemvLines(t *testing.T) {
 	v := eval(t, f, Input{Items: []fleetsig.PatchItem{itm("apt", "3.0.4")}, Origin: fleetsig.OriginAny})
 	if v.Removals != 1 || v.Refusal != ReasonWouldRemove {
 		t.Fatalf("%+v", v)
+	}
+}
+
+// An origin label with a character the backend does not store would make it drop the whole
+// preview item: the label is sanitised on the agent side.
+func TestPreviewOriginFitsTheBackendPattern(t *testing.T) {
+	sim := "Inst apt [3.0.3] (3.0.4 Dëbian-Security:13/stable-security [amd64])\n"
+	f := debianHost(t, sim, 0)
+	res := (&Driver{Run: f}).Preview(context.Background(), fleetsig.PatchPreviewArgs{PkgMgr: "apt", Items: []fleetsig.PatchItem{itm("apt", "3.0.4")}, Origin: fleetsig.OriginAny, Exclude: []string{}},
+		func() time.Time { return time.Date(2026, 11, 9, 10, 0, 0, 0, time.UTC) })
+	body, _ := json.Marshal(res)
+	var m map[string]any
+	_ = json.Unmarshal(body, &m)
+	m["type"], m["agent_id"], m["cid"], m["result_seq"], m["final"] = "patch_preview_result", "a", "pv-1", 1, true
+	msg, _ := json.Marshal(m)
+	if probs := wirecontract.Validate(msg, wirecontract.Options{ItemNames: []string{"apt"}}); len(probs) > 0 {
+		t.Fatalf("%s\n%s", wirecontract.Describe(probs), msg)
+	}
+	if res.Items[0].Origin == "" {
+		t.Fatalf("%+v", res.Items[0])
 	}
 }

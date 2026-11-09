@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -30,6 +31,16 @@ const (
 	ReasonAnotherApply = "another_apply_running"
 	ReasonSpecInvalid  = "spec_invalid"
 	ReasonHelperStart  = "helper_start_failed"
+	// ReasonTransactionChanged: the transaction apt would run right before the install is not the
+	// one that was simulated and approved (a repository or the installed set moved in between).
+	ReasonTransactionChanged = "transaction_changed"
+	// ReasonTransactionExceeded: after the install, a package outside the simulated transaction
+	// had changed (installed, removed or another version). Reported as failed, not refused: the
+	// install ran.
+	ReasonTransactionExceeded = "transaction_exceeded"
+	// ReasonStopped: the helper was asked to stop (SIGTERM, SIGINT, SIGHUP) before the install
+	// began, so it did not begin.
+	ReasonStopped = "helper_stopped"
 )
 
 // Limits and defaults of the helper.
@@ -41,6 +52,9 @@ const (
 	logRetention    = 14 * 24 * time.Hour
 	dpkgAuditMax    = 4 << 10
 	defaultProgress = 3 * time.Second
+	// overrunEvery is how often the overrun progress is written again once max_run_s is
+	// exceeded (it is written at once when the overrun is first seen).
+	overrunEvery = 60 * time.Second
 )
 
 // Helper is the detached process `sencai-agent patch-run --spec <path>` (fix-design 8.5.3):
@@ -51,10 +65,15 @@ const (
 // The package manager is never signalled. max_run_s is a detection ceiling: past it the
 // helper only records overrun, because a killed dpkg leaves half-configured packages and the
 // graceful behaviour of apt on SIGTERM is not verified (decision D11).
+//
+// A stop request (SIGTERM, SIGINT, SIGHUP) is recorded. Before the install begins it ends the
+// run with a refusal that changed nothing (helper_stopped); once apt runs it is only noted in the
+// output: the helper finishes the transaction, verifies it, writes the result and exits.
 type Helper struct {
-	Dir          *patchjournal.Dir
-	Run          Runner
-	LockPath     string // /var/lock/sencai-patch.lock
+	Dir *patchjournal.Dir
+	Run Runner
+	// The patch lock is Dir's own lock file (patchjournal.LockName), not a file in a world
+	// writable directory.
 	PolicyRCPath string // /usr/sbin/policy-rc.d
 	LogDir       string // /var/log
 	Now          func() time.Time
@@ -72,7 +91,7 @@ type Helper struct {
 // NewHelper returns the Helper for the real host over the journal directory dir.
 func NewHelper(dir *patchjournal.Dir) *Helper {
 	return &Helper{
-		Dir: dir, Run: OSRunner{}, LockPath: "/var/lock/sencai-patch.lock", PolicyRCPath: patchjournal.PolicyRCPath,
+		Dir: dir, Run: OSRunner{}, PolicyRCPath: patchjournal.PolicyRCPath,
 		LogDir: "/var/log", Now: time.Now, FreeBytes: statfsFree, Detector: restartneeded.NewHost(CompareVersions),
 		Install: runInstall, RequireRoot: true, Logf: log.Printf,
 	}
@@ -130,6 +149,27 @@ type run struct {
 	// effective service restart policy
 	svcEffective string
 	overran      bool
+	// exceeded names the packages outside the simulated transaction that the install changed.
+	exceeded []string
+	// stop is the first stop signal received ("" = none).
+	stop atomic.Value
+}
+
+func sigName(s os.Signal) string {
+	switch s {
+	case syscall.SIGTERM:
+		return "SIGTERM"
+	case syscall.SIGINT:
+		return "SIGINT"
+	case syscall.SIGHUP:
+		return "SIGHUP"
+	}
+	return s.String()
+}
+
+func (r *run) stopSignal() string {
+	s, _ := r.stop.Load().(string)
+	return s
 }
 
 // Main runs the helper for the spec at specPath and returns the process exit code: 0 when a
@@ -148,11 +188,25 @@ func (h *Helper) Main(specPath string) int {
 	if done {
 		return code
 	}
-	// Ignore termination signals until the package manager is finished: stopping the unit or
-	// pressing Ctrl-C must not leave dpkg half way. Honoured by exiting once done.
+	// Termination signals never reach apt or dpkg (they are not forwarded; the install is a
+	// separate process the helper only waits for). They are recorded and honoured at the one
+	// point where nothing has been changed yet; after that the helper finishes and exits.
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	defer signal.Stop(sigs)
+	quit := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case sg := <-sigs:
+				if r.stop.CompareAndSwap(nil, sigName(sg)) {
+					h.logf("patch-run: %s received; apt and dpkg are never signalled", sigName(sg))
+				}
+			case <-quit:
+				return
+			}
+		}
+	}()
+	defer func() { signal.Stop(sigs); close(quit) }()
 	return r.execute()
 }
 
@@ -264,15 +318,15 @@ func (r *run) execute() int {
 	defer func() { _ = h.Dir.RemoveSpec(r.cid) }()
 
 	// One apply per host: the lock is held until this process ends.
-	lock, err := os.OpenFile(h.LockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
-	if err != nil {
+	release, err := h.Dir.TryLock()
+	switch {
+	case errors.Is(err, patchjournal.ErrLockBusy):
+		return r.refuse(ReasonAnotherApply)
+	case err != nil:
 		r.h.logf("patch-run: lock file: %v", err)
 		return r.refuse(ReasonHelperStart)
 	}
-	defer lock.Close()
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return r.refuse(ReasonAnotherApply)
-	}
+	defer release()
 
 	// The window is a start constraint: checked once, against the wall clock.
 	if reason := window.Check(h.Now().Unix(), r.args.WindowStart, r.args.WindowEnd, r.args.MinRemainingS); reason != "" {
@@ -291,7 +345,7 @@ func (r *run) execute() int {
 	}
 
 	r.w.progress(patchjournal.PhaseSimulating, 0, len(r.args.Items), false)
-	pending, argv, v, err := r.plan(ctx)
+	pl, v, err := r.plan(ctx)
 	r.verdict = v
 	if err != nil {
 		r.h.logf("patch-run: simulation: %v", err)
@@ -304,7 +358,7 @@ func (r *run) execute() int {
 		}
 		return r.refuse(v.Refusal)
 	}
-	if len(pending) == 0 {
+	if len(pl.pending) == 0 {
 		// Every item is already at or above its minimum: nothing to install.
 		return r.verify(0, nil, false)
 	}
@@ -328,7 +382,7 @@ func (r *run) execute() int {
 		}
 	}
 
-	return r.install(ctx, pending, argv)
+	return r.install(ctx, pl)
 }
 
 func maxInt64(a, b int64) int64 {
@@ -338,54 +392,105 @@ func maxInt64(a, b int64) int64 {
 	return b
 }
 
+// installPlan is what the install is bound to: the simulated transaction, line by line.
+type installPlan struct {
+	// pending are the items that have a change.
+	pending []fleetsig.PatchItem
+	// argv is the whole apt-get command line, every package of the simulated transaction named
+	// as name[:arch]=<simulated version>.
+	argv []string
+	// named are the apt-mark names (name, or name:arch for a foreign architecture) of every
+	// package in argv.
+	named []string
+	// lines is the simulated transaction, keyed name|arch, for the check after the install.
+	lines map[string]bool
+}
+
+// installArgs is the command line of the real install up to and including "install --". It is
+// also what the last simulation before the install runs, with -s in front.
+func installArgs() []string {
+	return []string{"-y", "-q", "--only-upgrade", "--no-install-recommends",
+		"-o", "Dpkg::Options::=--force-confold", "-o", "Dpkg::Options::=--force-confdef",
+		"-o", "DPkg::Lock::Timeout=300", "-o", "Acquire::Retries=2",
+		"-o", "APT::Get::Remove=false", "install", "--"}
+}
+
+// aptName is the name apt-mark and apt-get print and accept for a package of the transaction:
+// the plain name for the native and arch-independent packages, name:arch for a foreign one.
+func aptName(name, arch, native string) string {
+	if arch == "" || arch == native || arch == "all" {
+		return name
+	}
+	return name + ":" + arch
+}
+
 // plan simulates twice: first with the signed names and pins to learn the candidates, then
 // with the exact versions found, which is the transaction apt will be asked for. The second
-// verdict is the one that counts (and is the one the install argv is built from).
-func (r *run) plan(ctx context.Context) (pending []fleetsig.PatchItem, argv []string, v *Verdict, err error) {
+// verdict is the one that counts, and the install command line is built from ALL its Inst
+// lines (items and dependencies), so apt can resolve nothing else.
+func (r *run) plan(ctx context.Context) (pl *installPlan, v *Verdict, err error) {
 	in := Input{Items: r.args.Items, Origin: r.args.Origin, Exclude: r.args.Exclude, AllowDeps: r.args.AllowDeps, Applying: true}
 	sctx, cancel := context.WithTimeout(ctx, simulateTimeout)
 	defer cancel()
 	v, err = r.drv.Evaluate(sctx, in)
 	if err != nil || !v.OK() {
-		return nil, nil, v, err
+		return nil, v, err
 	}
 	exact := map[string]string{}
+	havePending := false
 	for i, it := range r.args.Items {
 		if v.Items[i].Pending {
 			exact[itemKey(it)] = v.Items[i].Candidate
-			pending = append(pending, it)
+			havePending = true
 		}
 	}
-	if len(pending) == 0 {
-		return nil, nil, v, nil
+	if !havePending {
+		return &installPlan{}, v, nil
 	}
 	in.Exact = exact
 	v2, err := r.drv.Evaluate(sctx, in)
 	if err != nil || !v2.OK() {
-		return nil, nil, v2, err
+		return nil, v2, err
 	}
 	if v2.TxnHash != v.TxnHash {
 		r.h.logf("patch-run: the transaction changed between the two simulations (%s -> %s); the second one is used", v.TxnHash[:12], v2.TxnHash[:12])
 	}
-	argv = []string{"-y", "-q", "--only-upgrade", "--no-install-recommends",
-		"-o", "Dpkg::Options::=--force-confold", "-o", "Dpkg::Options::=--force-confdef",
-		"-o", "DPkg::Lock::Timeout=300", "-o", "Acquire::Retries=2", "install", "--"}
-	pending = nil
+	pl = &installPlan{argv: installArgs(), lines: map[string]bool{}}
 	for i, it := range r.args.Items {
 		if v2.Items[i].Pending {
-			argv = append(argv, spec(it, v2.Items[i].Candidate))
-			pending = append(pending, it)
+			pl.pending = append(pl.pending, it)
 		}
 	}
-	if len(pending) == 0 {
-		return nil, nil, v2, nil
+	if len(pl.pending) == 0 {
+		return &installPlan{}, v2, nil
 	}
-	return pending, argv, v2, nil
+	native := r.drv.nativeArch(ctx)
+	for _, l := range v2.Lines {
+		pl.argv = append(pl.argv, aptName(l.Name, l.Arch, native)+"="+l.New)
+		pl.named = append(pl.named, aptName(l.Name, l.Arch, native))
+		pl.lines[l.Name+"|"+l.Arch] = true
+	}
+	return pl, v2, nil
 }
 
 func (r *run) appendOutput(s string) { _, _ = r.tail.Write([]byte(s)) }
 
-func (r *run) install(ctx context.Context, pending []fleetsig.PatchItem, argv []string) int {
+// policyGuard is the temporary policy-rc.d of one run. remove is idempotent: the install path
+// calls it as soon as apt is done, and a defer is the safety net for a panic.
+type policyGuard struct {
+	h      *Helper
+	cid    string
+	active bool
+}
+
+func (g *policyGuard) remove() {
+	if g.active {
+		g.active = false
+		_, _ = patchjournal.RemovePolicyRC(g.h.PolicyRCPath, g.cid)
+	}
+}
+
+func (r *run) install(ctx context.Context, pl *installPlan) int {
 	h := r.h
 	total := len(r.verdict.Lines)
 
@@ -396,7 +501,35 @@ func (r *run) install(ctx context.Context, pending []fleetsig.PatchItem, argv []
 		out = io.MultiWriter(r.tail, lf)
 	}
 
-	// Restart policy.
+	// 1. Everything that can still refuse, with nothing changed on the host.
+	before, err := r.drv.snapshot(ctx)
+	if err != nil {
+		r.appendOutput("installed packages could not be read: " + truncate(err.Error(), 300) + "\n")
+		return r.refuse(ReasonSimulationFailed)
+	}
+	// The transaction apt would run now must be the one that was approved. A repository that
+	// moved since the simulation (apt-get update by cron, unattended-upgrades, a scan) shows up
+	// here, a few seconds before the install and not minutes ago.
+	if reason, detail := r.recheckTransaction(ctx, pl); reason != "" {
+		r.appendOutput(detail + "\n")
+		return r.refuse(reason)
+	}
+	// `apt-get install name=version` marks the package manually installed. Remember which of
+	// the named ones were automatic so they can be put back.
+	auto := r.autoMarked(ctx, pl.named)
+	// The window is a start constraint, checked again right before the install: the update and
+	// the simulations can take minutes.
+	if reason := window.Check(h.Now().Unix(), r.args.WindowStart, r.args.WindowEnd, r.args.MinRemainingS); reason != "" {
+		r.appendOutput("the signed window no longer allows the install\n")
+		return r.refuse(reason)
+	}
+	if sg := r.stopSignal(); sg != "" {
+		r.appendOutput("stop requested (" + sg + ") before the install began; nothing was installed\n")
+		return r.refuse(ReasonStopped)
+	}
+
+	// 2. Restart policy.
+	guard := &policyGuard{h: h, cid: r.cid}
 	r.svcEffective = r.args.ServiceRestarts
 	if r.args.ServiceRestarts == fleetsig.ServiceRestartsDefer {
 		if err := patchjournal.WritePolicyRC(h.PolicyRCPath, r.cid); err != nil {
@@ -404,56 +537,32 @@ func (r *run) install(ctx context.Context, pending []fleetsig.PatchItem, argv []
 			r.h.logf("patch-run: not deferring service restarts: %v", err)
 			fmt.Fprintf(out, "[sencai] service restarts are as the host configured them: %v\n", err)
 		} else {
-			defer func() { _, _ = patchjournal.RemovePolicyRC(h.PolicyRCPath, r.cid) }()
+			guard.active = true
+			defer guard.remove()
 		}
 	}
-
-	// `apt-get install name=version` marks the package manually installed. Remember which
-	// of ours were automatic so they can be put back (a library that was pulled in by
-	// another package must stay removable by `apt autoremove`).
-	auto := r.autoMarked(ctx, pending)
 
 	r.w.progress(patchjournal.PhaseInstalling, 0, total, false)
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		tick := h.ProgressTick
-		if tick <= 0 {
-			tick = defaultProgress
-		}
-		t := time.NewTicker(tick)
-		defer t.Stop()
-		lastDone := -1
-		for {
-			select {
-			case <-stop:
-				return
-			case <-t.C:
-				done := r.tail.Setups()
-				over := h.Now().Sub(r.started) > time.Duration(r.args.MaxRunS)*time.Second
-				if over {
-					r.overran = true
-				}
-				if done != lastDone || over {
-					r.w.progress(patchjournal.PhaseInstalling, done, total, over)
-					lastDone = done
-				}
-			}
-		}
-	}()
+	go r.progressLoop(stop, &wg, total)
 
-	code, err := h.Install(argv, Env(), out)
+	code, err := h.Install(pl.argv, Env(), out)
 	close(stop)
 	wg.Wait()
 	if h.Now().Sub(r.started) > time.Duration(r.args.MaxRunS)*time.Second {
 		r.overran = true
 	}
+	// apt is done: the deferral ends here, before the verification, the audit and the final.
+	guard.remove()
 	if err != nil {
 		r.h.logf("patch-run: install could not run: %v", err)
 		fmt.Fprintf(out, "[sencai] apt-get could not be run: %v\n", err)
 		code = -1
+	}
+	if sg := r.stopSignal(); sg != "" {
+		fmt.Fprintf(out, "[sencai] %s was received during the install; the transaction was finished, not interrupted\n", sg)
 	}
 	if len(auto) > 0 {
 		args := append([]string{"auto", "--"}, auto...)
@@ -461,12 +570,102 @@ func (r *run) install(ctx context.Context, pending []fleetsig.PatchItem, argv []
 			fmt.Fprintf(out, "[sencai] could not restore the automatic-install mark of %s\n", strings.Join(auto, " "))
 		}
 	}
-	return r.verify(code, pending, true)
+	r.checkNothingElseChanged(ctx, pl, before)
+	return r.verify(code, pl.pending, true)
 }
 
-// autoMarked returns the names of pending items that apt currently marks as automatically
-// installed.
-func (r *run) autoMarked(ctx context.Context, pending []fleetsig.PatchItem) []string {
+// progressLoop writes the install progress (and, past max_run_s, the overrun marker): at once
+// when the overrun is first seen and then at most every overrunEvery.
+func (r *run) progressLoop(stop chan struct{}, wg *sync.WaitGroup, total int) {
+	defer wg.Done()
+	h := r.h
+	tick := h.ProgressTick
+	if tick <= 0 {
+		tick = defaultProgress
+	}
+	t := time.NewTicker(tick)
+	defer t.Stop()
+	lastDone := -1
+	var overWrittenAt time.Time
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			done := r.tail.Setups()
+			now := h.Now()
+			over := now.Sub(r.started) > time.Duration(r.args.MaxRunS)*time.Second
+			if over {
+				r.overran = true
+				if overWrittenAt.IsZero() || now.Sub(overWrittenAt) >= overrunEvery {
+					r.w.progress(patchjournal.PhaseInstalling, done, total, true)
+					overWrittenAt, lastDone = now, done
+				}
+				continue
+			}
+			if done != lastDone {
+				r.w.progress(patchjournal.PhaseInstalling, done, total, false)
+				lastDone = done
+			}
+		}
+	}
+}
+
+// recheckTransaction simulates the exact install command once more (-s in front of it) and
+// compares the transaction with the approved one. A reason is returned when it differs or
+// cannot be simulated.
+func (r *run) recheckTransaction(ctx context.Context, pl *installPlan) (reason, detail string) {
+	sctx, cancel := context.WithTimeout(ctx, simulateTimeout)
+	defer cancel()
+	o, err := r.h.Run.Run(sctx, Cmd{Name: "apt-get", Args: append([]string{"-s"}, pl.argv...)})
+	if err != nil {
+		return ReasonTransactionChanged, "the last simulation before the install could not be run: " + truncate(err.Error(), 300)
+	}
+	sim := ParseSimulation(o.Stdout + "\n" + o.Stderr)
+	if o.ExitCode != 0 || sim.Unparsed > 0 || len(sim.Remv) > 0 || len(sim.RemoveListed) > 0 {
+		return ReasonTransactionChanged, "the last simulation before the install no longer succeeds: " + firstError(sim, o)
+	}
+	if h := computeHash(sim.Inst); h != r.verdict.TxnHash {
+		return ReasonTransactionChanged, fmt.Sprintf("the transaction changed after it was approved (%s, now %s)", r.verdict.TxnHash[:12], h[:12])
+	}
+	return "", ""
+}
+
+// checkNothingElseChanged compares the installed set before and after: a package outside the
+// simulated transaction that is new, gone or at another version is recorded for the final.
+func (r *run) checkNothingElseChanged(ctx context.Context, pl *installPlan, before map[string]string) {
+	after, err := r.drv.snapshot(ctx)
+	if err != nil {
+		r.appendOutput("[sencai] the installed packages could not be read after the install, so changes outside the transaction were not checked: " + truncate(err.Error(), 200) + "\n")
+		return
+	}
+	var odd []string
+	seen := map[string]bool{}
+	for k, v := range after {
+		if !pl.lines[k] && before[k] != v {
+			odd = append(odd, k)
+		}
+		seen[k] = true
+	}
+	for k := range before {
+		if !seen[k] && !pl.lines[k] {
+			odd = append(odd, k)
+		}
+	}
+	if len(odd) == 0 {
+		return
+	}
+	sort.Strings(odd)
+	r.exceeded = odd
+	if len(odd) > 20 {
+		odd = odd[:20]
+	}
+	r.appendOutput("[sencai] packages outside the simulated transaction changed: " + strings.Join(odd, " ") + "\n")
+}
+
+// autoMarked returns those of the named packages (apt-mark spelling) that apt currently marks
+// as automatically installed.
+func (r *run) autoMarked(ctx context.Context, named []string) []string {
 	o, err := r.h.Run.Run(ctx, Cmd{Name: "apt-mark", Args: []string{"showauto"}})
 	if err != nil || o.ExitCode != 0 {
 		return nil
@@ -477,10 +676,10 @@ func (r *run) autoMarked(ctx context.Context, pending []fleetsig.PatchItem) []st
 	}
 	var names []string
 	seen := map[string]bool{}
-	for _, it := range pending {
-		if auto[it.Name] && !seen[it.Name] {
-			seen[it.Name] = true
-			names = append(names, it.Name)
+	for _, n := range named {
+		if auto[n] && !seen[n] {
+			seen[n] = true
+			names = append(names, n)
 		}
 	}
 	sort.Strings(names)
@@ -612,6 +811,8 @@ func (r *run) verify(code int, pending []fleetsig.PatchItem, ran bool) int {
 	switch {
 	case audit != "":
 		res.Status, res.Reason = patchjournal.StatusFailed, ReasonDpkgInconsistent
+	case len(r.exceeded) > 0:
+		res.Status, res.Reason = patchjournal.StatusFailed, ReasonTransactionExceeded
 	case code != 0 && !changedAny && strings.Contains(r.outputText(), "Could not get lock"):
 		// apt gave up waiting for the dpkg lock before it did anything.
 		res.Status, res.Reason = patchjournal.StatusRefused, ReasonLockTimeout
