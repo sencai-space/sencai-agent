@@ -1,5 +1,6 @@
-// Package patch implements scanning for available OS updates and installing them.
-// The 'patch_management:apply' capability must be in cfg.Capabilities, otherwise the installation is refused.
+// Package patch scans for available OS updates. It installs nothing: the blanket
+// `apt-get upgrade` that used to live here, and the hour-and-weekday window matcher that
+// guarded it, were retired with apply v2 (internal/patchv2, internal/window; fix-design 8.9).
 package patch
 
 import (
@@ -7,7 +8,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"log"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -138,27 +138,4 @@ func scanZypper(ctx context.Context) ([]PackageInfo, string) {
 		}
 	}
 	return pkgs, ""
-}
-
-// Apply installs all available updates. Requires capability check before calling.
-// Returns (applied count, error string).
-func Apply(ctx context.Context, pkgMgr string) (int, string) {
-	var cmd *exec.Cmd
-	switch pkgMgr {
-	case "apt":
-		cmd = exec.CommandContext(ctx, "apt-get", "upgrade", "-y", "--quiet")
-	case "dnf":
-		cmd = exec.CommandContext(ctx, "dnf", "upgrade", "-y", "--quiet")
-	case "zypper":
-		cmd = exec.CommandContext(ctx, "zypper", "--non-interactive", "update")
-	default:
-		return 0, fmt.Sprintf("unknown package manager: %s", pkgMgr)
-	}
-
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return 0, fmt.Sprintf("patch apply: %v\n%s", err, string(out))
-	}
-	log.Printf("patch: apply completed\n%s", string(out))
-	return 1, "" // count is approximate; detailed parsing not needed for v1
 }
