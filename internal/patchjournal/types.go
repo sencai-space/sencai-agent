@@ -133,6 +133,10 @@ type ApplyResult struct {
 	PkgMgr              string               `json:"pkg_mgr"`
 	AppliedCount        int                  `json:"applied_count"`
 	ServiceRestarts     string               `json:"service_restarts"`
+	// ServiceRestartsEffective is what the helper could actually do: "defer" (our policy-rc.d
+	// was in place), "allow", or "as_configured" (the host already had a policy-rc.d of its
+	// own, which was left alone). An addition of this implementation.
+	ServiceRestartsEffective string `json:"service_restarts_effective,omitempty"`
 	Helper              string               `json:"helper"`
 	Items               []ApplyItem          `json:"items"`
 	DepsChanged         []DepChange          `json:"deps_changed"`
