@@ -424,3 +424,30 @@ func TestPreviewRefusesATransactionTooBigToApprove(t *testing.T) {
 		t.Fatalf("%s %s deps=%d", res.Status, res.Reason, len(res.Deps))
 	}
 }
+
+// A held DEPENDENCY, with no "held packages will be changed" block in apt's output and the
+// item itself free, refuses on its own: only the closing check of decide() catches it.
+func TestEvaluateRefusesAHeldDependencyThatAptPrintsNoBlockFor(t *testing.T) {
+	sim := "Inst apt [3.0.3] (3.0.4 Debian-Security:13/stable-security [amd64])\n" +
+		"Inst libapt-pkg7.0 [3.0.3] (3.0.4 Debian-Security:13/stable-security [amd64])\n"
+	f := debianHost(t, sim, 0, "libapt-pkg7.0")
+	v := eval(t, f, Input{Items: []fleetsig.PatchItem{itm("apt", "3.0.4")}, Origin: fleetsig.OriginAny, AllowDeps: []string{"libapt-pkg7.0"}, Applying: true})
+	if v.Items[0].Status != ItemOK {
+		t.Fatalf("the item itself is free: %+v", v.Items[0])
+	}
+	if v.Refusal != ReasonHeld || len(v.Held) != 1 || v.Held[0] != "libapt-pkg7.0" {
+		t.Fatalf("a held dependency must refuse: %+v", v)
+	}
+}
+
+// The "will be REMOVED" block alone, with no Remv line (apt prints it when it then refuses the
+// removal), still counts as a removal.
+func TestEvaluateCountsARemovedBlockWithoutRemvLines(t *testing.T) {
+	sim := "The following packages will be REMOVED:\n  nginx\n" +
+		"Inst apt [3.0.3] (3.0.4 Debian-Security:13/stable-security [amd64])\n"
+	f := debianHost(t, sim, 0)
+	v := eval(t, f, Input{Items: []fleetsig.PatchItem{itm("apt", "3.0.4")}, Origin: fleetsig.OriginAny})
+	if v.Removals != 1 || v.Refusal != ReasonWouldRemove {
+		t.Fatalf("%+v", v)
+	}
+}
