@@ -13,6 +13,9 @@ func TestCheck(t *testing.T) {
 	}{
 		{"monitor", true},
 		{"patch_management:apply", true},
+		{"patch_management:gate", true},
+		{"patch_management:preview", false},
+		{"patch_management", false},
 		{"exec:arbitrary", false},
 		{"fs:write", false},
 		{"MONITOR", true}, // case-insensitive

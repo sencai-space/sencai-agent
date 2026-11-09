@@ -34,6 +34,11 @@ var AllowedCommands = map[string]bool{
 	// Patch management (requires explicit capability grant).
 	"patch_management:scan":  true,
 	"patch_management:apply": true,
+	// patch_management:gate (VM-A02) runs the checks of a post-fix gate (signed kind
+	// gate_check): scripts that already exist under the root-owned
+	// /etc/sencai-agent/scripts/ and allow-listed read-only probes. Not exec-equivalent,
+	// because Sencai cannot create the scripts.
+	"patch_management:gate": true,
 
 	// Inventory (read-only).
 	"inventory:scan": true,
