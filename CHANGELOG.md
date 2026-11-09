@@ -21,7 +21,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ### Accepted debt of the VM-207b review (items 3 to 8, no change made)
 
-- The remaining review notes 3 to 8 on `fleet-trust` were judged acceptable and are deliberately not addressed in this change; the review report that lists them is the record. (Items 1 and 2 are the two entries above.)
+- The remaining review notes 3 to 8 on `fleet-trust` were judged acceptable and are deliberately not addressed in the two follow-ups. (Items 1 and 2 are the two entries above and below.) The review report is not stored in the repository; the list below is its wording as the reviewer reported it on 2026-11-05 against commit `74b1828` (verdict PASS, no blocking finding), written down here on 2026-11-09 so the debt does not live only in a chat transcript. It was **not re-measured** against the current code.
+  3. `build --carry-keys-from` accepts a partial, unsigned or older file. The tool does not know which epoch is applied, so only `verify --after` and the advice to keep every update protect against dropping a previously added key (`add_keys` replaces the whole added set).
+  4. Mutants nobody tests: the match of `primary_kid` with `body().Kid` (the agent refuses it anyway), the call of the preflight in `build`, the check that `--primary-root` is a trusted root in `build`, and the private/public key guard in `parsePublicKeyPEM`.
+  5. `sign` does not verify the signatures already present in the file: a co-signer can add a signature to a frame whose primary signature is invalid. The message "Wrote the finished frame ... with 1 signature(s)" can then mislead for a frame the agent will refuse, which is why `RELEASE.md` section 7 makes `verify` mandatory.
+  6. `sign` without `--out` overwrites `--in` and replaces a symlink with a regular file.
+  7. A key read from standard input: only the read buffer is zeroed, the parsed key stays on the heap until garbage collection (negligible).
+  8. `verify` without `--roots` uses the roots compiled into the tool's version. An operator who builds the tool from a different commit than the one the fleet runs gets different results; the tool README says so.
+- Not verifiable by the reviewer: delivery to a live agent through backend and gateway, real offline media, a hardware token, re-sending the trust frame at another epoch (only the send order was checked), `govulncheck` and a real `release.yml` run.
 
 ### Fixed (2026-11-05 - VM-207b review follow-up 1: `fleet-trust sign` never signs unconfirmed)
 
