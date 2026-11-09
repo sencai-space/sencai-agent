@@ -171,7 +171,8 @@ func TestSecurityOrigin(t *testing.T) {
 		{[]string{"Debian:13.7/stable"}, false},
 		{[]string{"test:trixie-security"}, true}, // flat test repository: no version part
 		{[]string{"X:1/security"}, true},
-		{[]string{"X:1/updates"}, false}, // the design text lists "updates" but a plain updates archive is not security
+		{[]string{"X:1/updates"}, true},                 // an archive named exactly "updates" (fix-design 8.4)
+		{[]string{"Ubuntu:24.04/noble-updates"}, false}, // a suffix match is not accepted
 		{[]string{"X:1/notsecurity"}, false},
 		{nil, false},
 	}
