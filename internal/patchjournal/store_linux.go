@@ -457,10 +457,17 @@ func (d *Dir) OpenLock() (*os.File, error) {
 		err = fmt.Errorf("%w: %s is not a regular file", ErrUnsafe, LockName)
 	case st.Uid != d.owner:
 		err = fmt.Errorf("%w: %s is owned by uid %d, expected %d", ErrUnsafe, LockName, st.Uid, d.owner)
-	case st.Mode&0o7777 != 0o600:
-		err = fmt.Errorf("%w: %s has mode %04o, expected 0600", ErrUnsafe, LockName, st.Mode&0o7777)
 	case st.Nlink != 1:
 		err = fmt.Errorf("%w: %s is hard-linked", ErrUnsafe, LockName)
+	case st.Mode&0o7777 != 0o600:
+		// Ours (the directory is root only, so nobody else could have made it) and only the mode
+		// is off, e.g. created under an unusual umask: put it right instead of refusing for ever.
+		// The file holds nothing, so there is nothing to protect by refusing.
+		if cerr := unix.Fchmod(fd, 0o600); cerr != nil {
+			err = fmt.Errorf("%w: %s has mode %04o and cannot be corrected: %v", ErrUnsafe, LockName, st.Mode&0o7777, cerr)
+		} else {
+			d.logf("patchjournal: %s had mode %04o, set to 0600", LockName, st.Mode&0o7777)
+		}
 	}
 	if err != nil {
 		_ = f.Close()

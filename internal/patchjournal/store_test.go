@@ -280,13 +280,28 @@ func TestLockFileLivesInTheSafeDirectoryAndIsChecked(t *testing.T) {
 	}
 	// wrong mode, a hard link, a symbolic link: refused, never used
 	lock := filepath.Join(d.Path(), LockName)
+	// our file with a wrong mode (an unusual umask) is put right, not refused for ever
 	if err := os.Chmod(lock, 0o666); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.OpenLock(); !errors.Is(err, ErrUnsafe) {
+	if f, err := d.OpenLock(); err != nil {
 		t.Fatalf("mode: %v", err)
+	} else {
+		f.Close()
 	}
-	_ = os.Chmod(lock, 0o600)
+	if st, _ := os.Stat(lock); st.Mode().Perm() != 0o600 {
+		t.Fatalf("mode after OpenLock: %o", st.Mode().Perm())
+	}
+	// ...but a file of somebody else stays an error
+	if os.Geteuid() == 0 {
+		if err := os.Chown(lock, 1000, 1000); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.OpenLock(); !errors.Is(err, ErrUnsafe) {
+			t.Fatalf("owner: %v", err)
+		}
+		_ = os.Chown(lock, 0, 0)
+	}
 	if err := os.Link(lock, filepath.Join(d.Path(), "other")); err != nil {
 		t.Fatal(err)
 	}
