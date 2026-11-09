@@ -228,7 +228,6 @@ func newPatchEnvCaps(t *testing.T, scans bool, caps ...string) *patchEnv {
 	c.patch.starter = &patchjournal.Starter{Exe: "/x/sencai-agent", SystemdDir: sysdir,
 		LookPath: func(n string) (string, error) { return "/usr/bin/" + n, nil }, RunSystemd: e.helper.run}
 	c.patch.probe = patchjournal.Probe{Systemctl: e.helper.systemctl}
-	c.patch.lockPath = filepath.Join(t.TempDir(), "lock")
 	c.patch.policyPath = filepath.Join(t.TempDir(), "policy-rc.d")
 	c.patch.logDir = t.TempDir()
 	c.patch.interval = 20 * time.Millisecond
@@ -374,7 +373,7 @@ func TestPatchPreviewRefusals(t *testing.T) {
 
 	// a running apply holds the lock: the preview must not refresh lists under it
 	e = newPatchEnv(t, false)
-	release := holdLock(t, e.p.client.patchLockPath())
+	release := holdLock(t, e.p.client.patchDir())
 	e.p.pushFrame(t, e.a.frame(t, "patch_preview", "pv-z", previewArgs, nil))
 	if m := e.p.next(t, "patch_preview_result"); m["reason"] != "another_apply_running" {
 		t.Fatalf("%v", m)
@@ -717,13 +716,15 @@ func TestAckedResultIsForgottenAfterTwentyFourHours(t *testing.T) {
 	dir := e.p.client.patchDir()
 	_ = dir.Ensure()
 	old := time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339)
+	// The ack is written BEFORE the journal: the reporter lists journals, and a journal it sees
+	// without its ack would be sent, which rewrites the ack file under the test.
+	_ = dir.WriteAck(cidApply, patchjournal.Ack{AckedSeq: 3, LastSentSeq: 3, AckedAt: old})
 	_ = dir.WriteJournal(&patchjournal.Journal{V: 1, CID: cidApply, Kind: "apply", CreatedAt: old, UpdatedAt: old, Helper: patchjournal.Helper{Mode: "none"}, ResultSeq: 3, Final: true,
 		Result: &patchjournal.ApplyResult{Status: "succeeded"}})
-	_ = dir.WriteAck(cidApply, patchjournal.Ack{AckedSeq: 3, LastSentSeq: 3, AckedAt: old})
 	fresh := time.Now().UTC().Format(time.RFC3339)
+	_ = dir.WriteAck(cidApply2, patchjournal.Ack{AckedSeq: 3, LastSentSeq: 3, AckedAt: fresh})
 	_ = dir.WriteJournal(&patchjournal.Journal{V: 1, CID: cidApply2, Kind: "apply", CreatedAt: fresh, UpdatedAt: fresh, Helper: patchjournal.Helper{Mode: "none"}, ResultSeq: 3, Final: true,
 		Result: &patchjournal.ApplyResult{Status: "succeeded"}})
-	_ = dir.WriteAck(cidApply2, patchjournal.Ack{AckedSeq: 3, LastSentSeq: 3, AckedAt: fresh})
 	e.p.client.kickPatchReporter()
 	waitUntil(t, func() bool { _, err := dir.ReadJournal(cidApply); return err != nil }, "the old acknowledged journal to go")
 	if _, err := dir.ReadJournal(cidApply2); err != nil {
@@ -904,17 +905,61 @@ func TestRootContextIsTheProcessContextNotAConnectionOne(t *testing.T) {
 	}
 }
 
-// holdLock takes the shared apply lock the way a running helper does and returns its release.
-func holdLock(t *testing.T, path string) func() {
+// holdLock takes the apply lock of the patch directory the way a running helper does and
+// returns its release.
+func holdLock(t *testing.T, dir *patchjournal.Dir) func() {
 	t.Helper()
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	release, err := dir.TryLock()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := flockNB(f); err != nil {
-		t.Fatal(err)
-	}
-	return func() { _ = f.Close() }
+	return release
 }
 
 func flockNB(f *os.File) error { return unixFlock(int(f.Fd())) }
+
+// A directory listing is sorted by command id, which is random: the reporter used to look at
+// the first 20 journals of it only, so 25 delivered journals could keep a new apply from ever
+// being reported, and its work counter (a self-update waits for it) was never released.
+func TestANewApplyIsReportedBehindManyDeliveredJournals(t *testing.T) {
+	e := newPatchEnv(t, false)
+	dir := e.p.client.patchDir()
+	if err := dir.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	for i := 0; i < 25; i++ {
+		cid := fmt.Sprintf("%030d", i+1) // sorts before cidApply
+		_ = dir.WriteAck(cid, patchjournal.Ack{AckedSeq: 3, LastSentSeq: 3, AckedAt: now})
+		_ = dir.WriteJournal(&patchjournal.Journal{V: 1, CID: cid, Kind: "apply", CreatedAt: now, UpdatedAt: now, Helper: patchjournal.Helper{Mode: "none"}, ResultSeq: 3, Final: true,
+			Result: &patchjournal.ApplyResult{Status: "succeeded"}})
+	}
+	e.p.pushFrame(t, e.a.frame(t, "patch_apply", cidApply, applyArgs(), nil))
+	waitFrame(t, e.p.frames, "patch_apply_progress", func(m map[string]any) bool { return m["cid"] == cidApply })
+	<-e.helper.started
+	if !e.p.client.busy() {
+		t.Fatal("a running apply keeps the work counter")
+	}
+	e.helper.release()
+	fin := waitFrame(t, e.p.frames, "patch_apply_result", func(m map[string]any) bool { return isFinal(m) && m["cid"] == cidApply })
+	if fin["status"] != "succeeded" {
+		t.Fatalf("%v", fin)
+	}
+	waitUntil(t, func() bool { return !e.p.client.busy() }, "busy() after the final behind 25 delivered journals")
+}
+
+// Delivered and expired journals are pruned however many there are.
+func TestExpiredJournalsAreRetiredBeyondTheReportLimit(t *testing.T) {
+	e := newPatchEnv(t, false)
+	dir := e.p.client.patchDir()
+	_ = dir.Ensure()
+	old := time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339)
+	for i := 0; i < 30; i++ {
+		cid := fmt.Sprintf("%030d", i+1)
+		_ = dir.WriteAck(cid, patchjournal.Ack{AckedSeq: 3, LastSentSeq: 3, AckedAt: old})
+		_ = dir.WriteJournal(&patchjournal.Journal{V: 1, CID: cid, Kind: "apply", CreatedAt: old, UpdatedAt: old, Helper: patchjournal.Helper{Mode: "none"}, ResultSeq: 3, Final: true,
+			Result: &patchjournal.ApplyResult{Status: "succeeded"}})
+	}
+	e.p.client.kickPatchReporter()
+	waitUntil(t, func() bool { cids, _ := dir.List(); return len(cids) == 0 }, "all 30 expired journals to be pruned")
+}

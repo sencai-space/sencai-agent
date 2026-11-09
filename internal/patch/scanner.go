@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -58,11 +59,36 @@ func Scan(ctx context.Context) ScanResult {
 	return res
 }
 
+// UpdateLock, when set, is taken (without waiting) around the `apt-get update` of a scan. It is
+// the lock of an apply and of a preview, so the package lists are never refreshed under a
+// running apply: that would change the transaction between the helper's simulation and its
+// install. acquired false means somebody holds it; the scan then skips the refresh and reads
+// the lists as they are. An error means the lock could not be used at all; the refresh then
+// runs without it (a scan must not stop because of that).
+var UpdateLock func() (release func(), acquired bool, err error)
+
 func scanApt(ctx context.Context) ([]PackageInfo, string) {
-	// apt-get update first (quiet)
-	updateCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	_ = exec.CommandContext(updateCtx, "apt-get", "update", "-qq").Run()
+	// apt-get update first (quiet), serialised with an apply
+	refresh := true
+	release := func() {}
+	if UpdateLock != nil {
+		rel, acquired, err := UpdateLock()
+		switch {
+		case err != nil:
+			log.Printf("patch scan: patch lock unavailable (%v); refreshing the package lists without it", err)
+		case !acquired:
+			log.Printf("patch scan: an apply or a preview holds the patch lock; the package lists are not refreshed this time")
+			refresh = false
+		default:
+			release = rel
+		}
+	}
+	if refresh {
+		updateCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		_ = exec.CommandContext(updateCtx, "apt-get", "update", "-qq").Run()
+		cancel()
+	}
+	release()
 
 	// apt list --upgradable
 	out, err := exec.CommandContext(ctx, "apt", "list", "--upgradable", "--quiet=2").Output()

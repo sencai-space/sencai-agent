@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -126,7 +127,12 @@ func (c *Client) patchDeadAfter() time.Duration {
 	return deadAfterDefault
 }
 
-// patchTick reports every journal once.
+// patchTick looks at every journal once. It first prunes what is delivered or expired and
+// releases the work counter of every final, whatever the number of journals; then it reports at
+// most maxJournals of what still needs reporting, in this order: journals that are not final
+// first, then finals the gateway has not acknowledged, each newest first. The order is what
+// keeps a new apply from waiting behind old journals (a directory listing is sorted by random
+// command id, so "the first 20" would be arbitrary).
 func (c *Client) patchTick(ctx context.Context) {
 	dir := c.patchDir()
 	cids, err := dir.List()
@@ -144,12 +150,77 @@ func (c *Client) patchTick(ctx context.Context) {
 		default:
 		}
 	}
-	for i, cid := range cids {
+	type cand struct {
+		cid     string
+		pending int // 0 = not final, 1 = final not acknowledged
+		updated time.Time
+	}
+	var cands []cand
+	now := time.Now()
+	for _, cid := range cids {
+		if ctx.Err() != nil {
+			return
+		}
+		j, err := dir.ReadJournal(cid)
+		if err != nil {
+			continue
+		}
+		c.patch.mu.Lock()
+		ack, aerr := dir.ReadAck(cid)
+		c.patch.mu.Unlock()
+		if aerr != nil {
+			log.Printf("ws: patch: cid=%s: ack file: %v", trimLog(cid), aerr)
+			continue
+		}
+		if j.Final {
+			c.releaseTrack(cid)
+			if c.retireJournal(cid, j, ack, now) {
+				continue
+			}
+			if ack.AckedSeq >= j.ResultSeq {
+				continue // delivered: nothing to report, kept for the log until retired
+			}
+		}
+		k := cand{cid: cid, updated: parseTime(j.UpdatedAt)}
+		if j.Final {
+			k.pending = 1
+		}
+		cands = append(cands, k)
+	}
+	sort.SliceStable(cands, func(a, b int) bool {
+		if cands[a].pending != cands[b].pending {
+			return cands[a].pending < cands[b].pending
+		}
+		return cands[a].updated.After(cands[b].updated)
+	})
+	for i, k := range cands {
 		if i >= maxJournals || ctx.Err() != nil {
 			break
 		}
-		c.reportOne(ctx, cid, resendAll)
+		c.reportOne(ctx, k.cid, resendAll)
 	}
+}
+
+// retireJournal removes a final journal that was delivered more than ackedRetention ago, or that
+// nobody acknowledged for unackedKeep. It reports whether the journal is gone.
+func (c *Client) retireJournal(cid string, j *patchjournal.Journal, ack patchjournal.Ack, now time.Time) bool {
+	dir := c.patchDir()
+	if ack.AckedSeq >= j.ResultSeq {
+		// delivered: kept 24 h for the log, then forgotten
+		if at := parseTime(ack.AckedAt); !at.IsZero() && now.Sub(at) > ackedRetention {
+			_ = dir.Remove(cid)
+			c.forgetTrack(cid)
+			return true
+		}
+		return false
+	}
+	if upd := parseTime(j.UpdatedAt); !upd.IsZero() && now.Sub(upd) > unackedKeep {
+		log.Printf("ws: patch: cid=%s: final result never acknowledged in %s, forgetting it", trimLog(cid), unackedKeep)
+		_ = dir.Remove(cid)
+		c.forgetTrack(cid)
+		return true
+	}
+	return false
 }
 
 func (c *Client) trackOf(cid string) *patchTrack {
@@ -208,18 +279,7 @@ func (c *Client) reportOne(ctx context.Context, cid string, resendAll bool) {
 		}
 	} else {
 		c.releaseTrack(cid)
-		if ack.AckedSeq >= j.ResultSeq {
-			// delivered: kept 24 h for the log, then forgotten
-			if at := parseTime(ack.AckedAt); !at.IsZero() && now.Sub(at) > ackedRetention {
-				_ = dir.Remove(cid)
-				c.forgetTrack(cid)
-			}
-			return
-		}
-		if upd := parseTime(j.UpdatedAt); !upd.IsZero() && now.Sub(upd) > unackedKeep {
-			log.Printf("ws: patch: cid=%s: final result never acknowledged in %s, forgetting it", trimLog(cid), unackedKeep)
-			_ = dir.Remove(cid)
-			c.forgetTrack(cid)
+		if c.retireJournal(cid, j, ack, now) || ack.AckedSeq >= j.ResultSeq {
 			return
 		}
 	}
@@ -283,6 +343,7 @@ func (c *Client) forgetTrack(cid string) {
 // normaliseResult makes sure no array of the wire message is null.
 func normaliseResult(r *patchjournal.ApplyResult) *patchjournal.ApplyResult {
 	out := *r
+	out.Helper = wireHelperMode(out.Helper) // journals written before this fix may say "none"
 	if out.Items == nil {
 		out.Items = []patchjournal.ApplyItem{}
 	}
@@ -384,7 +445,7 @@ func (c *Client) checkLiveness(ctx context.Context, j *patchjournal.Journal, tr 
 			live = patchjournal.Dead
 		}
 	}
-	if j.Helper.Mode == "none" {
+	if j.Helper.Mode == helperModeNone {
 		return false
 	}
 	if live != patchjournal.Dead {
@@ -438,7 +499,7 @@ func (c *Client) synthesiseInterrupted(ctx context.Context, cid string) {
 	restart := det.Detect(ctx)
 
 	res := &patchjournal.ApplyResult{
-		Status: patchjournal.StatusInterrupted, Reason: "helper_exited", PkgMgr: fleetsig.PkgMgrApt, Helper: j.Helper.Mode,
+		Status: patchjournal.StatusInterrupted, Reason: "helper_exited", PkgMgr: fleetsig.PkgMgrApt, Helper: wireHelperMode(j.Helper.Mode),
 		StartedAt: j.CreatedAt, FinishedAt: time.Now().UTC().Format(time.RFC3339), Items: []patchjournal.ApplyItem{},
 		DepsChanged: []patchjournal.DepChange{}, DpkgAudit: audit, Restart: restart,
 	}

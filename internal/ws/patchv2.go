@@ -3,14 +3,12 @@ package ws
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/sencai/sencai-agent/internal/config"
 	"github.com/sencai/sencai-agent/internal/fleetsig"
@@ -51,7 +49,6 @@ const (
 	reasonAnotherApply        = "another_apply_running"
 
 	previewInterval = 10 * time.Minute
-	defaultLockPath = "/var/lock/sencai-patch.lock"
 )
 
 // fixRefusalMsg is the final message of a refused patch_apply, gate_check or legacy command
@@ -91,7 +88,6 @@ type patchState struct {
 	probe          patchjournal.Probe
 	haveApt        func() bool
 	detector       *restartneeded.Detector
-	lockPath       string
 	policyPath     string
 	logDir         string
 	interval       time.Duration
@@ -145,13 +141,6 @@ func (c *Client) patchStarter() patchjournal.Starter {
 		s.ConfigPath = p
 	}
 	return s
-}
-
-func (c *Client) patchLockPath() string {
-	if c.patch.lockPath != "" {
-		return c.patch.lockPath
-	}
-	return defaultLockPath
 }
 
 func (c *Client) aptPresent() bool {
@@ -262,22 +251,22 @@ func (c *Client) runPatchPreview(ctx context.Context, cid string, a fleetsig.Pat
 	c.patch.lastPreview = time.Now()
 	c.patch.mu.Unlock()
 
-	// A preview refreshes the package lists; it must not do that under a running apply.
-	lock, err := os.OpenFile(c.patchLockPath(), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	// A preview refreshes the package lists; it must not do that under a running apply. The
+	// lock is the one in the patch directory (root only), the helper's.
+	release, err := c.patchDir().TryLock()
 	if err != nil {
-		log.Printf("ws: patch_preview: lock file: %v", err)
+		if errors.Is(err, patchjournal.ErrLockBusy) {
+			// Refused because of an apply, not because of a preview: do not use up the allowance.
+			c.patch.mu.Lock()
+			c.patch.lastPreview = time.Time{}
+			c.patch.mu.Unlock()
+		} else {
+			log.Printf("ws: patch_preview: lock file: %v", err)
+		}
 		c.refusePreview(cid, reasonAnotherApply)
 		return
 	}
-	defer lock.Close()
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		// Refused because of an apply, not because of a preview: do not use up the allowance.
-		c.patch.mu.Lock()
-		c.patch.lastPreview = time.Time{}
-		c.patch.mu.Unlock()
-		c.refusePreview(cid, reasonAnotherApply)
-		return
-	}
+	defer release()
 	c.sendPreview(cid, c.patchDriver().Preview(ctx, a, time.Now))
 }
 
@@ -367,7 +356,7 @@ func (c *Client) startPatchApply(cmd *fleetsig.Command, a fleetsig.PatchApplyArg
 	c.trackApply(cid, release, time.Now().Add(time.Duration(a.MaxRunS)*time.Second+10*time.Minute))
 	c.kickPatchReporter() // the receipt goes out now
 	// 7/8. the helper
-	h, err := starter.Start(patchjournal.Request{CID: cid, SpecPath: filepath.Join(dir.Path(), cid+".spec.json")})
+	h, err := starter.Start(patchjournal.Request{CID: cid, SpecPath: filepath.Join(dir.Path(), cid+".spec.json"), StopTimeoutS: patchjournal.StopTimeoutFor(a.MaxRunS)})
 	c.patch.mu.Lock()
 	if t := c.patch.tracks[cid]; t != nil {
 		t.starting = false
@@ -398,7 +387,7 @@ func (c *Client) refuseApply(cid string, a fleetsig.PatchApplyArgs, reason strin
 		if _, err := c.patchDir().ReadJournal(cid); err != nil {
 			now := time.Now().UTC().Format(time.RFC3339)
 			j := &patchjournal.Journal{V: 1, CID: cid, Kind: "apply", CreatedAt: now, UpdatedAt: now,
-				Helper: patchjournal.Helper{Mode: "none"}, ResultSeq: 1, Progress: patchjournal.Progress{Phase: patchjournal.PhaseAccepted}}
+				Helper: patchjournal.Helper{Mode: helperModeNone}, ResultSeq: 1, Progress: patchjournal.Progress{Phase: patchjournal.PhaseAccepted}}
 			if c.patchDir().WriteJournal(j) == nil {
 				c.finishJournal(cid, a, patchjournal.StatusRefused, reason)
 				return
@@ -427,7 +416,7 @@ func (c *Client) finishJournal(cid string, a fleetsig.PatchApplyArgs, status, re
 	j.Result = &patchjournal.ApplyResult{
 		Status: status, Reason: reason, StartedAt: now, FinishedAt: now,
 		Window: patchjournal.WindowBounds{Start: a.WindowStart, End: a.WindowEnd}, PkgMgr: fleetsig.PkgMgrApt,
-		ServiceRestarts: a.ServiceRestarts, Helper: j.Helper.Mode, Items: items, DepsChanged: []patchjournal.DepChange{},
+		ServiceRestarts: a.ServiceRestarts, Helper: wireHelperMode(j.Helper.Mode), Items: items, DepsChanged: []patchjournal.DepChange{},
 		Restart: restartneeded.Result{RebootRequiredPackages: []string{}, Units: []restartneeded.Unit{}, Unreadable: []string{"not_checked"}},
 	}
 	if err := dir.WriteJournal(j); err != nil {
@@ -435,6 +424,20 @@ func (c *Client) finishJournal(cid string, a fleetsig.PatchApplyArgs, status, re
 		return
 	}
 	c.kickPatchReporter()
+}
+
+// helperModeNone marks, inside the journal only, a journal that never had a helper (a refusal
+// of the agent main process). It is not a value of the wire vocabulary: the backend accepts
+// helper "", "systemd" or "setsid" and answers 400 to anything else, so the final would never be
+// acknowledged and would be resent for seven days.
+const helperModeNone = "none"
+
+// wireHelperMode is the helper member of a result on the wire.
+func wireHelperMode(mode string) string {
+	if mode == patchjournal.ModeSystemd || mode == patchjournal.ModeSetsid {
+		return mode
+	}
+	return ""
 }
 
 func (c *Client) trackApply(cid string, release func(), deadline time.Time) {

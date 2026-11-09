@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/inventory"
 	"github.com/sencai/sencai-agent/internal/logshipper"
 	"github.com/sencai/sencai-agent/internal/patch"
+	"github.com/sencai/sencai-agent/internal/patchjournal"
 	"github.com/sencai/sencai-agent/internal/scanrun"
 	"github.com/sencai/sencai-agent/internal/ws"
 )
@@ -76,6 +78,20 @@ func runStart(cmd *cobra.Command, args []string) error {
 	patchReports := scanrun.NewReporter("patches", clock)
 	inventoryReports := scanrun.NewReporter("inventory", clock)
 	cisReports := scanrun.NewReporter("cis", clock)
+
+	// A patch scan refreshes the package lists; not under a running apply or preview. The lock
+	// is the one in the patch directory (root only), the helper's.
+	scanLockDir := patchjournal.NewDir(filepath.Join(filepath.Dir(configPath), patchjournal.DirName), uint32(os.Geteuid()), nil)
+	patch.UpdateLock = func() (func(), bool, error) {
+		rel, err := scanLockDir.TryLock()
+		switch {
+		case err == nil:
+			return rel, true, nil
+		case errors.Is(err, patchjournal.ErrLockBusy):
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
 
 	// Patch scan.
 	patchRunner := scanrun.New(ctx, "patches", func(ctx context.Context) {
