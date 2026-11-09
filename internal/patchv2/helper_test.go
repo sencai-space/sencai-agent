@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -39,6 +40,8 @@ type miniApt struct {
 	updateOK  bool
 	aptSimOut func(args []string) (Out, bool) // optional override
 	onAudit   func()
+	status    map[string]string // dpkg status per package, default "install ok installed"
+	arch      map[string]string // architecture per package, default amd64
 }
 
 type repoPkg struct{ ver, origin string }
@@ -90,7 +93,14 @@ func (m *miniApt) Run(_ context.Context, c Cmd) (Out, error) {
 		}
 		for _, n := range names {
 			if v, ok := m.installed[n]; ok {
-				b.WriteString(n + "\tamd64\tinstall ok installed\t" + v + "\n")
+				st, ar := "install ok installed", "amd64"
+				if x, ok := m.status[n]; ok {
+					st = x
+				}
+				if x, ok := m.arch[n]; ok {
+					ar = x
+				}
+				b.WriteString(n + "\t" + ar + "\t" + st + "\t" + v + "\n")
 			}
 		}
 		return Out{Stdout: b.String()}, nil
@@ -1019,6 +1029,122 @@ func TestSanitizeOriginFitsWhatTheBackendStores(t *testing.T) {
 		}
 	}
 	if got := SanitizeOrigin(strings.Repeat("a", 400)); len(got) != 255 {
+		t.Fatalf("len %d", len(got))
+	}
+}
+
+// A package that was triggers-pending before the install and is installed after it (apt runs
+// `dpkg --configure --pending`) is the same package at the same version, not a change.
+func TestHelperIsNotFooledByAPackageWhoseTriggersWerePending(t *testing.T) {
+	f := newHFixture(t)
+	f.apt.status = map[string]string{"curl": "install ok triggers-pending"}
+	f.h.Install = func(argv []string, env []string, out io.Writer) (int, error) {
+		code, err := f.apt.install(argv, out)
+		f.apt.mu.Lock()
+		delete(f.apt.status, "curl") // apt ran the pending triggers
+		f.apt.mu.Unlock()
+		return code, err
+	}
+	_, j := f.runHelper()
+	if j.Result.Status != patchjournal.StatusSucceeded || j.Result.Reason != "" {
+		t.Fatalf("a clean apply was reported as %s/%s: %q", j.Result.Status, j.Result.Reason, j.Result.OutputExcerpt)
+	}
+}
+
+// An upgrade that changes the architecture of a package of the transaction (amd64 to all) is
+// part of the transaction.
+func TestHelperAllowsAnArchitectureChangeOfATransactionPackage(t *testing.T) {
+	f := newHFixture(t)
+	f.h.Install = func(argv []string, env []string, out io.Writer) (int, error) {
+		code, err := f.apt.install(argv, out)
+		f.apt.mu.Lock()
+		f.apt.arch = map[string]string{"libssl3t64": "all"}
+		f.apt.mu.Unlock()
+		return code, err
+	}
+	_, j := f.runHelper()
+	if j.Result.Status != patchjournal.StatusSucceeded {
+		t.Fatalf("%+v", j.Result)
+	}
+}
+
+// The patch lock is shared with the scan and the preview: an apply that merely coincides with
+// one waits for it (bounded), and refuses with the accurate reason only after the wait.
+func TestHelperWaitsForThePatchLockBeforeItRefuses(t *testing.T) {
+	// released after 3 polls: the apply goes through
+	f := newHFixture(t)
+	release, err := f.dir.TryLock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	polls := 0
+	f.h.LockWait = 150 * time.Second
+	f.h.Sleep = func(d time.Duration) {
+		polls++
+		f.advance(d)
+		if polls == 3 {
+			release()
+		}
+	}
+	code, j := f.runHelper()
+	if code != 0 || j.Result.Status != patchjournal.StatusSucceeded || polls != 3 {
+		t.Fatalf("polls %d: %d %+v", polls, code, j.Result)
+	}
+
+	// never released: refused another_apply_running, but only after the whole wait
+	f = newHFixture(t)
+	release2, _ := f.dir.TryLock()
+	defer release2()
+	start := f.clock()
+	f.h.LockWait = 150 * time.Second
+	f.h.Sleep = func(d time.Duration) { f.advance(d) }
+	_, j = f.runHelper()
+	if j.Result.Status != patchjournal.StatusRefused || j.Result.Reason != ReasonAnotherApply {
+		t.Fatalf("%+v", j.Result)
+	}
+	if waited := f.clock().Sub(start); waited < 150*time.Second {
+		t.Fatalf("refused after %s, before the wait was over", waited)
+	}
+	if len(f.apt.called("apt-get")) != 0 {
+		t.Fatal("nothing may run without the lock")
+	}
+
+	// the signed window closes while waiting: the window reason, not another_apply_running
+	f = newHFixture(t)
+	release3, _ := f.dir.TryLock()
+	defer release3()
+	f.args.WindowStart, f.args.WindowEnd, f.args.MinRemainingS = f.clock().Unix()-3000, f.clock().Unix()+700, 600
+	f.h.LockWait = 150 * time.Second
+	f.h.Sleep = func(d time.Duration) { f.advance(d * 20) }
+	_, j = f.runHelper()
+	if j.Result.Status != patchjournal.StatusRefused || j.Result.Reason != "window_too_short" {
+		t.Fatalf("%+v", j.Result)
+	}
+
+	// a stop request while waiting
+	f = newHFixture(t)
+	release4, _ := f.dir.TryLock()
+	defer release4()
+	f.h.LockWait = 150 * time.Second
+	f.h.Sleep = func(d time.Duration) {
+		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		time.Sleep(300 * time.Millisecond)
+		f.advance(d)
+	}
+	_, j = f.runHelper()
+	if j.Result.Status != patchjournal.StatusRefused || j.Result.Reason != ReasonStopped {
+		t.Fatalf("%+v", j.Result)
+	}
+}
+
+// The result never carries more than the backend keeps.
+func TestHelperAndPreviewCutListsToTheBackendCaps(t *testing.T) {
+	names := make([]string, 450)
+	for i := range names {
+		names[i] = "pkg" + strconv.Itoa(i)
+	}
+	if got := capNames(names); len(got) != 400 {
 		t.Fatalf("len %d", len(got))
 	}
 }

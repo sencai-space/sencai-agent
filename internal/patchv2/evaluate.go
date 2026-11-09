@@ -73,8 +73,11 @@ func (d *Driver) installed(ctx context.Context, names []string) ([]Installed, er
 	return ParseInstalled(out.Stdout), nil
 }
 
-// snapshot reads every installed package (name|arch -> version). A package that is not fully
-// installed is absent from it.
+// snapshot reads every package dpkg has on the disk, by name and architecture, with its
+// version. Every state in which the files are (partly) there counts as present: a package that
+// is "triggers-pending" before an install and "installed" after it (apt runs the pending
+// triggers) is the same package at the same version, not a change. Only "not-installed" and
+// "config-files" (removed, configuration left) are absent.
 func (d *Driver) snapshot(ctx context.Context) (map[string]string, error) {
 	out, err := d.Run.Run(ctx, Cmd{Name: "dpkg-query", Args: []string{"-W", "-f", "${Package}\t${Architecture}\t${Status}\t${Version}\n"}})
 	if err != nil {
@@ -83,10 +86,20 @@ func (d *Driver) snapshot(ctx context.Context) (map[string]string, error) {
 	if out.ExitCode != 0 {
 		return nil, fmt.Errorf("dpkg-query exited %d", out.ExitCode)
 	}
-	rows := ParseInstalled(out.Stdout)
-	m := make(map[string]string, len(rows))
-	for _, r := range rows {
-		m[r.Name+"|"+r.Arch] = r.Version
+	m := map[string]string{}
+	for _, line := range strings.Split(out.Stdout, "\n") {
+		f := strings.Split(strings.TrimRight(line, "\r"), "\t")
+		if len(f) != 4 {
+			continue
+		}
+		st := strings.Fields(f[2])
+		if len(st) != 3 || st[2] == "not-installed" || st[2] == "config-files" {
+			continue
+		}
+		if !reInstName.MatchString(f[0]) || !reArch.MatchString(f[1]) {
+			continue
+		}
+		m[f[0]+"|"+f[1]] = f[3]
 	}
 	return m, nil
 }

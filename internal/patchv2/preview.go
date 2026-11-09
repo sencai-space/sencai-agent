@@ -80,7 +80,7 @@ func (d *Driver) Preview(ctx context.Context, a fleetsig.PatchPreviewArgs, now f
 		res.Deps = v.Deps
 	}
 	res.Installs, res.Upgrades, res.Removals = v.Installs, v.Upgrades, v.Removals
-	res.Held, res.ExcludedHits = v.Held, v.ExcludedHits
+	res.Held, res.ExcludedHits = capNames(v.Held), capNames(v.ExcludedHits)
 	res.DownloadBytes, res.InstallDeltaBytes, res.EstimatedSeconds = v.DownloadBytes, v.InstallDeltaBytes, v.EstimatedSeconds
 	res.KernelInTransaction, res.TxnHash = v.KernelInTransaction, v.TxnHash
 	if v.OK() {
@@ -89,4 +89,12 @@ func (d *Driver) Preview(ctx context.Context, a fleetsig.PatchPreviewArgs, now f
 		res.Status, res.Reason = StatusRefused, v.Refusal
 	}
 	return res
+}
+
+// capNames cuts a name list to the 400 the backend keeps.
+func capNames(n []string) []string {
+	if len(n) > maxPreviewDeps {
+		return n[:maxPreviewDeps]
+	}
+	return n
 }

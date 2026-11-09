@@ -43,6 +43,10 @@ const (
 	ReasonStopped = "helper_stopped"
 )
 
+// MaxReportedDeps is the most dependency changes a result carries; the backend keeps 400 and
+// counts the rest as dropped, so the agent cuts there itself (the approval allows 400 names).
+const MaxReportedDeps = 400
+
 // Limits and defaults of the helper.
 const (
 	outputTail      = 64 << 10
@@ -52,6 +56,10 @@ const (
 	logRetention    = 14 * 24 * time.Hour
 	dpkgAuditMax    = 4 << 10
 	defaultProgress = 3 * time.Second
+	// DefaultLockWait is how long a real helper waits for the patch lock (a scan's apt-get update
+	// can take up to two minutes); lockPoll is the interval of the attempts.
+	DefaultLockWait = 150 * time.Second
+	lockPoll        = 2 * time.Second
 	// overrunEvery is how often the overrun progress is written again once max_run_s is
 	// exceeded (it is written at once when the overrun is first seen).
 	overrunEvery = 60 * time.Second
@@ -83,6 +91,13 @@ type Helper struct {
 	// must outlive every context. The default execs apt-get in the fixed PATH and environment.
 	Install     func(argv []string, env []string, out io.Writer) (int, error)
 	RequireRoot bool
+	// LockWait is how long the helper waits for the patch lock before it refuses with
+	// another_apply_running. A patch scan or a preview holds the same lock for a while; an apply that
+	// merely coincides with one must not be refused. 0 = do not wait. The wait ends early on a stop
+	// request or when the signed window no longer allows the start.
+	LockWait time.Duration
+	// Sleep waits between lock attempts (default time.Sleep; tests replace it).
+	Sleep func(time.Duration)
 	// ProgressTick is how often progress and the overrun check are written (default 3 s).
 	ProgressTick time.Duration
 	Logf         func(format string, args ...any)
@@ -93,7 +108,7 @@ func NewHelper(dir *patchjournal.Dir) *Helper {
 	return &Helper{
 		Dir: dir, Run: OSRunner{}, PolicyRCPath: patchjournal.PolicyRCPath,
 		LogDir: "/var/log", Now: time.Now, FreeBytes: statfsFree, Detector: restartneeded.NewHost(CompareVersions),
-		Install: runInstall, RequireRoot: true, Logf: log.Printf,
+		Install: runInstall, RequireRoot: true, Logf: log.Printf, LockWait: DefaultLockWait,
 	}
 }
 
@@ -318,13 +333,9 @@ func (r *run) execute() int {
 	defer func() { _ = h.Dir.RemoveSpec(r.cid) }()
 
 	// One apply per host: the lock is held until this process ends.
-	release, err := h.Dir.TryLock()
-	switch {
-	case errors.Is(err, patchjournal.ErrLockBusy):
-		return r.refuse(ReasonAnotherApply)
-	case err != nil:
-		r.h.logf("patch-run: lock file: %v", err)
-		return r.refuse(ReasonHelperStart)
+	release, code, ok := r.acquireLock()
+	if !ok {
+		return code
 	}
 	defer release()
 
@@ -385,6 +396,39 @@ func (r *run) execute() int {
 	return r.install(ctx, pl)
 }
 
+// acquireLock takes the patch lock, waiting up to LockWait for another holder (a scan, a preview)
+// to let go. When it cannot, the final is already written and ok is false with the exit code.
+func (r *run) acquireLock() (release func(), code int, ok bool) {
+	h := r.h
+	begin := h.Now()
+	sleep := h.Sleep
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	for {
+		rel, err := h.Dir.TryLock()
+		switch {
+		case err == nil:
+			return rel, 0, true
+		case !errors.Is(err, patchjournal.ErrLockBusy):
+			r.h.logf("patch-run: lock file: %v", err)
+			return nil, r.refuse(ReasonHelperStart), false
+		}
+		if h.LockWait <= 0 || h.Now().Sub(begin) >= h.LockWait {
+			// still held after the wait: another apply (or a long scan) really is running
+			return nil, r.refuse(ReasonAnotherApply), false
+		}
+		if sg := r.stopSignal(); sg != "" {
+			r.appendOutput("stop requested (" + sg + ") while waiting for the patch lock; nothing was changed\n")
+			return nil, r.refuse(ReasonStopped), false
+		}
+		if reason := window.Check(h.Now().Unix(), r.args.WindowStart, r.args.WindowEnd, r.args.MinRemainingS); reason != "" {
+			return nil, r.refuse(reason), false
+		}
+		sleep(lockPoll)
+	}
+}
+
 func maxInt64(a, b int64) int64 {
 	if a > b {
 		return a
@@ -402,8 +446,9 @@ type installPlan struct {
 	// named are the apt-mark names (name, or name:arch for a foreign architecture) of every
 	// package in argv.
 	named []string
-	// lines is the simulated transaction, keyed name|arch, for the check after the install.
-	lines map[string]bool
+	// names are the package NAMES of the simulated transaction, for the check after the install.
+	// By name and not name|arch: an upgrade can change the architecture (amd64 to all).
+	names map[string]bool
 }
 
 // installArgs is the command line of the real install up to and including "install --". It is
@@ -455,7 +500,7 @@ func (r *run) plan(ctx context.Context) (pl *installPlan, v *Verdict, err error)
 	if v2.TxnHash != v.TxnHash {
 		r.h.logf("patch-run: the transaction changed between the two simulations (%s -> %s); the second one is used", v.TxnHash[:12], v2.TxnHash[:12])
 	}
-	pl = &installPlan{argv: installArgs(), lines: map[string]bool{}}
+	pl = &installPlan{argv: installArgs(), names: map[string]bool{}}
 	for i, it := range r.args.Items {
 		if v2.Items[i].Pending {
 			pl.pending = append(pl.pending, it)
@@ -468,7 +513,7 @@ func (r *run) plan(ctx context.Context) (pl *installPlan, v *Verdict, err error)
 	for _, l := range v2.Lines {
 		pl.argv = append(pl.argv, aptName(l.Name, l.Arch, native)+"="+l.New)
 		pl.named = append(pl.named, aptName(l.Name, l.Arch, native))
-		pl.lines[l.Name+"|"+l.Arch] = true
+		pl.names[l.Name] = true
 	}
 	return pl, v2, nil
 }
@@ -639,16 +684,17 @@ func (r *run) checkNothingElseChanged(ctx context.Context, pl *installPlan, befo
 		r.appendOutput("[sencai] the installed packages could not be read after the install, so changes outside the transaction were not checked: " + truncate(err.Error(), 200) + "\n")
 		return
 	}
+	inTxn := func(key string) bool { return pl.names[key[:strings.IndexByte(key, '|')]] }
 	var odd []string
 	seen := map[string]bool{}
 	for k, v := range after {
-		if !pl.lines[k] && before[k] != v {
+		if !inTxn(k) && before[k] != v {
 			odd = append(odd, k)
 		}
 		seen[k] = true
 	}
 	for k := range before {
-		if !seen[k] && !pl.lines[k] {
+		if !seen[k] && !inTxn(k) {
 			odd = append(odd, k)
 		}
 	}
@@ -796,7 +842,9 @@ func (r *run) verify(code int, pending []fleetsig.PatchItem, ran bool) int {
 			}
 		}
 		if after != "" && after != d.Before {
-			res.DepsChanged = append(res.DepsChanged, patchjournal.DepChange{Name: d.Name, Before: d.Before, After: after, Change: d.Change})
+			if len(res.DepsChanged) < MaxReportedDeps {
+				res.DepsChanged = append(res.DepsChanged, patchjournal.DepChange{Name: d.Name, Before: d.Before, After: after, Change: d.Change})
+			}
 			changedAny = true
 		}
 	}

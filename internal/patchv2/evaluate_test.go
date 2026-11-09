@@ -472,3 +472,30 @@ func TestPreviewOriginFitsTheBackendPattern(t *testing.T) {
 		t.Fatalf("%+v", res.Items[0])
 	}
 }
+
+// A preview of a huge transaction never carries more than the backend keeps (it would drop the
+// rest silently), and still says it is refused.
+func TestPreviewCutsListsToTheBackendCaps(t *testing.T) {
+	var sim strings.Builder
+	sim.WriteString("Inst apt [3.0.3] (3.0.4 Debian-Security:13/stable-security [amd64])\n")
+	var held []string
+	for i := 0; i < 450; i++ {
+		n := "libdep" + strconv.Itoa(i)
+		sim.WriteString("Inst " + n + " [1.0] (1.1 Debian-Security:13/stable-security [amd64])\n")
+		held = append(held, n)
+	}
+	f := debianHost(t, sim.String(), 0, held...)
+	res := (&Driver{Run: f}).Preview(context.Background(), fleetsig.PatchPreviewArgs{PkgMgr: "apt", Items: []fleetsig.PatchItem{itm("apt", "3.0.4")}, Origin: fleetsig.OriginAny, Exclude: []string{}},
+		func() time.Time { return time.Date(2026, 11, 9, 10, 0, 0, 0, time.UTC) })
+	if res.Status != StatusRefused || len(res.Held) != 400 || len(res.Deps) != 400 {
+		t.Fatalf("%s %s held=%d deps=%d", res.Status, res.Reason, len(res.Held), len(res.Deps))
+	}
+	body, _ := json.Marshal(res)
+	var m map[string]any
+	_ = json.Unmarshal(body, &m)
+	m["type"], m["agent_id"], m["cid"], m["result_seq"], m["final"] = "patch_preview_result", "a", "pv-1", 1, true
+	msg, _ := json.Marshal(m)
+	if probs := wirecontract.Validate(msg, wirecontract.Options{}); len(probs) > 0 {
+		t.Fatalf("%s", wirecontract.Describe(probs))
+	}
+}

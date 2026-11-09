@@ -356,6 +356,62 @@ func TestIntegrationAForeignFileInRunLockDoesNotBlockAnApply(t *testing.T) {
 	}
 }
 
+// buildDeb builds a throw-away package in dir.
+func buildDeb(t *testing.T, dir, name string, files map[string]string, triggers string) string {
+	t.Helper()
+	root := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Join(root, "DEBIAN"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctl := "Package: " + name + "\nVersion: 1.0\nArchitecture: all\nMaintainer: Sencai Test <test@sencai.invalid>\nDescription: trigger test package\n"
+	if err := os.WriteFile(filepath.Join(root, "DEBIAN", "control"), []byte(ctl), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if triggers != "" {
+		if err := os.WriteFile(filepath.Join(root, "DEBIAN", "triggers"), []byte(triggers), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, content := range files {
+		_ = os.MkdirAll(filepath.Dir(filepath.Join(root, path)), 0o755)
+		if err := os.WriteFile(filepath.Join(root, path), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deb := filepath.Join(dir, name+".deb")
+	itest.Run(t, "dpkg-deb", "--root-owner-group", "--build", root, deb)
+	return deb
+}
+
+// A package whose triggers were pending before the install (dpkg --no-triggers earlier) is
+// configured by apt during the install: its state changes from triggers-pending to installed
+// while its version stays. That is not a change outside the transaction.
+func TestIntegrationAPendingTriggerIsNotAChangeOutsideTheTransaction(t *testing.T) {
+	itest.Throwaway(t)
+	itest.ResetHost(t)
+	dir := t.TempDir()
+	trig := buildDeb(t, dir, "sencai-test-trig", nil, "interest-noawait /usr/share/sencai-trig-watch\n")
+	file := buildDeb(t, dir, "sencai-test-trigfile", map[string]string{"usr/share/sencai-trig-watch/x": "x\n"}, "")
+	t.Cleanup(func() {
+		_, _ = itest.RunErr("dpkg", "--purge", "--force-all", "sencai-test-trig", "sencai-test-trigfile")
+	})
+	itest.Run(t, "dpkg", "-i", trig)
+	itest.Run(t, "dpkg", "--no-triggers", "-i", file)
+	status := func() string {
+		return strings.TrimSpace(itest.Run(t, "dpkg-query", "-W", "-f", "${Status}", "sencai-test-trig"))
+	}
+	if st := status(); st != "install ok triggers-pending" {
+		t.Fatalf("the scenario did not arise: status %q", st)
+	}
+	r := applyInProcess(t, itApply{items: []fleetsig.PatchItem{it("sencai-test-a", "1.1")}})
+	if r.Status != patchjournal.StatusSucceeded || r.Reason != "" {
+		t.Fatalf("a clean apply was reported as %s/%s: %q", r.Status, r.Reason, r.OutputExcerpt)
+	}
+	if st := status(); st != "install ok installed" {
+		t.Fatalf("apt was expected to run the pending trigger, status %q", st)
+	}
+}
+
 func TestIntegrationHelperRefusalsLeaveTheHostUntouched(t *testing.T) {
 	itest.Throwaway(t)
 	cases := []struct {
@@ -469,6 +525,7 @@ func TestIntegrationASecondApplyIsRefusedWhileOneRuns(t *testing.T) {
 	spec2 := stage(t, second, cid2, itApply{items: []fleetsig.PatchItem{it("sencai-test-a", "1.1")}}.args(), "setsid")
 	h2 := NewHelper(second)
 	h2.LogDir = t.TempDir()
+	h2.LockWait = time.Second // the first apply runs for ~12 s: refused after a short wait
 	if h2.Main(spec2) != 0 {
 		t.Fatal("exit")
 	}
