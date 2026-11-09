@@ -29,10 +29,13 @@ jobs:
       # key twice. The published TEST keys are tolerated here (reported), not in a release.
       - name: Fleet command keys are consistent
         run: bash scripts/check-fleet-keys.sh
+      # A test key from ANY vector file (v1 or patch v2) in the key files must fail --release.
+      - name: Fleet key guard refuses every published test key
+        run: bash scripts/test-check-fleet-keys.sh
       - name: install.sh signature verification (openssl path, real cosign fixture)
         run: bash scripts/test-install-verify.sh
       - name: shellcheck
-        run: shellcheck install.sh scripts/check-pinned-key.sh scripts/check-fleet-keys.sh scripts/test-install-verify.sh
+        run: shellcheck install.sh scripts/check-pinned-key.sh scripts/check-fleet-keys.sh scripts/test-check-fleet-keys.sh scripts/test-install-verify.sh
       # internal/secretdelivery has root-only negative tests (files owned by
       # another uid, symlink and permission refusals) that SKIP for the
       # unprivileged runner user -- so the step above runs them as skips and

@@ -26,7 +26,10 @@ release=false
 roots=internal/fleetsig/fleet-roots.pub
 cmds=internal/fleetsig/command-keys.pub
 cosign=internal/update/cosign.pub
-vectors=internal/fleetsig/testdata/fleet-vectors-v1.json
+# EVERY vector file carries published test keys: v1 (private halves discarded) and the patch v2
+# file (private halves derived from a published seed, so anyone can sign with them). A key from
+# any of them in the fleet key files is a test key.
+vector_files="internal/fleetsig/testdata/fleet-vectors-v1.json internal/fleetsig/testdata/fleet-vectors-patch-v1.json"
 
 bodies() {
   awk '
@@ -65,12 +68,18 @@ while IFS= read -r body; do
   fi
 done <<< "${k}"
 
-# The published test keys (internal/fleetsig/testdata/fleet-vectors-v1.json): list their SPKI bodies.
-test_bodies="$(grep -o '"pub_pem": "[^"]*"' "${vectors}" | sed -e 's/^"pub_pem": "//' -e 's/"$//' |
-  awk '{ gsub(/\\n/, "\n"); print }' | awk '
-    /^-----BEGIN PUBLIC KEY-----/ { b = ""; inkey = 1; next }
-    /^-----END PUBLIC KEY-----/   { if (inkey) print b; inkey = 0; next }
-    inkey { gsub(/[ \t\r]/, ""); b = b $0 }')"
+# The published test keys (every vector file above): list their SPKI bodies.
+test_bodies=""
+for vf in ${vector_files}; do
+  [ -f "${vf}" ] || fail "the vector file ${vf} is missing: the test-key guard cannot run without it"
+  keys_in_file="$(grep -o '"pub_pem": "[^"]*"' "${vf}" | sed -e 's/^"pub_pem": "//' -e 's/"$//' |
+    awk '{ gsub(/\\n/, "\n"); print }' | awk '
+      /^-----BEGIN PUBLIC KEY-----/ { b = ""; inkey = 1; next }
+      /^-----END PUBLIC KEY-----/   { if (inkey) print b; inkey = 0; next }
+      inkey { gsub(/[ \t\r]/, ""); b = b $0 }')"
+  [ -n "${keys_in_file}" ] || fail "${vf} yields no public keys: the test-key guard would be blind"
+  test_bodies="${test_bodies}${keys_in_file}"$'\n'
+done
 found_test=false
 while IFS= read -r body; do
   [ -n "${body}" ] || continue
