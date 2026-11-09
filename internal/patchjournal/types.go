@@ -123,28 +123,28 @@ type DepChange struct {
 // agent_id, cid, result_seq, final) and without post_scan, which the agent main process adds
 // when it sends the message (it alone knows its effective capabilities, fix-design 8.5.5).
 type ApplyResult struct {
-	Status              string               `json:"status"`
-	Reason              string               `json:"reason"`
-	StartedAt           string               `json:"started_at"`
-	FinishedAt          string               `json:"finished_at"`
-	FinishedAfterWindow bool                 `json:"finished_after_window"`
-	OverranMaxRun       bool                 `json:"overran_max_run"`
-	Window              WindowBounds         `json:"window"`
-	PkgMgr              string               `json:"pkg_mgr"`
-	AppliedCount        int                  `json:"applied_count"`
-	ServiceRestarts     string               `json:"service_restarts"`
+	Status              string       `json:"status"`
+	Reason              string       `json:"reason"`
+	StartedAt           string       `json:"started_at"`
+	FinishedAt          string       `json:"finished_at"`
+	FinishedAfterWindow bool         `json:"finished_after_window"`
+	OverranMaxRun       bool         `json:"overran_max_run"`
+	Window              WindowBounds `json:"window"`
+	PkgMgr              string       `json:"pkg_mgr"`
+	AppliedCount        int          `json:"applied_count"`
+	ServiceRestarts     string       `json:"service_restarts"`
 	// ServiceRestartsEffective is what the helper could actually do: "defer" (our policy-rc.d
 	// was in place), "allow", or "as_configured" (the host already had a policy-rc.d of its
 	// own, which was left alone). An addition of this implementation.
-	ServiceRestartsEffective string `json:"service_restarts_effective,omitempty"`
-	Helper              string               `json:"helper"`
-	Items               []ApplyItem          `json:"items"`
-	DepsChanged         []DepChange          `json:"deps_changed"`
-	Restart             restartneeded.Result `json:"restart"`
-	DpkgAudit           string               `json:"dpkg_audit"`
-	OutputExcerpt       string               `json:"output_excerpt"`
-	OutputTruncated     bool                 `json:"output_truncated"`
-	ExitCode            int                  `json:"exit_code"`
+	ServiceRestartsEffective string               `json:"service_restarts_effective,omitempty"`
+	Helper                   string               `json:"helper"`
+	Items                    []ApplyItem          `json:"items"`
+	DepsChanged              []DepChange          `json:"deps_changed"`
+	Restart                  restartneeded.Result `json:"restart"`
+	DpkgAudit                string               `json:"dpkg_audit"`
+	OutputExcerpt            string               `json:"output_excerpt"`
+	OutputTruncated          bool                 `json:"output_truncated"`
+	ExitCode                 int                  `json:"exit_code"`
 }
 
 // Journal is the on-disk record `<cid>.json`.

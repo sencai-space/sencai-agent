@@ -49,7 +49,10 @@ type Request struct {
 // would inherit the read-only sandbox and fail halfway into an install, which is worse than
 // a refusal that changed nothing.
 type Starter struct {
-	Exe        string // the agent binary; "" = this process' executable
+	Exe string // the agent binary; "" = this process' executable
+	// ConfigPath is the agent's config file when it is not the default one; the helper takes
+	// its patch directory from it (and refuses a spec anywhere else).
+	ConfigPath string
 	SystemdDir string // "" = /run/systemd/system
 	LookPath   func(name string) (string, error)
 	// RunSystemd runs systemd-run (name is the resolved path) and returns when the unit has
@@ -115,6 +118,12 @@ func (s Starter) Start(req Request) (Helper, error) {
 	}
 	mode := s.Mode()
 	args := []string{"patch-run", "--spec", req.SpecPath}
+	if s.ConfigPath != "" {
+		if !filepath.IsAbs(s.ConfigPath) {
+			return Helper{}, fmt.Errorf("patchjournal: config path %q is not absolute", s.ConfigPath)
+		}
+		args = append(args, "--config", s.ConfigPath)
+	}
 	started := time.Now().UTC().Format(time.RFC3339)
 	switch mode {
 	case ModeSystemd:

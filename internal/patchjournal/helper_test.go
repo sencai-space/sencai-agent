@@ -115,6 +115,23 @@ func TestAgentExecutableAfterASelfUpdateHasTheDeletedSuffixRemoved(t *testing.T)
 	}
 }
 
+func TestConfigPathIsPassedToTheHelper(t *testing.T) {
+	var gotArgs []string
+	s := Starter{Exe: "/x/agent", ConfigPath: "/srv/a/config.yaml", SystemdDir: filepath.Join(t.TempDir(), "absent"),
+		LookPath: func(string) (string, error) { return "", errors.New("n") },
+		Detach:   func(exe string, args []string) (int, error) { gotArgs = args; return 1, nil }}
+	if _, err := s.Start(Request{CID: cidA, SpecPath: "/srv/a/patch/" + cidA + ".spec.json"}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(gotArgs, []string{"patch-run", "--spec", "/srv/a/patch/" + cidA + ".spec.json", "--config", "/srv/a/config.yaml"}) {
+		t.Fatalf("%q", gotArgs)
+	}
+	s.ConfigPath = "relative.yaml"
+	if _, err := s.Start(Request{CID: cidA, SpecPath: "/srv/a/patch/" + cidA + ".spec.json"}); err == nil {
+		t.Fatal("a relative config path is refused")
+	}
+}
+
 func TestUnitName(t *testing.T) {
 	if got := UnitName(cidA); got != "sencai-patch-01234567" {
 		t.Fatal(got)
