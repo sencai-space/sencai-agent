@@ -8,6 +8,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Changed (2026-11-10 - VM-A07b, round 2)
+
+- **More addresses an `http_agent` check never reaches:** 169.254.0.0/16 and fe80::/10 as a whole, 100.100.100.200, 168.63.129.16, 192.0.0.192, fd00:ec2::254 and the NAT64 ranges 64:ff9b::/96 and 64:ff9b:1::/48 (an embedded 169.254.169.254 included), whatever the policy or the interfaces say.
+- **`gate-policy.yaml` is held to the rules of a script:** every directory above it must be root-only (sticky excepted) and the file may not be a symlink; otherwise it widens nothing.
+- **Gate script authors:** the script is executed through an open file descriptor, so `$0` is `/proc/self/fd/3` (or `/dev/fd/3`), not the script's path. A script must not use `$0` or `dirname "$0"` to find files next to it; use absolute paths under `/etc/sencai-agent/scripts/`.
+
 ### Changed (2026-11-10 - VM-A07b)
 
 - **`http_agent` is narrower.** A port outside 80, 443, 3000, 8000, 8080 and 8443 is refused (`port_not_allowed`) unless the root-owned, not group/world writable `/etc/sencai-agent/gate-policy.yaml` lists it under `http_allow_ports`, so a gate cannot probe the loopback port by port. The cloud metadata addresses (169.254.169.254, 169.254.170.2, fd00:ec2::254) are never a target, not even when the policy lists their range or an interface holds them. A target the agent refuses is checked before the allowance is used (`TestRefusedHTTPAgentChecksDoNotUseUpTheAllowance`).

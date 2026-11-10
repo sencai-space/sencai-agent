@@ -403,7 +403,15 @@ func TestHTTPAgentNeverReachesTheMetadataAddress(t *testing.T) {
 	r.LocalAddrs = func() []netip.Addr {
 		return []netip.Addr{netip.MustParseAddr("169.254.169.254"), netip.MustParseAddr("fd00:ec2::254"), netip.MustParseAddr("169.254.170.2")}
 	}
-	for _, target := range []string{"http://169.254.169.254/latest/meta-data/", "http://[fd00:ec2::254]/latest", "http://169.254.170.2/v2/credentials", "http://[::ffff:169.254.169.254]/"} {
+	if err := os.WriteFile(r.PolicyPath, []byte("http_allow_cidrs:\n  - 169.254.0.0/16\n  - fd00:ec2::/32\n  - 100.64.0.0/10\n  - 168.63.129.0/24\n  - 192.0.0.0/24\n  - 64:ff9b::/96\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.LocalAddrs = func() []netip.Addr {
+		return []netip.Addr{netip.MustParseAddr("100.100.100.200"), netip.MustParseAddr("168.63.129.16"), netip.MustParseAddr("192.0.0.192"), netip.MustParseAddr("64:ff9b::a9fe:a9fe")}
+	}
+	for _, target := range []string{"http://169.254.169.254/latest/meta-data/", "http://[fd00:ec2::254]/latest", "http://169.254.170.2/v2/credentials", "http://[::ffff:169.254.169.254]/",
+		"http://100.100.100.200/latest/meta-data/", "http://168.63.129.16/machine?comp=goalstate", "http://192.0.0.192/latest/", "http://169.254.1.1/", "http://[64:ff9b::a9fe:a9fe]/",
+		"http://[64:ff9b::a64:64c8]/", "http://[64:ff9b:1::a9fe:a9fe]/", "http://[fe80::1]/"} {
 		if res := one(r, Check{ID: "c1", Type: TypeHTTPAgent, Target: target, TimeoutS: 2}); res.Status != StatusError || res.Detail != "address_not_allowed" {
 			t.Errorf("%s: %+v", target, res)
 		}
@@ -511,5 +519,83 @@ func TestAScriptThatIsASymlinkAtOpenTimeIsNotFollowed(t *testing.T) {
 	defer f.Close()
 	if resolved != target {
 		t.Fatalf("resolved %q, want %q", resolved, target)
+	}
+}
+
+// W4: the host policy that widens a gate's reach is held to the rules of a script: a writable directory above it, or a
+// symlink in its place, makes it count for nothing.
+func TestThePolicyFileNeedsARootOnlyDirectoryChainAndNoSymlink(t *testing.T) {
+	r, _ := testRunner(t)
+	target := "http://10.20.30.40/"
+	dir := filepath.Dir(r.PolicyPath)
+	if err := os.WriteFile(r.PolicyPath, []byte("http_allow_cidrs:\n  - 10.20.30.0/24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.Client = func(bool, time.Duration) *http.Client {
+		return &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: http.NoBody, Header: http.Header{}}, nil
+		})}
+	}
+	if res := one(r, Check{ID: "c1", Type: TypeHTTPAgent, Target: target, TimeoutS: 1}); res.Status != StatusOK {
+		t.Fatalf("setup: %+v", res)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if res := one(r, Check{ID: "c1", Type: TypeHTTPAgent, Target: target, TimeoutS: 1}); res.Detail != "address_not_allowed" {
+		t.Fatalf("a policy in a directory anybody may write to widens nothing: %+v", res)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	real := filepath.Join(dir, "real.yaml")
+	if err := os.Rename(r.PolicyPath, real); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, r.PolicyPath); err != nil {
+		t.Fatal(err)
+	}
+	if res := one(r, Check{ID: "c1", Type: TypeHTTPAgent, Target: target, TimeoutS: 1}); res.Detail != "address_not_allowed" {
+		t.Fatalf("a policy that is a symlink widens nothing: %+v", res)
+	}
+}
+
+// W-mutants: O_NOFOLLOW and the SameFile re-check are what close the window between "resolved" and "opened".
+func TestAScriptSwappedForASymlinkAtOpenTimeIsRefused(t *testing.T) {
+	r, dir := testRunner(t)
+	p := writeScript(t, dir, "s.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	outside := writeScript(t, t.TempDir(), "evil.sh", "#!/bin/sh\necho pwned\n", 0o755)
+	r.beforeOpen = func(path string) {
+		_ = os.Remove(path)
+		if err := os.Symlink(outside, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, _, err := r.openScript(p)
+	if err == nil {
+		f.Close()
+		t.Fatal("O_NOFOLLOW must refuse a symlink put in place after the path was resolved")
+	}
+	if err.Error() != "script_missing" {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestAScriptSwappedAfterItWasOpenedIsRefused(t *testing.T) {
+	r, dir := testRunner(t)
+	p := writeScript(t, dir, "s.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	other := writeScript(t, dir, "o.sh", "#!/bin/sh\necho other\n", 0o755)
+	r.afterOpen = func(path string) {
+		if err := os.Rename(other, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, _, err := r.openScript(p)
+	if err == nil {
+		f.Close()
+		t.Fatal("the descriptor is no longer the file the path names: it must be refused")
+	}
+	if err.Error() != "script_changed" {
+		t.Fatalf("%v", err)
 	}
 }

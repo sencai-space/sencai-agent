@@ -96,6 +96,10 @@ type Runner struct {
 	// (docker inspect, systemctl show, kubectl get). nil means no capability is held.
 	HasCap func(string) bool
 
+	// test seams around the open of a script (nil in production): they let a test swap the file at the exact moment the
+	// race would be
+	beforeOpen, afterOpen func(path string)
+
 	mu   sync.Mutex
 	hits map[string][]time.Time
 }
@@ -390,9 +394,15 @@ func (r *Runner) openScript(target string) (*os.File, string, error) {
 	if err := r.checkDirChain(filepath.Dir(resolved)); err != nil {
 		return nil, "", err
 	}
+	if r.beforeOpen != nil {
+		r.beforeOpen(resolved)
+	}
 	f, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, "", errors.New("script_missing")
+	}
+	if r.afterOpen != nil {
+		r.afterOpen(resolved)
 	}
 	fi, err := f.Stat()
 	fail := func(code string) (*os.File, string, error) {
@@ -544,9 +554,31 @@ func (r *Runner) allowedCIDRs() []netip.Prefix {
 // gate-policy.yaml, so a gate cannot be used to probe the loopback port by port.
 var standardPorts = map[int]bool{80: true, 443: true, 3000: true, 8000: true, 8080: true, 8443: true}
 
-// neverTargets are addresses an http_agent check does not reach whatever the policy says (cloud metadata services).
+// neverTargets and neverPrefixes are addresses an http_agent check does not reach whatever the policy says: the cloud
+// metadata and wire servers (AWS/GCP/Azure/Alibaba/Oracle/OpenStack-style link-local ones), every link-local address
+// and the NAT64 ranges (64:ff9b::/96 and 64:ff9b:1::/48 embed an IPv4 address, so 64:ff9b::a9fe:a9fe is 169.254.169.254).
 var neverTargets = []netip.Addr{
 	netip.MustParseAddr("169.254.169.254"), netip.MustParseAddr("169.254.170.2"), netip.MustParseAddr("fd00:ec2::254"),
+	netip.MustParseAddr("100.100.100.200"), netip.MustParseAddr("168.63.129.16"), netip.MustParseAddr("192.0.0.192"),
+}
+
+var neverPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("169.254.0.0/16"), netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("64:ff9b::/96"), netip.MustParsePrefix("64:ff9b:1::/48"),
+}
+
+func neverTarget(a netip.Addr) bool {
+	for _, n := range neverTargets {
+		if a == n {
+			return true
+		}
+	}
+	for _, p := range neverPrefixes {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
 }
 
 // httpTarget validates the target of an http_agent check without any I/O towards it and returns the parsed URL and
@@ -562,10 +594,8 @@ func (r *Runner) httpTarget(c Check) (*url.URL, netip.Addr, string) {
 		return nil, netip.Addr{}, "host_must_be_an_ip_address"
 	}
 	addr = addr.Unmap()
-	for _, n := range neverTargets {
-		if addr == n {
-			return nil, addr, "address_not_allowed"
-		}
+	if neverTarget(addr) {
+		return nil, addr, "address_not_allowed"
 	}
 	if !r.addrAllowed(addr) {
 		return nil, addr, "address_not_allowed"
@@ -594,7 +624,12 @@ func (r *Runner) policy() (policyFile, bool) {
 	if path == "" {
 		path = DefaultPolicyPath
 	}
-	fi, err := os.Stat(path)
+	// the policy widens what a gate may reach, so it is held to the rules of a script: the whole directory chain is
+	// root-only, the file itself is not a symlink, is owned by root and is not writable by others
+	if r.checkDirChain(filepath.Dir(path)) != nil {
+		return policyFile{}, false
+	}
+	fi, err := os.Lstat(path)
 	if err != nil || !fi.Mode().IsRegular() || !r.ownerOK(fi) || fi.Mode().Perm()&0o022 != 0 {
 		return policyFile{}, false
 	}
