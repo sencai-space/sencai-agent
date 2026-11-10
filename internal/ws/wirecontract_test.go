@@ -138,7 +138,8 @@ func TestWireContractOfThePreviewAndTheStubs(t *testing.T) {
 		t.Fatalf("%v", m)
 	}
 	e.p.pushFrame(t, e.a.frame(t, "gate_check", "gc-1", gateArgs, nil))
-	if m := contractFrames(t, e, "gate_check_result"); m["status"] != "refused" {
+	// the gate handler is real since VM-A07: a unit check on a test host without systemd cannot pass, and says so per check
+	if m := contractFrames(t, e, "gate_check_result"); m["status"] != "failed" || m["final"] != true {
 		t.Fatalf("%v", m)
 	}
 	// the legacy frame

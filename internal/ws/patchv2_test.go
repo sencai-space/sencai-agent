@@ -837,15 +837,7 @@ func TestStalePolicyRCIsRemovedAtStartButNotUnderALiveHelper(t *testing.T) {
 
 // ---- capabilities and shape -------------------------------------------------------------------
 
-func TestGateStubStillRefuses(t *testing.T) {
-	a := newAuthority(t)
-	p := newPatchPair(t, a, "patch_management:gate")
-	p.pushFrame(t, a.frame(t, "gate_check", "gc-1", gateArgs, nil))
-	m := p.next(t, "gate_check_result")
-	if m["cid"] != "gc-1" || m["final"] != true || m["status"] != "refused" || m["reason"] != "not_implemented" || m["phase"] != "post" {
-		t.Fatalf("%v", m)
-	}
-}
+// (the VM-A02 stub test of gate_check is gone: gatecheck_handler_test.go tests the real handler)
 
 func TestPatchV2KindsNeedTheLocalCapabilityToo(t *testing.T) {
 	a := newAuthority(t)
