@@ -8,6 +8,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Changed (2026-11-10 - VM-A07 review round)
+
+- **A `probe` gate check needs the local `probe` capability** (as a scheduled probe does): `patch_management:gate` alone can no longer run `docker inspect`, `systemctl show` or `kubectl get` through a gate. `patch_management:gate` is therefore NOT a read-only capability: it runs customer scripts as root from `/etc/sencai-agent/scripts/`, treat granting it like granting the scripts' content. A probe without the capability answers `probe_capability_missing`.
+- **A check that times out is killed with its whole process group** (Setpgid), a command that exits 0 but leaves a child holding the output pipe keeps its exit code, and a check refused by a path, name or capability rule no longer uses up the 60-per-hour allowance of its type.
+
 ### Added (2026-11-10 - VM-A07: gate_check on the agent)
 
 - **`gate_check` runs for real** (`internal/gatecheck`, `internal/ws/gatecheck_handler.go`; before it was the VM-A02 stub that answered `not_implemented`). The checks of a signed command run in order inside `total_timeout_s` on the agent process context (a reconnect cancels nothing, an update waits for the run through `workStart`); a failed check does not stop the later ones; one final `gate_check_result` is sent (dropped when the connection is down: the backend re-sends a lost call under a new cid). The local capability `patch_management:gate` is still checked, the signature does not replace it.

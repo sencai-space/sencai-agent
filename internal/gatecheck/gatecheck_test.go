@@ -19,6 +19,7 @@ func testRunner(t *testing.T) (*Runner, string) {
 	r.ScriptDir = dir
 	r.PolicyPath = filepath.Join(t.TempDir(), "gate-policy.yaml")
 	r.OwnerOK = func(os.FileInfo) bool { return true }
+	r.HasCap = func(string) bool { return true }
 	r.LocalAddrs = func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("10.1.2.3")} }
 	return r, dir
 }
@@ -299,5 +300,37 @@ func TestAFailedCheckDoesNotStopTheNextOne(t *testing.T) {
 	})
 	if rs[0].Status != StatusFailed || rs[1].Status != StatusOK || Passed(rs) {
 		t.Fatalf("%+v", rs)
+	}
+}
+
+func TestProbeNeedsTheLocalProbeCapability(t *testing.T) {
+	r, _ := testRunner(t)
+	r.HasCap = func(c string) bool { return c != "probe" }
+	res := one(r, Check{ID: "c1", Type: TypeProbe, Target: "systemctl", Args: []string{"is-active", "ssh"}, TimeoutS: 5})
+	if res.Status != StatusError || res.Detail != "probe_capability_missing" {
+		t.Fatalf("%+v", res)
+	}
+}
+
+func TestRefusedChecksDoNotUseUpTheAllowance(t *testing.T) {
+	r, _ := testRunner(t)
+	for i := 0; i < RatePerHour+5; i++ {
+		if res := one(r, Check{ID: "c1", Type: TypeScript, Target: "/etc/passwd", TimeoutS: 5}); res.Detail != "script_path_not_allowed" {
+			t.Fatalf("call %d: %+v", i, res)
+		}
+	}
+}
+
+func TestTimeoutKillsTheWholeProcessGroup(t *testing.T) {
+	r, dir := testRunner(t)
+	marker := filepath.Join(t.TempDir(), "child-survived")
+	p := writeScript(t, dir, "fork.sh", "#!/bin/sh\n(sleep 2; touch "+marker+") &\nsleep 30\n", 0o755)
+	res := one(r, Check{ID: "c1", Type: TypeScript, Target: p, TimeoutS: 1})
+	if res.Status != StatusTimeout {
+		t.Fatalf("%+v", res)
+	}
+	time.Sleep(3 * time.Second)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("a child of the script outlived the timeout")
 	}
 }

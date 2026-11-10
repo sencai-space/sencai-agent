@@ -23,7 +23,10 @@ func gateRunnerOf(c *Client) *gatecheck.Runner {
 	if r, ok := gateRunners.Load(c); ok {
 		return r.(*gatecheck.Runner)
 	}
-	r, _ := gateRunners.LoadOrStore(c, gatecheck.New())
+	nr := gatecheck.New()
+	// the local capability set is read on every check, so a revoked grant stops the next probe
+	nr.HasCap = func(name string) bool { return hasCapability(c.effectiveCaps(), name) }
+	r, _ := gateRunners.LoadOrStore(c, nr)
 	return r.(*gatecheck.Runner)
 }
 

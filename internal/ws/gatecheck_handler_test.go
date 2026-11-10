@@ -24,6 +24,7 @@ func TestGateCheckRunsTheChecksAndReportsOneFinalResult(t *testing.T) {
 	r := gatecheck.New()
 	r.ScriptDir = dir
 	r.OwnerOK = func(os.FileInfo) bool { return true }
+	r.HasCap = func(string) bool { return true }
 	gateRunners.Store(p.client, r)
 	t.Cleanup(func() { gateRunners.Delete(p.client) })
 	args := `{"phase":"post","total_timeout_s":60,"checks":[` +

@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -90,6 +91,10 @@ type Runner struct {
 	// Client returns the HTTP client of an http_agent check (tests replace it).
 	Client func(skipVerify bool, timeout time.Duration) *http.Client
 	Now    func() time.Time
+	// HasCap says whether the agent holds a LOCAL capability (the handler wires the effective set). A probe gate check
+	// needs "probe", exactly as a scheduled probe does: patch_management:gate alone must not read what a probe can
+	// (docker inspect, systemctl show, kubectl get). nil means no capability is held.
+	HasCap func(string) bool
 
 	mu   sync.Mutex
 	hits map[string][]time.Time
@@ -144,6 +149,12 @@ func (r *Runner) Run(ctx context.Context, phase, cid string, total time.Duration
 			out = append(out, res)
 			continue
 		}
+		if d := r.precheck(c); d != "" {
+			// refused by a rule that needs no execution: it must not use up the allowance of the type
+			res.Status, res.Detail = StatusError, d
+			out = append(out, res)
+			continue
+		}
 		if !r.allow(c.Type) {
 			res.Status, res.Detail = StatusError, "rate_limited"
 			out = append(out, res)
@@ -176,6 +187,29 @@ func (r *Runner) Run(ctx context.Context, phase, cid string, total time.Duration
 		out = append(out, res)
 	}
 	return out
+}
+
+// precheck returns the refusal code of a check that cannot run at all (bad path, name or address), or "".
+func (r *Runner) precheck(c Check) string {
+	switch c.Type {
+	case TypeScript:
+		if _, err := r.safeScript(c.Target); err != nil {
+			return err.Error()
+		}
+	case TypeServiceActive:
+		if !reUnit.MatchString(c.Target) {
+			return "unit_name_not_allowed"
+		}
+	case TypeDockerPS:
+		if !reContainer.MatchString(c.Target) {
+			return "container_name_not_allowed"
+		}
+	case TypeProbe:
+		if r.HasCap == nil || !r.HasCap("probe") {
+			return "probe_capability_missing"
+		}
+	}
+	return ""
 }
 
 // Passed says whether every result is ok.
@@ -239,6 +273,9 @@ type cmdResult struct {
 func run(ctx context.Context, name string, args, env []string) cmdResult {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = env
+	// own process group: on timeout the whole group is killed, not just the shell a script started
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 2 * time.Second
 	w := &cappedBuf{}
 	cmd.Stdout, cmd.Stderr = w, w
@@ -249,6 +286,9 @@ func run(ctx context.Context, name string, args, env []string) cmdResult {
 	}
 	var ee *exec.ExitError
 	switch {
+	case errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 0:
+		// the command exited 0 but a background child kept the output pipe open: the exit code is the answer
+		return res
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		res.TimedOut, res.Exit = true, -1
 	case errors.As(err, &ee):
@@ -341,6 +381,9 @@ func (r *Runner) ownerOK(fi os.FileInfo) bool {
 var safeEnv = []string{"PATH=" + safePath, "LC_ALL=C"}
 
 func (r *Runner) probe(ctx context.Context, c Check) Result {
+	if r.HasCap == nil || !r.HasCap("probe") {
+		return Result{Status: StatusError, Detail: "probe_capability_missing"}
+	}
 	def := probe.ProbeDefinition{ID: "gate-" + c.ID, Binary: c.Target, Args: c.Args}
 	if err := probe.ValidateDefinition(def); err != nil {
 		return Result{Status: StatusError, Detail: "probe_not_allowed"}
