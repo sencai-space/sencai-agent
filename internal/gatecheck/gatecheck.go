@@ -208,6 +208,10 @@ func (r *Runner) precheck(c Check) string {
 		if r.HasCap == nil || !r.HasCap("probe") {
 			return "probe_capability_missing"
 		}
+	case TypeHTTPAgent:
+		if _, _, d := r.httpTarget(c); d != "" {
+			return d
+		}
 	}
 	return ""
 }
@@ -269,9 +273,18 @@ type cmdResult struct {
 	StartErr error
 }
 
-// run starts name directly (never through a shell) with the given environment.
-func run(ctx context.Context, name string, args, env []string) cmdResult {
-	cmd := exec.CommandContext(ctx, name, args...)
+// run starts name directly (never through a shell) with the given environment. When exe is not nil it is the OPEN file
+// that is executed (through /proc/self/fd/3 of the child, the way fexecve does it) and name is only what the program
+// sees as its own name: the file that was checked is the file that runs, whatever happens to the path meanwhile.
+func run(ctx context.Context, exe *os.File, name string, args, env []string) cmdResult {
+	var cmd *exec.Cmd
+	if exe != nil && procFDUsable() {
+		cmd = exec.CommandContext(ctx, "/proc/self/fd/3", args...)
+		cmd.Args[0] = name
+		cmd.ExtraFiles = []*os.File{exe}
+	} else {
+		cmd = exec.CommandContext(ctx, name, args...)
+	}
 	cmd.Env = env
 	// own process group: on timeout the whole group is killed, not just the shell a script started
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -299,6 +312,12 @@ func run(ctx context.Context, name string, args, env []string) cmdResult {
 	return res
 }
 
+// procFDUsable says whether /proc/self/fd can be used to execute an open file (the agent's systemd sandbox keeps /proc).
+func procFDUsable() bool {
+	fi, err := os.Stat("/proc/self/fd")
+	return err == nil && fi.IsDir()
+}
+
 func intp(n int) *int { return &n }
 
 func outcome(c cmdResult, ok bool, okDetail string) Result {
@@ -316,12 +335,13 @@ func outcome(c cmdResult, ok bool, okDetail string) Result {
 // ---- script -----------------------------------------------------------------------------------------------------
 
 func (r *Runner) script(ctx context.Context, c Check, phase, cid string) Result {
-	path, err := r.safeScript(c.Target)
+	f, path, err := r.openScript(c.Target)
 	if err != nil {
 		return Result{Status: StatusError, Detail: err.Error()}
 	}
+	defer f.Close()
 	env := []string{"PATH=" + safePath, "SENCAI_GATE_PHASE=" + phase, "SENCAI_GATE_CID=" + cid}
-	res := run(ctx, path, nil, env)
+	res := run(ctx, f, path, nil, env)
 	detail := strings.TrimSpace(res.Out)
 	if detail == "" {
 		detail = "exit " + strconv.Itoa(res.Exit)
@@ -329,44 +349,99 @@ func (r *Runner) script(ctx context.Context, c Check, phase, cid string) Result 
 	return outcome(res, res.Exit == 0, detail)
 }
 
-// safeScript resolves target and returns the path to execute, or an error naming the rule that was broken.
+// safeScript says whether target may be run as a gate script (the same checks as openScript, nothing is executed).
 func (r *Runner) safeScript(target string) (string, error) {
+	f, resolved, err := r.openScript(target)
+	if err != nil {
+		return "", err
+	}
+	_ = f.Close()
+	return resolved, nil
+}
+
+// openScript resolves target and returns the OPEN script and its resolved path, or an error naming the rule that was
+// broken. Every directory from / down to the script's parent must be a real directory owned by root and not writable
+// by group or others (a sticky directory such as /tmp excepted), the script is opened once with O_NOFOLLOW, and the
+// checks are made on the open descriptor (regular file, owner root, not writable by others, executable, a single
+// name: a hard link has a second name in a directory somebody else may own). The caller executes the descriptor.
+func (r *Runner) openScript(target string) (*os.File, string, error) {
 	dir := r.ScriptDir
 	if dir == "" {
 		dir = DefaultScriptDir
 	}
 	if !strings.HasPrefix(target, dir+"/") || strings.Contains(target, "..") || filepath.Clean(target) != target {
-		return "", errors.New("script_path_not_allowed")
+		return nil, "", errors.New("script_path_not_allowed")
 	}
 	realDir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
-		return "", errors.New("script_dir_missing")
+		return nil, "", errors.New("script_dir_missing")
 	}
 	dfi, err := os.Stat(realDir)
 	if err != nil || !dfi.IsDir() || !r.ownerOK(dfi) || dfi.Mode().Perm()&0o022 != 0 {
-		return "", errors.New("script_dir_not_root_only")
+		return nil, "", errors.New("script_dir_not_root_only")
 	}
 	resolved, err := filepath.EvalSymlinks(target)
 	if err != nil {
-		return "", errors.New("script_missing")
+		return nil, "", errors.New("script_missing")
 	}
 	if !strings.HasPrefix(resolved, realDir+string(filepath.Separator)) {
-		return "", errors.New("script_path_not_allowed")
+		return nil, "", errors.New("script_path_not_allowed")
 	}
-	fi, err := os.Stat(resolved)
+	if err := r.checkDirChain(filepath.Dir(resolved)); err != nil {
+		return nil, "", err
+	}
+	f, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, "", errors.New("script_missing")
+	}
+	fi, err := f.Stat()
+	fail := func(code string) (*os.File, string, error) {
+		_ = f.Close()
+		return nil, "", errors.New(code)
+	}
 	switch {
 	case err != nil:
-		return "", errors.New("script_missing")
+		return fail("script_missing")
 	case !fi.Mode().IsRegular():
-		return "", errors.New("script_not_regular_file")
+		return fail("script_not_regular_file")
 	case !r.ownerOK(fi):
-		return "", errors.New("script_not_owned_by_root")
+		return fail("script_not_owned_by_root")
 	case fi.Mode().Perm()&0o022 != 0:
-		return "", errors.New("script_writable_by_others")
+		return fail("script_writable_by_others")
 	case fi.Mode().Perm()&0o100 == 0:
-		return "", errors.New("script_not_executable")
+		return fail("script_not_executable")
+	case linkCount(fi) > 1:
+		return fail("script_hard_linked")
 	}
-	return resolved, nil
+	// the descriptor must be the file the path names now (nothing was swapped between resolving and opening)
+	if lfi, lerr := os.Lstat(resolved); lerr != nil || !os.SameFile(fi, lfi) {
+		return fail("script_changed")
+	}
+	return f, resolved, nil
+}
+
+// checkDirChain checks every directory from / down to dir: a real directory (no symlink), owned by root, not writable
+// by group or others unless sticky (then only the owner of an entry can rename or remove it).
+func (r *Runner) checkDirChain(dir string) error {
+	parts := []string{string(filepath.Separator)}
+	cur := string(filepath.Separator)
+	for _, p := range strings.Split(strings.TrimPrefix(filepath.Clean(dir), string(filepath.Separator)), string(filepath.Separator)) {
+		if p == "" {
+			continue
+		}
+		cur = filepath.Join(cur, p)
+		parts = append(parts, cur)
+	}
+	for _, d := range parts {
+		fi, err := os.Lstat(d)
+		if err != nil || !fi.IsDir() || !r.ownerOK(fi) {
+			return errors.New("script_dir_not_root_only")
+		}
+		if fi.Mode().Perm()&0o022 != 0 && fi.Mode()&os.ModeSticky == 0 {
+			return errors.New("script_dir_not_root_only")
+		}
+	}
+	return nil
 }
 
 func (r *Runner) ownerOK(fi os.FileInfo) bool {
@@ -388,7 +463,7 @@ func (r *Runner) probe(ctx context.Context, c Check) Result {
 	if err := probe.ValidateDefinition(def); err != nil {
 		return Result{Status: StatusError, Detail: "probe_not_allowed"}
 	}
-	res := run(ctx, c.Target, c.Args, safeEnv)
+	res := run(ctx, nil, c.Target, c.Args, safeEnv)
 	ok := res.Exit == 0 && (c.Contains == "" || strings.Contains(res.Out, c.Contains))
 	detail := strings.TrimSpace(res.Out)
 	if detail == "" {
@@ -406,7 +481,7 @@ func (r *Runner) serviceActive(ctx context.Context, c Check) Result {
 	if !reUnit.MatchString(c.Target) {
 		return Result{Status: StatusError, Detail: "unit_name_not_allowed"}
 	}
-	res := run(ctx, "systemctl", []string{"is-active", "--", c.Target}, safeEnv)
+	res := run(ctx, nil, "systemctl", []string{"is-active", "--", c.Target}, safeEnv)
 	state := strings.TrimSpace(res.Out)
 	return outcome(res, state == "active", firstLine(state, "exit "+strconv.Itoa(res.Exit)))
 }
@@ -415,7 +490,7 @@ func (r *Runner) dockerPS(ctx context.Context, c Check) Result {
 	if !reContainer.MatchString(c.Target) {
 		return Result{Status: StatusError, Detail: "container_name_not_allowed"}
 	}
-	res := run(ctx, "docker", []string{"ps", "--filter", "name=^/" + c.Target + "$", "--format", "{{.Status}}"}, safeEnv)
+	res := run(ctx, nil, "docker", []string{"ps", "--filter", "name=^/" + c.Target + "$", "--format", "{{.Status}}"}, safeEnv)
 	status := strings.TrimSpace(res.Out)
 	ok := false
 	switch c.Expect {
@@ -445,25 +520,14 @@ func firstLine(s, fallback string) string {
 
 type policyFile struct {
 	HTTPAllowCIDRs []string `yaml:"http_allow_cidrs"`
+	HTTPAllowPorts []int    `yaml:"http_allow_ports"`
 }
 
 // allowedCIDRs reads the optional host policy. A missing file is no policy; a file that is not root-owned, is writable
 // by others or does not parse is ignored (fail closed: it widens nothing).
 func (r *Runner) allowedCIDRs() []netip.Prefix {
-	path := r.PolicyPath
-	if path == "" {
-		path = DefaultPolicyPath
-	}
-	fi, err := os.Stat(path)
-	if err != nil || !fi.Mode().IsRegular() || !r.ownerOK(fi) || fi.Mode().Perm()&0o022 != 0 {
-		return nil
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) > 64*1024 {
-		return nil
-	}
-	var p policyFile
-	if yaml.Unmarshal(raw, &p) != nil {
+	p, ok := r.policy()
+	if !ok {
 		return nil
 	}
 	var out []netip.Prefix
@@ -475,19 +539,93 @@ func (r *Runner) allowedCIDRs() []netip.Prefix {
 	return out
 }
 
-func (r *Runner) httpAgent(ctx context.Context, c Check, timeout time.Duration) Result {
+// standardPorts are the ports an http_agent URL may name without the host's own say-so; the default port of the scheme
+// is one of them. Anything else (a database, an admin port, a metrics port) needs http_allow_ports in the root-owned
+// gate-policy.yaml, so a gate cannot be used to probe the loopback port by port.
+var standardPorts = map[int]bool{80: true, 443: true, 3000: true, 8000: true, 8080: true, 8443: true}
+
+// neverTargets are addresses an http_agent check does not reach whatever the policy says (cloud metadata services).
+var neverTargets = []netip.Addr{
+	netip.MustParseAddr("169.254.169.254"), netip.MustParseAddr("169.254.170.2"), netip.MustParseAddr("fd00:ec2::254"),
+}
+
+// httpTarget validates the target of an http_agent check without any I/O towards it and returns the parsed URL and
+// address, or the refusal code. Refusals use up none of the allowance.
+func (r *Runner) httpTarget(c Check) (*url.URL, netip.Addr, string) {
 	u, err := url.Parse(c.Target)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" {
-		return Result{Status: StatusError, Detail: "url_not_allowed"}
+		return nil, netip.Addr{}, "url_not_allowed"
 	}
 	host := u.Hostname()
 	addr, err := netip.ParseAddr(host)
 	if err != nil || addr.Zone() != "" {
-		return Result{Status: StatusError, Detail: "host_must_be_an_ip_address"}
+		return nil, netip.Addr{}, "host_must_be_an_ip_address"
 	}
 	addr = addr.Unmap()
+	for _, n := range neverTargets {
+		if addr == n {
+			return nil, addr, "address_not_allowed"
+		}
+	}
 	if !r.addrAllowed(addr) {
-		return Result{Status: StatusError, Detail: "address_not_allowed"}
+		return nil, addr, "address_not_allowed"
+	}
+	port := 80
+	if u.Scheme == "https" {
+		port = 443
+	}
+	if ps := u.Port(); ps != "" {
+		n, err := strconv.Atoi(ps)
+		if err != nil || n < 1 || n > 65535 {
+			return nil, addr, "url_not_allowed"
+		}
+		port = n
+	}
+	if !standardPorts[port] && !r.portAllowed(port) {
+		return nil, addr, "port_not_allowed"
+	}
+	return u, addr, ""
+}
+
+// policy reads the optional host policy; a file that is not root-owned, is writable by others or does not parse is
+// ignored (fail closed: it widens nothing).
+func (r *Runner) policy() (policyFile, bool) {
+	path := r.PolicyPath
+	if path == "" {
+		path = DefaultPolicyPath
+	}
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() || !r.ownerOK(fi) || fi.Mode().Perm()&0o022 != 0 {
+		return policyFile{}, false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) > 64*1024 {
+		return policyFile{}, false
+	}
+	var p policyFile
+	if yaml.Unmarshal(raw, &p) != nil {
+		return policyFile{}, false
+	}
+	return p, true
+}
+
+func (r *Runner) portAllowed(port int) bool {
+	p, ok := r.policy()
+	if !ok {
+		return false
+	}
+	for _, n := range p.HTTPAllowPorts {
+		if n == port {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runner) httpAgent(ctx context.Context, c Check, timeout time.Duration) Result {
+	u, addr, detail := r.httpTarget(c)
+	if detail != "" {
+		return Result{Status: StatusError, Detail: detail}
 	}
 	expect, err := parseExpect(c.Expect)
 	if err != nil {
@@ -512,7 +650,7 @@ func (r *Runner) httpAgent(ctx context.Context, c Check, timeout time.Duration) 
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, MaxOutput))
 	match := c.Contains == "" || strings.Contains(string(body), c.Contains)
-	detail := fmt.Sprintf("status %d, match %t", resp.StatusCode, match)
+	detail = fmt.Sprintf("status %d, match %t", resp.StatusCode, match)
 	if expect[resp.StatusCode] && match {
 		return Result{Status: StatusOK, Detail: detail}
 	}

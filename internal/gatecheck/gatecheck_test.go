@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -189,6 +190,7 @@ func TestHTTPAgentReturnsOnlyStatusAndMatchNeverTheBody(t *testing.T) {
 		_, _ = w.Write([]byte("UP secret-token-in-body"))
 	}))
 	defer srv.Close()
+	allowPorts(t, r, srv.URL)
 	res := one(r, Check{ID: "c1", Type: TypeHTTPAgent, Target: srv.URL + "/health", Expect: "200", Contains: "UP", TimeoutS: 5})
 	if res.Status != StatusOK || res.Detail != "status 200, match true" {
 		t.Fatalf("%+v", res)
@@ -212,6 +214,7 @@ func TestHTTPAgentDoesNotFollowRedirects(t *testing.T) {
 		http.Redirect(w, req, target.URL, http.StatusFound)
 	}))
 	defer srv.Close()
+	allowPorts(t, r, srv.URL)
 	res := one(r, Check{ID: "c1", Type: TypeHTTPAgent, Target: srv.URL, Expect: "302", TimeoutS: 5})
 	if res.Status != StatusOK || hit {
 		t.Fatalf("the redirect is the answer, it is never followed: %+v hit=%v", res, hit)
@@ -247,6 +250,22 @@ func TestHTTPAgentPolicyFileWidensTheTargetsOnlyWhenRootOwnedAndNotWritable(t *t
 	r.OwnerOK = func(fi os.FileInfo) bool { return fi.IsDir() }
 	if res := one(r, Check{ID: "c1", Type: TypeHTTPAgent, Target: target, TimeoutS: 1}); res.Detail != "address_not_allowed" {
 		t.Fatalf("a policy that is not root-owned widens nothing: %+v", res)
+	}
+}
+
+// allowPorts writes a root-owned gate policy that allows the given ports of http_agent URLs.
+func allowPorts(t *testing.T, r *Runner, rawURLs ...string) {
+	t.Helper()
+	body := "http_allow_ports:\n"
+	for _, raw := range rawURLs {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body += "  - " + u.Port() + "\n"
+	}
+	if err := os.WriteFile(r.PolicyPath, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -332,5 +351,165 @@ func TestTimeoutKillsTheWholeProcessGroup(t *testing.T) {
 	time.Sleep(3 * time.Second)
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("a child of the script outlived the timeout")
+	}
+}
+
+// ---- VM-A07b -----------------------------------------------------------------------------------------------------
+
+// S3: http_agent is a root-side GET with a 1-bit answer. Ports other than a small standard set need the host's own
+// policy (http_allow_ports), so a gate cannot be used to scan the loopback.
+func TestHTTPAgentRefusesPortsOutsideTheStandardSetUnlessThePolicyAllowsThem(t *testing.T) {
+	r, _ := testRunner(t)
+	r.Client = func(bool, time.Duration) *http.Client {
+		return &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: http.NoBody, Header: http.Header{}}, nil
+		})}
+	}
+	for _, target := range []string{"http://127.0.0.1/", "https://127.0.0.1/", "http://127.0.0.1:80/", "http://127.0.0.1:8080/h", "https://127.0.0.1:8443/", "http://127.0.0.1:3000/", "http://127.0.0.1:8000/", "http://[::1]:443/"} {
+		if res := one(r, Check{ID: "c1", Type: TypeHTTPAgent, Target: target, TimeoutS: 2}); res.Status != StatusOK {
+			t.Errorf("standard port %s: %+v", target, res)
+		}
+	}
+	for _, target := range []string{"http://127.0.0.1:22/", "http://127.0.0.1:3306/", "http://127.0.0.1:6379/", "http://127.0.0.1:9200/", "http://127.0.0.1:2375/", "http://127.0.0.1:65535/"} {
+		if res := one(r, Check{ID: "c1", Type: TypeHTTPAgent, Target: target, TimeoutS: 2}); res.Status != StatusError || res.Detail != "port_not_allowed" {
+			t.Errorf("%s: %+v", target, res)
+		}
+	}
+	if err := os.WriteFile(r.PolicyPath, []byte("http_allow_ports: [9200]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res := one(r, Check{ID: "c1", Type: TypeHTTPAgent, Target: "http://127.0.0.1:9200/", TimeoutS: 2}); res.Status != StatusOK {
+		t.Fatalf("a port of the host policy: %+v", res)
+	}
+	if res := one(r, Check{ID: "c1", Type: TypeHTTPAgent, Target: "http://127.0.0.1:6379/", TimeoutS: 2}); res.Detail != "port_not_allowed" {
+		t.Fatalf("only the listed port: %+v", res)
+	}
+	// a policy that is writable by others widens nothing
+	if err := os.Chmod(r.PolicyPath, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if res := one(r, Check{ID: "c1", Type: TypeHTTPAgent, Target: "http://127.0.0.1:9200/", TimeoutS: 2}); res.Detail != "port_not_allowed" {
+		t.Fatalf("%+v", res)
+	}
+}
+
+// S3: the cloud metadata addresses are never a target, not even when the host policy lists their range or the address is
+// assigned to an interface.
+func TestHTTPAgentNeverReachesTheMetadataAddress(t *testing.T) {
+	r, _ := testRunner(t)
+	if err := os.WriteFile(r.PolicyPath, []byte("http_allow_cidrs:\n  - 169.254.0.0/16\n  - fd00:ec2::/32\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.LocalAddrs = func() []netip.Addr {
+		return []netip.Addr{netip.MustParseAddr("169.254.169.254"), netip.MustParseAddr("fd00:ec2::254"), netip.MustParseAddr("169.254.170.2")}
+	}
+	for _, target := range []string{"http://169.254.169.254/latest/meta-data/", "http://[fd00:ec2::254]/latest", "http://169.254.170.2/v2/credentials", "http://[::ffff:169.254.169.254]/"} {
+		if res := one(r, Check{ID: "c1", Type: TypeHTTPAgent, Target: target, TimeoutS: 2}); res.Status != StatusError || res.Detail != "address_not_allowed" {
+			t.Errorf("%s: %+v", target, res)
+		}
+	}
+}
+
+func TestRefusedHTTPAgentChecksDoNotUseUpTheAllowance(t *testing.T) {
+	r, _ := testRunner(t)
+	for i := 0; i < RatePerHour+5; i++ {
+		if res := one(r, Check{ID: "c1", Type: TypeHTTPAgent, Target: "http://127.0.0.1:22/", TimeoutS: 2}); res.Detail != "port_not_allowed" {
+			t.Fatalf("call %d: %+v", i, res)
+		}
+	}
+	for i := 0; i < RatePerHour+5; i++ {
+		if res := one(r, Check{ID: "c1", Type: TypeHTTPAgent, Target: "http://8.8.8.8/", TimeoutS: 2}); res.Detail != "address_not_allowed" {
+			t.Fatalf("call %d: %+v", i, res)
+		}
+	}
+}
+
+// S5: every directory between / and the script must be root-owned and not writable by others (a sticky directory like
+// /tmp is the usual exception), not just the script directory itself.
+func TestEveryDirectoryOnTheWayToAScriptIsChecked(t *testing.T) {
+	r, dir := testRunner(t)
+	sub := filepath.Join(dir, "team")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := writeScript(t, sub, "ok.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	if res := one(r, Check{ID: "c1", Type: TypeScript, Target: p, TimeoutS: 5}); res.Status != StatusOK {
+		t.Fatalf("a script in a root-only subdirectory runs: %+v", res)
+	}
+	if err := os.Chmod(sub, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if res := one(r, Check{ID: "c1", Type: TypeScript, Target: p, TimeoutS: 5}); res.Status != StatusError || res.Detail != "script_dir_not_root_only" {
+		t.Fatalf("a group-writable subdirectory: %+v", res)
+	}
+	if err := os.Chmod(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// a subdirectory that is not owned by root
+	r.OwnerOK = func(fi os.FileInfo) bool { return fi.Name() != "team" }
+	if res := one(r, Check{ID: "c1", Type: TypeScript, Target: p, TimeoutS: 5}); res.Detail != "script_dir_not_root_only" {
+		t.Fatalf("a subdirectory of another owner: %+v", res)
+	}
+	// ... and so is a writable parent of the script directory
+	r.OwnerOK = func(os.FileInfo) bool { return true }
+	parent := filepath.Dir(dir)
+	if err := os.Chmod(parent, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(parent, 0o700) }()
+	if res := one(r, Check{ID: "c1", Type: TypeScript, Target: p, TimeoutS: 5}); res.Detail != "script_dir_not_root_only" {
+		t.Fatalf("a world-writable parent of the script directory: %+v", res)
+	}
+}
+
+func TestAHardLinkedScriptIsRefused(t *testing.T) {
+	r, dir := testRunner(t)
+	p := writeScript(t, dir, "a.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	if res := one(r, Check{ID: "c1", Type: TypeScript, Target: p, TimeoutS: 5}); res.Status != StatusOK {
+		t.Fatalf("%+v", res)
+	}
+	if err := os.Link(p, filepath.Join(t.TempDir(), "elsewhere.sh")); err != nil {
+		t.Skip("hard links not possible here: ", err)
+	}
+	if res := one(r, Check{ID: "c1", Type: TypeScript, Target: p, TimeoutS: 5}); res.Status != StatusError || res.Detail != "script_hard_linked" {
+		t.Fatalf("another name for the same file can be edited by whoever owns the other directory: %+v", res)
+	}
+}
+
+// S5: what was checked is what runs. The script is opened once (O_NOFOLLOW) and executed through that descriptor: a
+// file swapped into the path between the check and the exec is not executed.
+func TestTheCheckedFileIsTheOneThatRuns(t *testing.T) {
+	r, dir := testRunner(t)
+	p := writeScript(t, dir, "real.sh", "#!/bin/sh\necho original\n", 0o755)
+	f, resolved, err := r.openScript(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	evil := writeScript(t, dir, "evil.sh", "#!/bin/sh\necho swapped\n", 0o755)
+	if err := os.Rename(evil, p); err != nil {
+		t.Fatal(err)
+	}
+	res := run(context.Background(), f, resolved, nil, []string{"PATH=" + safePath})
+	if strings.TrimSpace(res.Out) != "original" || res.Exit != 0 {
+		t.Fatalf("a swapped file ran: %+v", res)
+	}
+}
+
+func TestAScriptThatIsASymlinkAtOpenTimeIsNotFollowed(t *testing.T) {
+	r, dir := testRunner(t)
+	target := writeScript(t, dir, "t.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	// O_NOFOLLOW: even a symlink that stays inside the directory is resolved BEFORE the open, never by it
+	link := filepath.Join(dir, "l.sh")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	f, resolved, err := r.openScript(link)
+	if err != nil {
+		t.Fatalf("a symlink inside the directory resolves to the real file: %v", err)
+	}
+	defer f.Close()
+	if resolved != target {
+		t.Fatalf("resolved %q, want %q", resolved, target)
 	}
 }
