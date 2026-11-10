@@ -135,7 +135,20 @@ func ParseKeySet(rootsPEM, commandPEM []byte) (*KeySet, error) {
 }
 
 // EmbeddedKeySet returns the keys compiled into this binary.
-func EmbeddedKeySet() (*KeySet, error) { return ParseKeySet(embeddedRootsPEM, embeddedCommandPEM) }
+//
+// A DEV REFERENCE BUILD (tag devtrust, see devtrust_on.go) additionally carries the pinned dev
+// command key; every other build returns exactly the two embedded files.
+func EmbeddedKeySet() (*KeySet, error) {
+	cmd := embeddedCommandPEM
+	dev, err := devCommandPEM()
+	if err != nil {
+		return nil, err
+	}
+	if len(dev) > 0 {
+		cmd = append(append(append([]byte{}, cmd...), '\n'), dev...)
+	}
+	return ParseKeySet(embeddedRootsPEM, cmd)
+}
 
 // WithExtra adds keys from files on the host (rotation, development) to a
 // base set. It is only used when the service environment allows it, see

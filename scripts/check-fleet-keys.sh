@@ -41,6 +41,18 @@ bodies() {
 
 fail() { echo "check-fleet-keys: $*" >&2; exit 1; }
 
+# A DEV REFERENCE BUILD (scripts/build-dev-reference.sh) leaves its generated dev trust key next
+# to the fleet key files. That file is git-ignored; if it exists in the tree being checked, a
+# --release must not be cut from it (a release is built without the devtrust tag, but a tree
+# that holds the dev key is not a clean checkout of a tag, which is what a release requires).
+devkey=internal/fleetsig/dev-command-keys.pub
+if [ -e "${devkey}" ]; then
+  if [ "${release}" = "true" ]; then
+    fail "${devkey} exists: this tree was used for a DEV REFERENCE BUILD and is not a release candidate (remove it, or use a clean checkout)"
+  fi
+  echo "check-fleet-keys: NOTE ${devkey} exists (dev reference build material; not a release candidate)"
+fi
+
 r="$(bodies "${roots}")"
 c="$(bodies "${cmds}")"
 k="$(bodies "${cosign}" | sort -u)"

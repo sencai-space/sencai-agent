@@ -18,6 +18,7 @@ type Inspection struct {
 	Latched        bool
 	AutoSunsetUnix int64
 	TestKeys       bool
+	DevReference   bool // a DEV REFERENCE BUILD (tag devtrust): carries the pinned dev key
 	KeysError      error
 	State          *State
 	StateError     error
@@ -27,7 +28,7 @@ type Inspection struct {
 
 // Inspect reads dir the way the agent would, without side effects.
 func Inspect(dir, configuredMode string, now time.Time) Inspection {
-	in := Inspection{AutoSunsetUnix: AutoSunsetUnix()}
+	in := Inspection{AutoSunsetUnix: AutoSunsetUnix(), DevReference: DevReference}
 	in.Mode, in.ModeRecognised = NormaliseMode(configuredMode)
 
 	if _, err := os.Lstat(filepath.Join(dir, LockFileName)); err == nil {

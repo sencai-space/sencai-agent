@@ -27,6 +27,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/sencai/sencai-agent/internal/fleetsig"
 )
 
 // Environment switches. Both default to off, both are read by the agent
@@ -176,6 +178,9 @@ type PinnedRelease struct {
 // signed update command pinned.
 var ErrHashMismatch = errors.New("the downloaded binary does not match the SHA-256 pinned by the signed update command")
 
+// ErrDevReferenceBuild is returned by every update of a DEV REFERENCE BUILD (scripts/build-dev-reference.sh).
+var ErrDevReferenceBuild = errors.New("this is a DEV REFERENCE BUILD (dev fleet key compiled in): it does not self-update; rebuild it with scripts/build-dev-reference.sh")
+
 // ErrBinaryDirReadOnly is returned when the directory of the running binary
 // cannot be written, so a self-update cannot possibly work (typically a systemd
 // unit with ProtectSystem=full and no ReadWritePaths for the binary directory).
@@ -207,6 +212,11 @@ func CheckBinaryDirWritable() error {
 }
 
 func (u *Updater) checkAndApply(ctx context.Context, targetVersion string, ring int, pin *PinnedRelease) (bool, string, error) {
+	// A DEV REFERENCE BUILD carries the dev fleet key and must never turn into (or be
+	// replaced by) a released binary by itself: it is rebuilt and copied by hand.
+	if fleetsig.DevReference {
+		return false, u.currentVersion, ErrDevReferenceBuild
+	}
 	if targetVersion == "" {
 		log.Printf("update: no target version supplied (ring %d%%) — nothing to check", ring)
 		return false, u.currentVersion, nil

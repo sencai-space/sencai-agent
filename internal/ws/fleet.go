@@ -60,6 +60,9 @@ func (c *Client) initFleet() {
 			log.Printf("WARNING fleetsig: %s=true, extra key files from %s are trusted — never use this on a production host", fleetsig.AllowExtraKeysEnv, dir)
 		}
 	}
+	if fleetsig.DevReference {
+		log.Printf("WARNING fleetsig: DEV REFERENCE BUILD, the dev fleet key %.16s is compiled in; never install this on a production host", fleetsig.DevReferenceKID())
+	}
 	if keys != nil && fleetsigHasTestKeys(keys) {
 		log.Printf("WARNING fleetsig: this build embeds the published TEST fleet keys; it is not a production build")
 	}

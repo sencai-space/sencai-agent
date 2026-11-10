@@ -58,4 +58,12 @@ fresh
 rm "${tmp}/w/internal/fleetsig/testdata/fleet-vectors-patch-v1.json"
 if run env FLEET_ALLOW_TEST_KEYS=; then fail "a missing vector file must fail the check"; fi
 
-echo "test-check-fleet-keys: OK (4 test keys from 2 vector files refused by --release, waiver and warning checked)"
+# A tree that holds the generated dev trust key (DEV REFERENCE BUILD) is not a release candidate,
+# not even with the test-key waiver; the plain CI run only notes it.
+fresh
+echo "# dev" >"${tmp}/w/internal/fleetsig/dev-command-keys.pub"
+if run env FLEET_ALLOW_TEST_KEYS=true; then fail "a tree holding dev-command-keys.pub must fail --release"; fi
+grep -q "DEV REFERENCE BUILD" "${tmp}/out" || fail "dev key file: --release failed for another reason: $(cat "${tmp}/out")"
+(cd "${tmp}/w" && bash scripts/check-fleet-keys.sh >"${tmp}/out" 2>&1) || fail "dev key file: the CI run must only note it: $(cat "${tmp}/out")"
+
+echo "test-check-fleet-keys: OK (4 test keys from 2 vector files refused by --release, waiver and warning checked, dev reference tree refused)"
