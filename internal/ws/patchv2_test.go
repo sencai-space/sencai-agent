@@ -515,7 +515,13 @@ func TestPatchApplyStartsADetachedHelperAndReportsIt(t *testing.T) {
 	// the work counter is released once the journal is final
 	waitUntil(t, func() bool { return !e.p.client.busy() }, "busy() after the final")
 
-	// the rescan was requested AFTER the final went out, through the registered runners
+	// the rescan is NOT started before the gateway acknowledged the final ...
+	time.Sleep(150 * time.Millisecond)
+	if e.scanLog.count("inventory")+e.scanLog.count("patches") != 0 {
+		t.Fatal("the rescan ran before the final was acknowledged")
+	}
+	// ... and runs through the registered runners once it did
+	e.p.push(t, map[string]any{"type": "result_ack", "kind": "patch_apply_result", "cid": cidApply, "seq": int(fin["result_seq"].(float64))})
 	waitUntil(t, func() bool { return e.scanLog.count("inventory") == 1 && e.scanLog.count("patches") == 1 }, "post-apply rescans")
 }
 
@@ -954,4 +960,89 @@ func TestExpiredJournalsAreRetiredBeyondTheReportLimit(t *testing.T) {
 	}
 	e.p.client.kickPatchReporter()
 	waitUntil(t, func() bool { cids, _ := dir.List(); return len(cids) == 0 }, "all 30 expired journals to be pruned")
+}
+
+// ---- the post-apply rescan survives a connection that dies under it ---------------------------
+
+// A rescan whose reports were written on a connection that is replaced before it is confirmed
+// is repeated (a live test lost both scan reports in a socket that had silently died, and the
+// host waited in post_scan for the 15 minutes of the backend's patience).
+func TestPostApplyRescanIsRepeatedWhenTheConnectionChangesUnderIt(t *testing.T) {
+	e := newPatchEnv(t, true)
+	c := e.p.client
+	c.patch.rescanConfirm = 400 * time.Millisecond
+	e.p.pushFrame(t, e.a.frame(t, "patch_apply", cidApply, applyArgs(), nil))
+	<-e.helper.started
+	e.helper.release()
+	fin := waitFrame(t, e.p.frames, "patch_apply_result", isFinal)
+	seq := int(fin["result_seq"].(float64))
+	e.p.push(t, map[string]any{"type": "result_ack", "kind": "patch_apply_result", "cid": cidApply, "seq": seq})
+	waitUntil(t, func() bool { return e.scanLog.count("inventory") == 1 && e.scanLog.count("patches") == 1 }, "the first rescan")
+
+	// the connection is replaced while the first rescan is not confirmed yet
+	dropConnection(c)
+	g := reconnect(t, c)
+	waitUntil(t, func() bool { return e.scanLog.count("inventory") == 2 && e.scanLog.count("patches") == 2 }, "the repeated rescan")
+	if a, _ := c.patchDir().ReadAck(cidApply); a.Scanned {
+		// the repeat itself still has to be confirmed on the new connection
+		if a.ScanTries < 2 {
+			t.Fatalf("%+v", a)
+		}
+	}
+	_ = g
+	waitUntil(t, func() bool { a, _ := c.patchDir().ReadAck(cidApply); return a.Scanned }, "the rescan to be confirmed")
+	time.Sleep(600 * time.Millisecond)
+	if e.scanLog.count("inventory") != 2 || e.scanLog.count("patches") != 2 {
+		t.Fatalf("a confirmed rescan was repeated: inventory %d patches %d", e.scanLog.count("inventory"), e.scanLog.count("patches"))
+	}
+	if a, _ := c.patchDir().ReadAck(cidApply); a.ScanTries != 2 {
+		t.Fatalf("%+v", a)
+	}
+}
+
+// The final is written into a dead socket and never acknowledged: no rescan happens until the
+// final has been resent over the new connection and acknowledged there.
+func TestPostApplyRescanWaitsForTheFinalToBeAcknowledgedAfterAReconnect(t *testing.T) {
+	e := newPatchEnv(t, true)
+	c := e.p.client
+	c.patch.rescanConfirm = 50 * time.Millisecond
+	e.p.pushFrame(t, e.a.frame(t, "patch_apply", cidApply, applyArgs(), nil))
+	<-e.helper.started
+	// the connection is dead but the client does not know: the final is "sent" and never acked
+	e.helper.release()
+	waitFrame(t, e.p.frames, "patch_apply_result", isFinal)
+	time.Sleep(200 * time.Millisecond)
+	if e.scanLog.count("inventory")+e.scanLog.count("patches") != 0 {
+		t.Fatal("rescan ran for an unacknowledged final")
+	}
+	dropConnection(c)
+	g := reconnect(t, c)
+	fin := waitFrame(t, g.frames, "patch_apply_result", isFinal)
+	if e.scanLog.count("inventory")+e.scanLog.count("patches") != 0 {
+		t.Fatal("rescan ran before the resent final was acknowledged")
+	}
+	g.conn.WriteJSON(map[string]any{"type": "result_ack", "kind": "patch_apply_result", "cid": cidApply, "seq": int(fin["result_seq"].(float64))})
+	waitUntil(t, func() bool { return e.scanLog.count("inventory") == 1 && e.scanLog.count("patches") == 1 }, "the rescan after the ack")
+	waitUntil(t, func() bool { a, _ := c.patchDir().ReadAck(cidApply); return a.Scanned }, "the rescan to be confirmed")
+}
+
+// A link that flaps for ever cannot make the agent rescan for ever.
+func TestPostApplyRescanTriesAreBounded(t *testing.T) {
+	e := newPatchEnv(t, true)
+	c := e.p.client
+	dir := c.patchDir()
+	_ = dir.Ensure()
+	// an acknowledged final whose rescan has already used up its tries
+	now := time.Now().UTC().Format(time.RFC3339)
+	j := &patchjournal.Journal{V: 1, CID: cidApply, Kind: "apply", CreatedAt: now, UpdatedAt: now, Helper: patchjournal.Helper{Mode: "none"}, ResultSeq: 3, Final: true,
+		Result: &patchjournal.ApplyResult{Status: "succeeded"}}
+	_ = dir.WriteAck(cidApply, patchjournal.Ack{AckedSeq: 3, LastSentSeq: 3, PostScan: "scheduled", ScanTries: rescanMaxTries, AckedAt: time.Now().UTC().Format(time.RFC3339)})
+	if err := dir.WriteJournal(j); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, func() bool { a, _ := dir.ReadAck(cidApply); return a.Scanned }, "the exhausted rescan to be closed")
+	time.Sleep(100 * time.Millisecond)
+	if e.scanLog.count("inventory")+e.scanLog.count("patches") != 0 {
+		t.Fatal("a rescan ran beyond the bound")
+	}
 }

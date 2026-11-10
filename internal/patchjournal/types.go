@@ -184,8 +184,9 @@ type SpecHelper struct {
 type Ack struct {
 	AckedSeq    int    `json:"acked_seq"`
 	LastSentSeq int    `json:"last_sent_seq"`
-	PostScan    string `json:"post_scan,omitempty"` // "scheduled" | "skipped", decided once at the first send of the final
-	Scanned     bool   `json:"scanned,omitempty"`   // the rescan was requested after the final was handed to the connection
+	PostScan    string `json:"post_scan,omitempty"`  // "scheduled" | "skipped", decided once at the first send of the final
+	Scanned     bool   `json:"scanned,omitempty"`    // the post-apply rescan ran after the final was acknowledged, and its reports stayed on a live connection (or the attempts ran out)
+	ScanTries   int    `json:"scan_tries,omitempty"` // how many rescans were started for this command (bounded, so a flapping link cannot rescan for ever)
 	AckedAt     string `json:"acked_at,omitempty"`
 }
 

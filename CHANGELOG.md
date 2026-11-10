@@ -8,6 +8,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed (2026-11-10 - live proof round 2)
+
+- **The post-apply rescan survives a websocket that dies during or right after an apply.** A live test cut the network while an apply finished: the final result was delivered after the reconnect (journal + `result_ack`), but the inventory and patch-scan reports of the rescan had been written into the dead socket in the meantime and were marked done, so the host sat in `post_scan` until the agent was restarted. The rescan now starts only after the gateway has acknowledged the final (that proves the connection works) and waits for both scan runs to end (`scanrun.Runner.RequestWait`). Scan reports have no acknowledgement of their own, so they count as delivered when the connection they were written on is still the current one 90 s later; otherwise the rescan is repeated, at most 5 times per command (`scan_tries` in the `.ack` file), after which the scheduled daily scan is the fallback. An older journal that was acknowledged but never rescanned is rescanned after the upgrade.
+
 ### Changed (2026-11-10 - VM-A07b, round 2)
 
 - **More addresses an `http_agent` check never reaches:** 169.254.0.0/16 and fe80::/10 as a whole, 100.100.100.200, 168.63.129.16, 192.0.0.192, fd00:ec2::254 and the NAT64 ranges 64:ff9b::/96 and 64:ff9b:1::/48 (an embedded 169.254.169.254 included), whatever the policy or the interfaces say.

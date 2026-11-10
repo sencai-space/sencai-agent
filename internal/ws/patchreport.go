@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -38,6 +40,13 @@ const (
 	unknownPIDGrace  = 60 * time.Second
 	ackedRetention   = 24 * time.Hour
 	unackedKeep      = 7 * 24 * time.Hour
+
+	// A post-apply rescan counts as delivered when its reports were written on a connection
+	// that is still the current one rescanConfirmAfter later; if the connection changed in
+	// between, the reports may have gone into a dead socket and the rescan is repeated, at
+	// most rescanMaxTries times for one command.
+	rescanConfirmAfter = 90 * time.Second
+	rescanMaxTries     = 5
 )
 
 // applyProgressMsg is a non-final patch_apply_progress.
@@ -177,7 +186,7 @@ func (c *Client) patchTick(ctx context.Context) {
 			if c.retireJournal(cid, j, ack, now) {
 				continue
 			}
-			if ack.AckedSeq >= j.ResultSeq {
+			if ack.AckedSeq >= j.ResultSeq && !rescanOwed(ack) {
 				continue // delivered: nothing to report, kept for the log until retired
 			}
 		}
@@ -279,7 +288,14 @@ func (c *Client) reportOne(ctx context.Context, cid string, resendAll bool) {
 		}
 	} else {
 		c.releaseTrack(cid)
-		if c.retireJournal(cid, j, ack, now) || ack.AckedSeq >= j.ResultSeq {
+		if c.retireJournal(cid, j, ack, now) {
+			return
+		}
+		if ack.AckedSeq >= j.ResultSeq {
+			// The gateway has the final, which proves the connection works: only now is the
+			// rescan worth running (a rescan sent before the ack went into a socket nobody
+			// had confirmed).
+			c.startRescan(ctx, cid, ack)
 			return
 		}
 	}
@@ -320,17 +336,6 @@ func (c *Client) reportOne(ctx context.Context, cid string, resendAll bool) {
 	c.patch.mu.Unlock()
 	if werr != nil {
 		log.Printf("ws: patch: cid=%s: ack file: %v", trimLog(cid), werr)
-	}
-
-	// The rescan comes AFTER the final was handed to the connection, so an inventory
-	// collected for it is strictly later than the install (fix-design 8.5.5).
-	if j.Final && ack.PostScan == "scheduled" && !cur.Scanned {
-		c.PostApplyRescan(ctx)
-		c.patch.mu.Lock()
-		cur, _ = dir.ReadAck(cid)
-		cur.Scanned = true
-		_ = dir.WriteAck(cid, cur)
-		c.patch.mu.Unlock()
 	}
 }
 
@@ -405,14 +410,118 @@ func (c *Client) postScanPossible() bool {
 	return true
 }
 
-// PostApplyRescan asks for a fresh inventory and a fresh patch scan after an apply. It goes
-// through the scanrun.Runner objects cmd/start registered (the daily timer and the on-demand
-// scan command use the same ones), never through the collectors directly: two scans of one
-// kind must not run side by side, and a request that arrives while one runs queues exactly
-// one follow-up that starts after the request (internal/scanrun), which is the scan whose
-// collected_at can be later than the apply.
-func (c *Client) PostApplyRescan(ctx context.Context) {
+// rescanOwed: the final is acknowledged but the rescan it announced has not been confirmed.
+func rescanOwed(ack patchjournal.Ack) bool { return ack.PostScan == "scheduled" && !ack.Scanned }
+
+func (c *Client) rescanConfirmDelay() time.Duration {
+	if c.patch.rescanConfirm > 0 {
+		return c.patch.rescanConfirm
+	}
+	return rescanConfirmAfter
+}
+
+// startRescan starts the post-apply rescan of an acknowledged final, once, in its own goroutine
+// (a patch scan can take minutes and the reporter loop must keep serving the other journals).
+//
+// Why the rescan waits for the acknowledgement and is verified afterwards (a live test on
+// 2026-11-10): when the websocket silently died during an apply, the final was written into the
+// dead socket, the rescan was requested right after it, and the two scan reports went the same
+// way. After the reconnect the final was resent and acknowledged, but the rescan was already
+// marked done, so the host waited in post_scan until the agent was restarted. Scan reports have
+// no acknowledgement of their own, so "delivered" means: written on a connection that is still
+// the current one rescanConfirmDelay later. If the connection changed meanwhile, the rescan is
+// repeated, at most rescanMaxTries times; after that the daily scan is the fallback.
+func (c *Client) startRescan(ctx context.Context, cid string, ack patchjournal.Ack) {
+	if !rescanOwed(ack) || !c.isConnected() {
+		return
+	}
+	t := c.trackOf(cid)
+	c.patch.mu.Lock()
+	if t.rescanning {
+		c.patch.mu.Unlock()
+		return
+	}
+	t.rescanning = true
+	c.patch.mu.Unlock()
+	go func() {
+		defer func() {
+			c.patch.mu.Lock()
+			t.rescanning = false
+			c.patch.mu.Unlock()
+			c.kickPatchReporter() // a failed attempt is retried on the next tick, not in 2 s of idling
+		}()
+		c.runRescan(ctx, cid)
+	}()
+}
+
+func (c *Client) runRescan(ctx context.Context, cid string) {
+	dir := c.patchDir()
+	c.patch.mu.Lock()
+	ack, err := dir.ReadAck(cid)
+	if err != nil || !rescanOwed(ack) {
+		c.patch.mu.Unlock()
+		return
+	}
+	if ack.ScanTries >= rescanMaxTries {
+		ack.Scanned = true
+		_ = dir.WriteAck(cid, ack)
+		c.patch.mu.Unlock()
+		log.Printf("ws: patch: cid=%s: the post-apply rescan could not be confirmed on a stable connection in %d tries, leaving it to the next scheduled scan", trimLog(cid), rescanMaxTries)
+		return
+	}
+	ack.ScanTries++
+	tries := ack.ScanTries
+	if err := dir.WriteAck(cid, ack); err != nil {
+		c.patch.mu.Unlock()
+		log.Printf("ws: patch: cid=%s: ack file: %v", trimLog(cid), err)
+		return
+	}
+	c.patch.mu.Unlock()
+
+	gen := c.patch.connGen.Load()
+	stable := func() bool { return c.isConnected() && c.patch.connGen.Load() == gen }
+	if !c.PostApplyRescan(ctx) {
+		return // shut down, or the scans were not started
+	}
+	if stable() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(c.rescanConfirmDelay()):
+		}
+	}
+	if !stable() {
+		log.Printf("ws: patch: cid=%s: the connection changed while the post-apply rescan was reported (try %d of %d), it will be repeated", trimLog(cid), tries, rescanMaxTries)
+		return
+	}
+	c.patch.mu.Lock()
+	if _, err := dir.ReadJournal(cid); err != nil {
+		c.patch.mu.Unlock()
+		return // retired meanwhile: do not leave an ack file behind
+	}
+	cur, _ := dir.ReadAck(cid)
+	cur.Scanned = true
+	werr := dir.WriteAck(cid, cur)
+	c.patch.mu.Unlock()
+	if werr != nil {
+		log.Printf("ws: patch: cid=%s: ack file: %v", trimLog(cid), werr)
+		return
+	}
+	log.Printf("ws: patch: cid=%s: post-apply rescan reported on a stable connection (try %d)", trimLog(cid), tries)
+}
+
+// PostApplyRescan asks for a fresh inventory and a fresh patch scan after an apply and waits
+// until both runs that answer the request have ended and handed their reports to the upload.
+// It goes through the scanrun.Runner objects cmd/start registered (the daily timer and the
+// on-demand scan command use the same ones), never through the collectors directly: two scans
+// of one kind must not run side by side, and a request that arrives while one runs queues
+// exactly one follow-up that starts after the request (internal/scanrun), which is the scan
+// whose collected_at can be later than the apply. It returns false when ctx ended first or
+// when nothing was requested.
+func (c *Client) PostApplyRescan(ctx context.Context) bool {
 	caps := c.effectiveCaps()
+	var wg sync.WaitGroup
+	var requested, incomplete atomic.Int32
 	for _, name := range []string{fleetsig.ScanInventory, fleetsig.ScanPatches} {
 		need := scanCapability[name]
 		r := c.scans.get(name)
@@ -422,9 +531,20 @@ func (c *Client) PostApplyRescan(ctx context.Context) {
 		case r == nil:
 			log.Printf("ws: patch: post-apply %s scan not requested: no runner registered", name)
 		default:
-			log.Printf("ws: patch: post-apply %s scan requested (%s)", name, r.Request())
+			requested.Add(1)
+			wg.Add(1)
+			go func(name string) {
+				defer wg.Done()
+				out, done := r.RequestWait(ctx)
+				log.Printf("ws: patch: post-apply %s scan requested (%s), finished=%v", name, out, done)
+				if !done {
+					incomplete.Add(1)
+				}
+			}(name)
 		}
 	}
+	wg.Wait()
+	return requested.Load() > 0 && incomplete.Load() == 0
 }
 
 // ---- liveness and synthesis ------------------------------------------------------------

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sencai/sencai-agent/internal/config"
@@ -104,6 +105,14 @@ type patchState struct {
 	dirOnce sync.Once
 
 	tracks map[string]*patchTrack
+
+	// connGen counts the connections the client has made (patchOnConnect). The post-apply
+	// rescan uses it to tell "the reports stayed on one live connection" from "the connection
+	// changed while they were written" (patchreport.go, postApplyRescan).
+	connGen atomic.Uint64
+	// rescanConfirm is how long a connection must outlive the rescan reports before they
+	// count as delivered; a seam for tests.
+	rescanConfirm time.Duration
 }
 
 // patchTrack is the in-memory side of one journal.
@@ -116,6 +125,9 @@ type patchTrack struct {
 	// starting is true while the agent is still starting the helper: the journal exists
 	// before the helper does, so "no helper yet" must not read as "helper dead".
 	starting bool
+	// rescanning is true while a post-apply rescan of this command is in flight, so the
+	// next tick does not start a second one.
+	rescanning bool
 }
 
 func (c *Client) patchDir() *patchjournal.Dir {
@@ -170,6 +182,7 @@ func (c *Client) kickPatchReporter() {
 // patchOnConnect is called after every (re)connect: the reporter sends the current state of
 // every journal that is not final and acknowledged.
 func (c *Client) patchOnConnect() {
+	c.patch.connGen.Add(1)
 	c.patchKick()
 	select {
 	case c.patch.resendAll <- struct{}{}:
