@@ -661,7 +661,9 @@ sudo sencai-agent signing reset --yes # clear replay memory/leases/fence; keeps 
 
 `SENCAI_AGENT_ALLOW_EXTRA_KEYS=true` in the service environment (development hosts only,
 `install.sh --extra-keys-dir`) makes the agent also trust `extra-roots.pub` and
-`extra-command-keys.pub` from the config directory. The keys compiled into this repository
+`extra-command-keys.pub` from the config directory. For test machines on dev there is a DEV REFERENCE BUILD that compiles the dev fleet key in
+(`scripts/build-dev-reference.sh`, Go tag `devtrust`; never a release, no self-update), so no extra
+key files are needed. The keys compiled into this repository
 are production keys: two trust roots and one bootstrap command key (identifiers in
 `RELEASE.md`, section 6). The bootstrap command key has no private half, so a build that
 carries only it cannot be ordered to do anything until the production command key arrives with
