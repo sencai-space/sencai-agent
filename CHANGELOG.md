@@ -8,6 +8,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+## [0.3.2] — 2026-11-10
+
+### Added
+
+- **The production fleet command key is compiled in** (`internal/fleetsig/command-keys.pub`): the Vault Transit key `sencai-fleet-signing/fleet-command` of production, kid `d2712dcf2ce3fbd4476ab45567f37f183e9e79ea82a0750c8ad44ec43f6c5936`. Hosts of this release in `command_signing: required` obey commands the production backend signs; the bootstrap key stays in the file. Roots unchanged.
+
 ### Fixed (2026-11-10 - live proof round 2)
 
 - **The post-apply rescan survives a websocket that dies during or right after an apply.** A live test cut the network while an apply finished: the final result was delivered after the reconnect (journal + `result_ack`), but the inventory and patch-scan reports of the rescan had been written into the dead socket in the meantime and were marked done, so the host sat in `post_scan` until the agent was restarted. The rescan now starts only after the gateway has acknowledged the final (that proves the connection works) and waits for both scan runs to end (`scanrun.Runner.RequestWait`). Scan reports have no acknowledgement of their own, so they count as delivered when the connection they were written on is still the current one 90 s later; otherwise the rescan is repeated, at most 5 times per command (`scan_tries` in the `.ack` file), after which the scheduled daily scan is the fallback. An older journal that was acknowledged but never rescanned is rescanned after the upgrade.

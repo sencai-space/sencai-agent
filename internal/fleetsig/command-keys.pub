@@ -3,8 +3,14 @@
 # generation, so it cannot order anything: a host running this build in command_signing=required
 # stays at monitoring until the production Vault Transit key is introduced, by a later release
 # that compiles its public half in or by a trust_update signed by both roots.
+# Second key (2026-11-10): the production Vault Transit key sencai-fleet-signing/fleet-command (version 1,
+# kid d2712dcf2ce3fbd4476ab45567f37f183e9e79ea82a0750c8ad44ec43f6c5936). Its private half never leaves Vault.
 # Never put a key here that is also in internal/update/cosign.pub (the release key never signs commands).
 -----BEGIN PUBLIC KEY-----
 MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAELeYahtQ8GHr9uX9HcNk4EiG5U9Xb
 dZWV/X87wAvJmLXWJzFqQ61TzmztlP2R17NOTgdg8kDwhOBgkQClwLGfQg==
+-----END PUBLIC KEY-----
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEb4qKwXTrS+1Ovi9IKASwbPSAeZxA
+KJZvGFTfmSOAkAYptug/Oo20Oxk2xe2yT5ZV7naDZUFfh45FoQPpj/FRhw==
 -----END PUBLIC KEY-----
