@@ -1,0 +1,548 @@
+// Package gatecheck executes the checks of a signed gate_check command (fix-design 8.7): script, probe,
+// service_active, docker_ps and http_agent. The caller (internal/ws) has verified the signature and the capability;
+// this package enforces what only the host can enforce:
+//
+//   - a script must already exist under the root-owned /etc/sencai-agent/scripts/ (no "..", no symlink that leaves
+//     the directory, owner root, regular file, not group/world writable, executable). Sencai never writes there;
+//   - a probe passes probe.ValidateDefinition (binary allow list and argument policy);
+//   - an http_agent URL has an IP LITERAL as host (no name is ever resolved, so a DNS rebind cannot move the target
+//     after validation) that is loopback, an address of this host, or inside http_allow_cidrs of the optional
+//     root-owned /etc/sencai-agent/gate-policy.yaml; GET only, no redirects, no request headers, the body is read for
+//     the substring test and thrown away: the detail of an http_agent check is only "status <code>, match <bool>".
+//   - 60 executions per hour per check type (D19), in memory.
+//
+// What a check prints is host-originated text: it is cut to 2 KiB here and treated as untrusted by the backend.
+package gatecheck
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/sencai/sencai-agent/internal/probe"
+)
+
+// Check types and statuses (the wire vocabulary of fix-design 7.2 and 7.5).
+const (
+	TypeScript        = "script"
+	TypeProbe         = "probe"
+	TypeServiceActive = "service_active"
+	TypeDockerPS      = "docker_ps"
+	TypeHTTPAgent     = "http_agent"
+
+	StatusOK      = "ok"
+	StatusFailed  = "failed"
+	StatusError   = "error"
+	StatusTimeout = "timeout"
+	StatusSkipped = "skipped"
+)
+
+// Defaults and limits.
+const (
+	DefaultScriptDir  = "/etc/sencai-agent/scripts"
+	DefaultPolicyPath = "/etc/sencai-agent/gate-policy.yaml"
+	MaxOutput         = 64 * 1024
+	MaxDetail         = 2048
+	RatePerHour       = 60
+	safePath          = "/usr/sbin:/usr/bin:/sbin:/bin"
+)
+
+// Check is one check of the command.
+type Check struct {
+	ID, Type, Target, Expect, Contains string
+	Args                               []string
+	TimeoutS                           int
+}
+
+// Result is the outcome of one check.
+type Result struct {
+	ID, Type, Status, Detail string
+	ExitCode                 *int
+	DurationMS               int64
+}
+
+// Runner runs checks. The zero value is not usable, use New.
+type Runner struct {
+	ScriptDir  string
+	PolicyPath string
+	// OwnerOK says whether a file or directory is owned by root (tests replace it).
+	OwnerOK func(os.FileInfo) bool
+	// LocalAddrs lists the addresses assigned to this host (tests replace it).
+	LocalAddrs func() []netip.Addr
+	// Client returns the HTTP client of an http_agent check (tests replace it).
+	Client func(skipVerify bool, timeout time.Duration) *http.Client
+	Now    func() time.Time
+
+	mu   sync.Mutex
+	hits map[string][]time.Time
+}
+
+// New returns a Runner with the production defaults.
+func New() *Runner {
+	return &Runner{ScriptDir: DefaultScriptDir, PolicyPath: DefaultPolicyPath, OwnerOK: ownedByRoot, LocalAddrs: localAddrs,
+		Client: defaultClient, Now: time.Now, hits: map[string][]time.Time{}}
+}
+
+func (r *Runner) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+// allow applies the per-type limiter.
+func (r *Runner) allow(typ string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.hits == nil {
+		r.hits = map[string][]time.Time{}
+	}
+	now := r.now()
+	kept := r.hits[typ][:0]
+	for _, t := range r.hits[typ] {
+		if now.Sub(t) < time.Hour {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= RatePerHour {
+		r.hits[typ] = kept
+		return false
+	}
+	r.hits[typ] = append(kept, now)
+	return true
+}
+
+// Run runs the checks strictly in order inside the total budget. A failed check does not stop the later ones (the
+// backend wants the full picture). Checks that no longer fit in the budget are reported as timeout. phase and cid are
+// handed to a script as SENCAI_GATE_PHASE and SENCAI_GATE_CID.
+func (r *Runner) Run(ctx context.Context, phase, cid string, total time.Duration, checks []Check) []Result {
+	deadline := r.now().Add(total)
+	out := make([]Result, 0, len(checks))
+	for _, c := range checks {
+		res := Result{ID: c.ID, Type: c.Type}
+		remaining := deadline.Sub(r.now())
+		if remaining <= 0 || ctx.Err() != nil {
+			res.Status, res.Detail = StatusTimeout, "total time limit of the command reached"
+			out = append(out, res)
+			continue
+		}
+		if !r.allow(c.Type) {
+			res.Status, res.Detail = StatusError, "rate_limited"
+			out = append(out, res)
+			continue
+		}
+		timeout := time.Duration(c.TimeoutS) * time.Second
+		if timeout <= 0 || timeout > remaining {
+			timeout = remaining
+		}
+		started := r.now()
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		switch c.Type {
+		case TypeScript:
+			res = r.script(cctx, c, phase, cid)
+		case TypeProbe:
+			res = r.probe(cctx, c)
+		case TypeServiceActive:
+			res = r.serviceActive(cctx, c)
+		case TypeDockerPS:
+			res = r.dockerPS(cctx, c)
+		case TypeHTTPAgent:
+			res = r.httpAgent(cctx, c, timeout)
+		default:
+			res.Status, res.Detail = StatusError, "unknown check type"
+		}
+		cancel()
+		res.ID, res.Type = c.ID, c.Type
+		res.DurationMS = r.now().Sub(started).Milliseconds()
+		res.Detail = cleanDetail(res.Detail)
+		out = append(out, res)
+	}
+	return out
+}
+
+// Passed says whether every result is ok.
+func Passed(rs []Result) bool {
+	for _, r := range rs {
+		if r.Status != StatusOK {
+			return false
+		}
+	}
+	return len(rs) > 0
+}
+
+// ---- helpers ---------------------------------------------------------------------------------------------------
+
+// cleanDetail cuts text to MaxDetail bytes on a character boundary and replaces control characters (a script may print
+// anything; the backend stores the result as untrusted text).
+func cleanDetail(s string) string {
+	s = strings.ToValidUTF8(s, "?")
+	s = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, strings.TrimSpace(s))
+	if len(s) <= MaxDetail {
+		return s
+	}
+	i := MaxDetail
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
+}
+
+type cappedBuf struct {
+	buf bytes.Buffer
+}
+
+func (w *cappedBuf) Write(p []byte) (int, error) {
+	if room := MaxOutput - w.buf.Len(); room > 0 {
+		if len(p) > room {
+			w.buf.Write(p[:room])
+		} else {
+			w.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+type cmdResult struct {
+	Out      string
+	Exit     int
+	TimedOut bool
+	StartErr error
+}
+
+// run starts name directly (never through a shell) with the given environment.
+func run(ctx context.Context, name string, args, env []string) cmdResult {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = env
+	cmd.WaitDelay = 2 * time.Second
+	w := &cappedBuf{}
+	cmd.Stdout, cmd.Stderr = w, w
+	err := cmd.Run()
+	res := cmdResult{Out: w.buf.String()}
+	if err == nil {
+		return res
+	}
+	var ee *exec.ExitError
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		res.TimedOut, res.Exit = true, -1
+	case errors.As(err, &ee):
+		res.Exit = ee.ExitCode()
+	default:
+		res.StartErr, res.Exit = err, -1
+	}
+	return res
+}
+
+func intp(n int) *int { return &n }
+
+func outcome(c cmdResult, ok bool, okDetail string) Result {
+	switch {
+	case c.StartErr != nil:
+		return Result{Status: StatusError, Detail: "the command could not be started"}
+	case c.TimedOut:
+		return Result{Status: StatusTimeout, Detail: "time limit reached"}
+	case ok:
+		return Result{Status: StatusOK, Detail: okDetail, ExitCode: intp(c.Exit)}
+	}
+	return Result{Status: StatusFailed, Detail: okDetail, ExitCode: intp(c.Exit)}
+}
+
+// ---- script -----------------------------------------------------------------------------------------------------
+
+func (r *Runner) script(ctx context.Context, c Check, phase, cid string) Result {
+	path, err := r.safeScript(c.Target)
+	if err != nil {
+		return Result{Status: StatusError, Detail: err.Error()}
+	}
+	env := []string{"PATH=" + safePath, "SENCAI_GATE_PHASE=" + phase, "SENCAI_GATE_CID=" + cid}
+	res := run(ctx, path, nil, env)
+	detail := strings.TrimSpace(res.Out)
+	if detail == "" {
+		detail = "exit " + strconv.Itoa(res.Exit)
+	}
+	return outcome(res, res.Exit == 0, detail)
+}
+
+// safeScript resolves target and returns the path to execute, or an error naming the rule that was broken.
+func (r *Runner) safeScript(target string) (string, error) {
+	dir := r.ScriptDir
+	if dir == "" {
+		dir = DefaultScriptDir
+	}
+	if !strings.HasPrefix(target, dir+"/") || strings.Contains(target, "..") || filepath.Clean(target) != target {
+		return "", errors.New("script_path_not_allowed")
+	}
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", errors.New("script_dir_missing")
+	}
+	dfi, err := os.Stat(realDir)
+	if err != nil || !dfi.IsDir() || !r.ownerOK(dfi) || dfi.Mode().Perm()&0o022 != 0 {
+		return "", errors.New("script_dir_not_root_only")
+	}
+	resolved, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return "", errors.New("script_missing")
+	}
+	if !strings.HasPrefix(resolved, realDir+string(filepath.Separator)) {
+		return "", errors.New("script_path_not_allowed")
+	}
+	fi, err := os.Stat(resolved)
+	switch {
+	case err != nil:
+		return "", errors.New("script_missing")
+	case !fi.Mode().IsRegular():
+		return "", errors.New("script_not_regular_file")
+	case !r.ownerOK(fi):
+		return "", errors.New("script_not_owned_by_root")
+	case fi.Mode().Perm()&0o022 != 0:
+		return "", errors.New("script_writable_by_others")
+	case fi.Mode().Perm()&0o100 == 0:
+		return "", errors.New("script_not_executable")
+	}
+	return resolved, nil
+}
+
+func (r *Runner) ownerOK(fi os.FileInfo) bool {
+	if r.OwnerOK == nil {
+		return ownedByRoot(fi)
+	}
+	return r.OwnerOK(fi)
+}
+
+// ---- probe, service_active, docker_ps ----------------------------------------------------------------------------
+
+var safeEnv = []string{"PATH=" + safePath, "LC_ALL=C"}
+
+func (r *Runner) probe(ctx context.Context, c Check) Result {
+	def := probe.ProbeDefinition{ID: "gate-" + c.ID, Binary: c.Target, Args: c.Args}
+	if err := probe.ValidateDefinition(def); err != nil {
+		return Result{Status: StatusError, Detail: "probe_not_allowed"}
+	}
+	res := run(ctx, c.Target, c.Args, safeEnv)
+	ok := res.Exit == 0 && (c.Contains == "" || strings.Contains(res.Out, c.Contains))
+	detail := strings.TrimSpace(res.Out)
+	if detail == "" {
+		detail = "exit " + strconv.Itoa(res.Exit)
+	}
+	return outcome(res, ok, detail)
+}
+
+var (
+	reUnit      = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,127}$`)
+	reContainer = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
+)
+
+func (r *Runner) serviceActive(ctx context.Context, c Check) Result {
+	if !reUnit.MatchString(c.Target) {
+		return Result{Status: StatusError, Detail: "unit_name_not_allowed"}
+	}
+	res := run(ctx, "systemctl", []string{"is-active", "--", c.Target}, safeEnv)
+	state := strings.TrimSpace(res.Out)
+	return outcome(res, state == "active", firstLine(state, "exit "+strconv.Itoa(res.Exit)))
+}
+
+func (r *Runner) dockerPS(ctx context.Context, c Check) Result {
+	if !reContainer.MatchString(c.Target) {
+		return Result{Status: StatusError, Detail: "container_name_not_allowed"}
+	}
+	res := run(ctx, "docker", []string{"ps", "--filter", "name=^/" + c.Target + "$", "--format", "{{.Status}}"}, safeEnv)
+	status := strings.TrimSpace(res.Out)
+	ok := false
+	switch c.Expect {
+	case "healthy":
+		ok = strings.Contains(status, "(healthy)")
+	default: // running
+		ok = res.Exit == 0 && status != ""
+	}
+	if status == "" && res.Exit == 0 {
+		status = "not running"
+	}
+	return outcome(res, ok && res.Exit == 0, firstLine(status, "exit "+strconv.Itoa(res.Exit)))
+}
+
+func firstLine(s, fallback string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return fallback
+	}
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// ---- http_agent --------------------------------------------------------------------------------------------------
+
+type policyFile struct {
+	HTTPAllowCIDRs []string `yaml:"http_allow_cidrs"`
+}
+
+// allowedCIDRs reads the optional host policy. A missing file is no policy; a file that is not root-owned, is writable
+// by others or does not parse is ignored (fail closed: it widens nothing).
+func (r *Runner) allowedCIDRs() []netip.Prefix {
+	path := r.PolicyPath
+	if path == "" {
+		path = DefaultPolicyPath
+	}
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() || !r.ownerOK(fi) || fi.Mode().Perm()&0o022 != 0 {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) > 64*1024 {
+		return nil
+	}
+	var p policyFile
+	if yaml.Unmarshal(raw, &p) != nil {
+		return nil
+	}
+	var out []netip.Prefix
+	for _, s := range p.HTTPAllowCIDRs {
+		if pf, err := netip.ParsePrefix(strings.TrimSpace(s)); err == nil {
+			out = append(out, pf.Masked())
+		}
+	}
+	return out
+}
+
+func (r *Runner) httpAgent(ctx context.Context, c Check, timeout time.Duration) Result {
+	u, err := url.Parse(c.Target)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" {
+		return Result{Status: StatusError, Detail: "url_not_allowed"}
+	}
+	host := u.Hostname()
+	addr, err := netip.ParseAddr(host)
+	if err != nil || addr.Zone() != "" {
+		return Result{Status: StatusError, Detail: "host_must_be_an_ip_address"}
+	}
+	addr = addr.Unmap()
+	if !r.addrAllowed(addr) {
+		return Result{Status: StatusError, Detail: "address_not_allowed"}
+	}
+	expect, err := parseExpect(c.Expect)
+	if err != nil {
+		return Result{Status: StatusError, Detail: "expect_not_valid"}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Target, nil)
+	if err != nil {
+		return Result{Status: StatusError, Detail: "url_not_allowed"}
+	}
+	req.Header = http.Header{}
+	mk := r.Client
+	if mk == nil {
+		mk = defaultClient
+	}
+	resp, err := mk(u.Scheme == "https" && addr.IsLoopback(), timeout).Do(req)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return Result{Status: StatusTimeout, Detail: "time limit reached"}
+		}
+		return Result{Status: StatusFailed, Detail: "the request failed"}
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, MaxOutput))
+	match := c.Contains == "" || strings.Contains(string(body), c.Contains)
+	detail := fmt.Sprintf("status %d, match %t", resp.StatusCode, match)
+	if expect[resp.StatusCode] && match {
+		return Result{Status: StatusOK, Detail: detail}
+	}
+	return Result{Status: StatusFailed, Detail: detail}
+}
+
+func parseExpect(s string) (map[int]bool, error) {
+	if strings.TrimSpace(s) == "" {
+		return map[int]bool{200: true}, nil
+	}
+	out := map[int]bool{}
+	for _, p := range strings.Split(s, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(p))
+		if err != nil || n < 100 || n > 599 {
+			return nil, errors.New("bad status")
+		}
+		out[n] = true
+	}
+	return out, nil
+}
+
+func (r *Runner) addrAllowed(a netip.Addr) bool {
+	if a.IsLoopback() {
+		return true
+	}
+	la := r.LocalAddrs
+	if la == nil {
+		la = localAddrs
+	}
+	for _, l := range la() {
+		if l.Unmap() == a {
+			return true
+		}
+	}
+	for _, p := range r.allowedCIDRs() {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+func localAddrs() []netip.Addr {
+	var out []netip.Addr
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	for _, a := range addrs {
+		if ipn, ok := a.(*net.IPNet); ok {
+			if ad, ok := netip.AddrFromSlice(ipn.IP); ok {
+				out = append(out, ad.Unmap())
+			}
+		}
+	}
+	return out
+}
+
+// defaultClient never follows a redirect, never uses a proxy and never resolves a name (the host is an IP literal).
+// https to loopback skips certificate verification (a self-signed service on the host itself); any other https
+// verifies.
+func defaultClient(skipVerify bool, timeout time.Duration) *http.Client {
+	tr := &http.Transport{
+		Proxy:                 nil,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: skipVerify}, // #nosec G402 -- loopback only, see above
+		DisableCompression:    true,
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: timeout,
+	}
+	return &http.Client{
+		Transport:     tr,
+		Timeout:       timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
