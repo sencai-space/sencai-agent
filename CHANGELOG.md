@@ -8,6 +8,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Changed (2026-11-10 - VM-A07b)
+
+- **`http_agent` is narrower.** A port outside 80, 443, 3000, 8000, 8080 and 8443 is refused (`port_not_allowed`) unless the root-owned, not group/world writable `/etc/sencai-agent/gate-policy.yaml` lists it under `http_allow_ports`, so a gate cannot probe the loopback port by port. The cloud metadata addresses (169.254.169.254, 169.254.170.2, fd00:ec2::254) are never a target, not even when the policy lists their range or an interface holds them. A target the agent refuses is checked before the allowance is used (`TestRefusedHTTPAgentChecksDoNotUseUpTheAllowance`).
+- **A gate script is checked along its whole path and executed through the file that was checked.** Every directory from `/` down to the script must be a real directory owned by root and not group/world writable (a sticky directory such as `/tmp` excepted), not only the script directory; the script is opened once with `O_NOFOLLOW`, checked on the open descriptor (regular file, owner root, mode, a single name: a hard link is refused as `script_hard_linked`) and executed through `/proc/self/fd/3` of the child, so a file swapped into the path between check and exec is not what runs. The program sees the resolved path as its name. Without `/proc/self/fd` the resolved path is executed after the descriptor was compared with it (`script_changed`).
+
 ### Changed (2026-11-10 - VM-A07 review round)
 
 - **A `probe` gate check needs the local `probe` capability** (as a scheduled probe does): `patch_management:gate` alone can no longer run `docker inspect`, `systemctl show` or `kubectl get` through a gate. `patch_management:gate` is therefore NOT a read-only capability: it runs customer scripts as root from `/etc/sencai-agent/scripts/`, treat granting it like granting the scripts' content. A probe without the capability answers `probe_capability_missing`.
