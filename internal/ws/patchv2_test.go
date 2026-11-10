@@ -233,6 +233,7 @@ func newPatchEnvCaps(t *testing.T, scans bool, caps ...string) *patchEnv {
 	c.patch.interval = 20 * time.Millisecond
 	c.patch.deadAfter = 100 * time.Millisecond
 	c.patch.resendEvery = 300 * time.Millisecond
+	c.patch.rescanBackoff = 20 * time.Millisecond
 	c.patch.detector = &restartneeded.Detector{ProcRoot: t.TempDir(), RunDir: t.TempDir(), Compare: patchv2.CompareVersions,
 		Uname: func() (string, error) { return "6.12.57-amd64", nil }, Query: func(context.Context) (string, error) { return "", nil }}
 	c.setRootContext(e.rootCtx)
@@ -609,6 +610,7 @@ func dropConnection(c *Client) {
 		c.conn = nil
 	}
 	c.mu.Unlock()
+	c.patchConnChanged()
 }
 
 // The websocket is killed while the helper runs; the helper is not affected (it is not a child
@@ -995,7 +997,8 @@ func TestPostApplyRescanIsRepeatedWhenTheConnectionChangesUnderIt(t *testing.T) 
 	if e.scanLog.count("inventory") != 2 || e.scanLog.count("patches") != 2 {
 		t.Fatalf("a confirmed rescan was repeated: inventory %d patches %d", e.scanLog.count("inventory"), e.scanLog.count("patches"))
 	}
-	if a, _ := c.patchDir().ReadAck(cidApply); a.ScanTries != 2 {
+	// the interrupted try is counted when the new connection was already up at the moment the wait ended
+	if a, _ := c.patchDir().ReadAck(cidApply); a.ScanTries < 1 || a.ScanTries > 2 {
 		t.Fatalf("%+v", a)
 	}
 }
@@ -1044,5 +1047,84 @@ func TestPostApplyRescanTriesAreBounded(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if e.scanLog.count("inventory")+e.scanLog.count("patches") != 0 {
 		t.Fatal("a rescan ran beyond the bound")
+	}
+}
+
+// writeAckedFinal plants an acknowledged final whose rescan is still owed (what an agent finds after a restart).
+func writeAckedFinal(t *testing.T, c *Client, ack patchjournal.Ack) *patchjournal.Dir {
+	t.Helper()
+	dir := c.patchDir()
+	_ = dir.Ensure()
+	now := time.Now().UTC().Format(time.RFC3339)
+	ack.AckedSeq, ack.LastSentSeq, ack.PostScan, ack.AckedAt = 3, 3, "scheduled", now
+	_ = dir.WriteAck(cidApply, ack) // the ack first: the reporter lists journals
+	if err := dir.WriteJournal(&patchjournal.Journal{V: 1, CID: cidApply, Kind: "apply", CreatedAt: now, UpdatedAt: now, Helper: patchjournal.Helper{Mode: "none"}, ResultSeq: 3, Final: true,
+		Result: &patchjournal.ApplyResult{Status: "succeeded"}}); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// Right after a restart the leased capabilities may not have arrived yet: the owed rescan waits for them and burns no
+// try (five tries used to be spent in milliseconds and the rescan was then closed without a scan having run).
+func TestOwedRescanWaitsForTheScanCapabilitiesAndUsesNoTry(t *testing.T) {
+	e := newPatchEnv(t, false) // no inventory:scan
+	c := e.p.client
+	c.patch.rescanConfirm = 30 * time.Millisecond
+	for _, name := range []string{fleetsig.ScanInventory, fleetsig.ScanPatches} {
+		name := name
+		c.SetScanRunner(name, scanrun.New(e.rootCtx, name, func(context.Context) { e.scanLog.record(name) }))
+	}
+	dir := writeAckedFinal(t, c, patchjournal.Ack{})
+	time.Sleep(600 * time.Millisecond) // many ticks of 20 ms
+	a, _ := dir.ReadAck(cidApply)
+	if a.ScanTries != 0 || a.Scanned {
+		t.Fatalf("a try or the close was used up without the capability: %+v", a)
+	}
+	if e.scanLog.count("inventory")+e.scanLog.count("patches") != 0 {
+		t.Fatal("a scan ran without the capability")
+	}
+
+	// the lease arrives
+	e.p.pushFrame(t, e.a.frame(t, "caps", "caps-late", capsArgs("inventory:scan", "monitor", "patch_management:apply", "patch_management:gate", "patch_management:scan"),
+		func(b map[string]any) { b["ver"] = time.Now().Unix()*1000 + 60000 })) // a lease must be newer than the one it replaces
+	waitCap(t, e.p, "inventory:scan")
+	waitUntil(t, func() bool { a, _ := dir.ReadAck(cidApply); return a.Scanned }, "the rescan after the capability arrived")
+	if e.scanLog.count("inventory") != 1 || e.scanLog.count("patches") != 1 {
+		t.Fatalf("inventory %d patches %d, want one rescan of each", e.scanLog.count("inventory"), e.scanLog.count("patches"))
+	}
+	if a, _ := dir.ReadAck(cidApply); a.ScanTries != 1 {
+		t.Fatalf("%+v", a)
+	}
+}
+
+// A drop of the connection ends the confirmation wait at once; the delay is only the upper bound.
+func TestADropInterruptsTheRescanConfirmationWait(t *testing.T) {
+	e := newPatchEnv(t, true)
+	c := e.p.client
+	c.patch.rescanConfirm = time.Hour
+	dir := writeAckedFinal(t, c, patchjournal.Ack{})
+	waitUntil(t, func() bool { return e.scanLog.count("inventory") == 1 && e.scanLog.count("patches") == 1 }, "the first rescan")
+	time.Sleep(100 * time.Millisecond) // the goroutine is in its wait now
+	dropConnection(c)
+	_ = reconnect(t, c)
+	waitUntil(t, func() bool { return e.scanLog.count("inventory") == 2 && e.scanLog.count("patches") == 2 }, "the repeat after the drop, long before the confirmation delay")
+	if a, _ := dir.ReadAck(cidApply); a.ScanTries > 1 {
+		t.Fatalf("the interrupted try counts at most once: %+v", a)
+	}
+}
+
+// A drop with no new connection is not a try: the next connection starts a fresh one.
+func TestADropWithoutAConnectionUsesNoTry(t *testing.T) {
+	e := newPatchEnv(t, true)
+	c := e.p.client
+	c.patch.rescanConfirm = time.Hour
+	dir := writeAckedFinal(t, c, patchjournal.Ack{})
+	waitUntil(t, func() bool { return e.scanLog.count("inventory") == 1 }, "the first rescan")
+	time.Sleep(100 * time.Millisecond)
+	dropConnection(c)
+	time.Sleep(300 * time.Millisecond)
+	if a, _ := dir.ReadAck(cidApply); a.ScanTries != 0 || a.Scanned {
+		t.Fatalf("%+v", a)
 	}
 }

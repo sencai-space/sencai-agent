@@ -478,11 +478,12 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer, wsURL st
 	}
 	log.Println("ws: connected")
 	c.markConnected()
-	c.patchOnConnect()
 
 	c.mu.Lock()
 	c.conn = conn
 	c.mu.Unlock()
+	// After c.conn is set: a reader of the connection generation that sees the new number also sees a connection.
+	c.patchOnConnect()
 
 	// Local context for this session — terminates the goroutines on outage.
 	sessCtx, cancel := context.WithCancel(ctx)
@@ -493,6 +494,7 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer, wsURL st
 		_ = c.conn.Close()
 		c.conn = nil
 		c.mu.Unlock()
+		c.patchConnChanged()
 	}()
 
 	errCh := make(chan error, 2)

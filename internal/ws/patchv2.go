@@ -113,6 +113,12 @@ type patchState struct {
 	// rescanConfirm is how long a connection must outlive the rescan reports before they
 	// count as delivered; a seam for tests.
 	rescanConfirm time.Duration
+	// rescanBackoff is the pause after a rescan try that did not settle; a seam for tests.
+	rescanBackoff time.Duration
+
+	// connChanged is closed (and replaced) whenever the connection is established or lost, so a
+	// waiter can stop waiting at once instead of at its timeout. Guarded by mu.
+	connChanged chan struct{}
 }
 
 // patchTrack is the in-memory side of one journal.
@@ -128,6 +134,8 @@ type patchTrack struct {
 	// rescanning is true while a post-apply rescan of this command is in flight, so the
 	// next tick does not start a second one.
 	rescanning bool
+	// rescanRetryAt: no new rescan try of this command before this moment.
+	rescanRetryAt time.Time
 }
 
 func (c *Client) patchDir() *patchjournal.Dir {
@@ -183,12 +191,33 @@ func (c *Client) kickPatchReporter() {
 // every journal that is not final and acknowledged.
 func (c *Client) patchOnConnect() {
 	c.patch.connGen.Add(1)
+	c.patchConnChanged()
 	c.patchKick()
 	select {
 	case c.patch.resendAll <- struct{}{}:
 	default:
 	}
 	c.kickPatchReporter()
+}
+
+// patchConnChanged wakes everything that waits for the connection to change (connection made or lost).
+func (c *Client) patchConnChanged() {
+	c.patch.mu.Lock()
+	if c.patch.connChanged != nil {
+		close(c.patch.connChanged)
+	}
+	c.patch.connChanged = make(chan struct{})
+	c.patch.mu.Unlock()
+}
+
+// connWatch returns the connection generation and a channel that is closed at the next change of it.
+func (c *Client) connWatch() (uint64, <-chan struct{}) {
+	c.patch.mu.Lock()
+	defer c.patch.mu.Unlock()
+	if c.patch.connChanged == nil {
+		c.patch.connChanged = make(chan struct{})
+	}
+	return c.patch.connGen.Load(), c.patch.connChanged
 }
 
 func (c *Client) isConnected() bool {

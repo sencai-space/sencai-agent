@@ -47,6 +47,8 @@ const (
 	// most rescanMaxTries times for one command.
 	rescanConfirmAfter = 90 * time.Second
 	rescanMaxTries     = 5
+	// rescanBackoff is the rest after a try that did not settle.
+	rescanBackoff = 30 * time.Second
 )
 
 // applyProgressMsg is a non-final patch_apply_progress.
@@ -435,9 +437,15 @@ func (c *Client) startRescan(ctx context.Context, cid string, ack patchjournal.A
 	if !rescanOwed(ack) || !c.isConnected() {
 		return
 	}
+	// Without both scan capabilities (the leased set arrives after the connection, so right after an
+	// agent restart it may not be there yet) and both runners nothing can be requested: wait, and do
+	// not use up a try on it.
+	if !c.postScanPossible() {
+		return
+	}
 	t := c.trackOf(cid)
 	c.patch.mu.Lock()
-	if t.rescanning {
+	if t.rescanning || time.Now().Before(t.rescanRetryAt) {
 		c.patch.mu.Unlock()
 		return
 	}
@@ -448,66 +456,109 @@ func (c *Client) startRescan(ctx context.Context, cid string, ack patchjournal.A
 			c.patch.mu.Lock()
 			t.rescanning = false
 			c.patch.mu.Unlock()
-			c.kickPatchReporter() // a failed attempt is retried on the next tick, not in 2 s of idling
 		}()
-		c.runRescan(ctx, cid)
+		if delay := c.runRescan(ctx, cid); delay > 0 {
+			c.patch.mu.Lock()
+			t.rescanRetryAt = time.Now().Add(delay)
+			c.patch.mu.Unlock()
+		}
 	}()
 }
 
-func (c *Client) runRescan(ctx context.Context, cid string) {
+func (c *Client) rescanBackoffDelay() time.Duration {
+	if c.patch.rescanBackoff > 0 {
+		return c.patch.rescanBackoff
+	}
+	return rescanBackoff
+}
+
+// countRescanTry records one finished try; false when the ack file could not be written.
+func (c *Client) countRescanTry(cid string, closeIt bool) (tries int, ok bool) {
+	dir := c.patchDir()
+	c.patch.mu.Lock()
+	defer c.patch.mu.Unlock()
+	if _, err := dir.ReadJournal(cid); err != nil {
+		return 0, true // retired meanwhile: do not leave an ack file behind
+	}
+	ack, err := dir.ReadAck(cid)
+	if err != nil {
+		log.Printf("ws: patch: cid=%s: ack file: %v", trimLog(cid), err)
+		return 0, false
+	}
+	ack.ScanTries++
+	if closeIt {
+		ack.Scanned = true
+	}
+	if err := dir.WriteAck(cid, ack); err != nil {
+		log.Printf("ws: patch: cid=%s: ack file: %v", trimLog(cid), err)
+		return 0, false
+	}
+	return ack.ScanTries, true
+}
+
+// runRescan makes one try and returns how long the command should rest before the next one (0: no
+// rest needed). A try is counted (ScanTries) only when a scan was really requested, ran to its end
+// and the connection was up afterwards; a try that was cut short by the shutdown, by a lost
+// connection or by missing capabilities costs nothing.
+func (c *Client) runRescan(ctx context.Context, cid string) time.Duration {
 	dir := c.patchDir()
 	c.patch.mu.Lock()
 	ack, err := dir.ReadAck(cid)
 	if err != nil || !rescanOwed(ack) {
 		c.patch.mu.Unlock()
-		return
+		return 0
 	}
 	if ack.ScanTries >= rescanMaxTries {
+		// Real tries are used up. The close must reach the disk, otherwise this branch would run again
+		// on every tick: when it cannot be written, rest instead.
 		ack.Scanned = true
-		_ = dir.WriteAck(cid, ack)
+		werr := dir.WriteAck(cid, ack)
 		c.patch.mu.Unlock()
+		if werr != nil {
+			log.Printf("ws: patch: cid=%s: ack file: %v (retrying in %s)", trimLog(cid), werr, c.rescanBackoffDelay())
+			return c.rescanBackoffDelay()
+		}
 		log.Printf("ws: patch: cid=%s: the post-apply rescan could not be confirmed on a stable connection in %d tries, leaving it to the next scheduled scan", trimLog(cid), rescanMaxTries)
-		return
+		return 0
 	}
-	ack.ScanTries++
-	tries := ack.ScanTries
-	if err := dir.WriteAck(cid, ack); err != nil {
-		c.patch.mu.Unlock()
-		log.Printf("ws: patch: cid=%s: ack file: %v", trimLog(cid), err)
-		return
-	}
+	tries := ack.ScanTries + 1
 	c.patch.mu.Unlock()
 
-	gen := c.patch.connGen.Load()
+	gen, changed := c.connWatch()
 	stable := func() bool { return c.isConnected() && c.patch.connGen.Load() == gen }
-	if !c.PostApplyRescan(ctx) {
-		return // shut down, or the scans were not started
+	requested, done := c.PostApplyRescan(ctx)
+	switch {
+	case ctx.Err() != nil:
+		return 0
+	case !requested || !done:
+		return c.rescanBackoffDelay() // capabilities went away, or a run did not finish: not a try
+	case !c.isConnected():
+		return c.rescanBackoffDelay() // the reports were spooled; the next connection decides, no try is used
 	}
 	if stable() {
+		// A drop of the connection ends the wait at once; the delay is only the upper bound.
 		select {
 		case <-ctx.Done():
-			return
+			return 0
+		case <-changed:
 		case <-time.After(c.rescanConfirmDelay()):
 		}
 	}
 	if !stable() {
+		if !c.isConnected() {
+			return c.rescanBackoffDelay() // down now: the next connection starts a fresh try, none is used
+		}
+		if _, ok := c.countRescanTry(cid, false); !ok {
+			return c.rescanBackoffDelay()
+		}
 		log.Printf("ws: patch: cid=%s: the connection changed while the post-apply rescan was reported (try %d of %d), it will be repeated", trimLog(cid), tries, rescanMaxTries)
-		return
+		return c.rescanBackoffDelay()
 	}
-	c.patch.mu.Lock()
-	if _, err := dir.ReadJournal(cid); err != nil {
-		c.patch.mu.Unlock()
-		return // retired meanwhile: do not leave an ack file behind
-	}
-	cur, _ := dir.ReadAck(cid)
-	cur.Scanned = true
-	werr := dir.WriteAck(cid, cur)
-	c.patch.mu.Unlock()
-	if werr != nil {
-		log.Printf("ws: patch: cid=%s: ack file: %v", trimLog(cid), werr)
-		return
+	if _, ok := c.countRescanTry(cid, true); !ok {
+		return c.rescanBackoffDelay()
 	}
 	log.Printf("ws: patch: cid=%s: post-apply rescan reported on a stable connection (try %d)", trimLog(cid), tries)
+	return 0
 }
 
 // PostApplyRescan asks for a fresh inventory and a fresh patch scan after an apply and waits
@@ -516,12 +567,13 @@ func (c *Client) runRescan(ctx context.Context, cid string) {
 // on-demand scan command use the same ones), never through the collectors directly: two scans
 // of one kind must not run side by side, and a request that arrives while one runs queues
 // exactly one follow-up that starts after the request (internal/scanrun), which is the scan
-// whose collected_at can be later than the apply. It returns false when ctx ended first or
-// when nothing was requested.
-func (c *Client) PostApplyRescan(ctx context.Context) bool {
+// whose collected_at can be later than the apply. requested is false unless both scans could be asked
+// for (a capability or runner is missing); done is true when every run that was asked for ended
+// before ctx did.
+func (c *Client) PostApplyRescan(ctx context.Context) (requested, done bool) {
 	caps := c.effectiveCaps()
 	var wg sync.WaitGroup
-	var requested, incomplete atomic.Int32
+	var nreq, incomplete atomic.Int32
 	for _, name := range []string{fleetsig.ScanInventory, fleetsig.ScanPatches} {
 		need := scanCapability[name]
 		r := c.scans.get(name)
@@ -531,7 +583,7 @@ func (c *Client) PostApplyRescan(ctx context.Context) bool {
 		case r == nil:
 			log.Printf("ws: patch: post-apply %s scan not requested: no runner registered", name)
 		default:
-			requested.Add(1)
+			nreq.Add(1)
 			wg.Add(1)
 			go func(name string) {
 				defer wg.Done()
@@ -544,7 +596,7 @@ func (c *Client) PostApplyRescan(ctx context.Context) bool {
 		}
 	}
 	wg.Wait()
-	return requested.Load() > 0 && incomplete.Load() == 0
+	return nreq.Load() == 2, incomplete.Load() == 0
 }
 
 // ---- liveness and synthesis ------------------------------------------------------------
