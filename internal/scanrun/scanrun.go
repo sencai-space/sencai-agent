@@ -45,6 +45,15 @@ type Runner struct {
 	running bool
 	again   bool
 	runs    int
+	// completed counts the runs that have ended (normally or by a panic). A request
+	// is satisfied by the run with number target; see RequestWait.
+	completed int
+	waiters   []waiter
+}
+
+type waiter struct {
+	target int
+	ch     chan struct{}
 }
 
 // New returns a Runner that calls job with ctx. ctx is the process context: it ends
@@ -61,13 +70,42 @@ func (r *Runner) Name() string { return r.name }
 func (r *Runner) Request() Outcome {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	out, _ := r.requestLocked()
+	return out
+}
+
+// requestLocked is Request. It also returns the number of the run that answers the
+// request: the run it starts, or the one follow-up queued behind the active run.
+func (r *Runner) requestLocked() (Outcome, int) {
 	if r.running {
 		r.again = true
-		return Coalesced
+		return Coalesced, r.completed + 2
 	}
 	r.running = true
 	go r.loop()
-	return Started
+	return Started, r.completed + 1
+}
+
+// RequestWait is Request, but it also blocks until the run that answers the request
+// has ended, or ctx ends. done is true only when that run ended; a caller that needs
+// to know the result was produced (and handed to the upload) waits on it, a caller
+// that only wants a scan to happen uses Request.
+func (r *Runner) RequestWait(ctx context.Context) (out Outcome, done bool) {
+	r.mu.Lock()
+	out, target := r.requestLocked()
+	if r.completed >= target {
+		r.mu.Unlock()
+		return out, true
+	}
+	w := waiter{target: target, ch: make(chan struct{})}
+	r.waiters = append(r.waiters, w)
+	r.mu.Unlock()
+	select {
+	case <-w.ch:
+		return out, true
+	case <-ctx.Done():
+		return out, false
+	}
 }
 
 // Running reports whether a run is in flight.
@@ -92,6 +130,16 @@ func (r *Runner) loop() {
 		r.runOnce()
 
 		r.mu.Lock()
+		r.completed++
+		kept := r.waiters[:0]
+		for _, w := range r.waiters {
+			if w.target <= r.completed {
+				close(w.ch)
+			} else {
+				kept = append(kept, w)
+			}
+		}
+		r.waiters = kept
 		if r.again && r.ctx.Err() == nil {
 			r.again = false
 			r.mu.Unlock()

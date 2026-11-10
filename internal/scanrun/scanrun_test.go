@@ -201,3 +201,65 @@ func TestShutdownDropsTheQueuedFollowUp(t *testing.T) {
 		t.Fatalf("%d runs after shutdown, want 1: a queued run must not start once the process is stopping", r.Runs())
 	}
 }
+
+// RequestWait on an idle runner returns when the run it started has ended.
+func TestRequestWaitReturnsWhenTheStartedRunEnds(t *testing.T) {
+	g := newGatedJob(t)
+	r := New(context.Background(), "inventory", g.run)
+	res := make(chan bool, 1)
+	go func() { _, done := r.RequestWait(context.Background()); res <- done }()
+	g.waitStart()
+	select {
+	case <-res:
+		t.Fatal("RequestWait returned while the run was still active")
+	case <-time.After(50 * time.Millisecond):
+	}
+	g.release <- struct{}{}
+	select {
+	case done := <-res:
+		if !done {
+			t.Fatal("done = false for a run that ended")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RequestWait did not return after the run ended")
+	}
+}
+
+// A request that arrives during a run is answered by the follow-up, not by the run
+// that began before the request.
+func TestRequestWaitDuringARunWaitsForTheFollowUp(t *testing.T) {
+	g := newGatedJob(t)
+	r := New(context.Background(), "inventory", g.run)
+	r.Request()
+	g.waitStart()
+	res := make(chan bool, 1)
+	go func() { _, done := r.RequestWait(context.Background()); res <- done }()
+	time.Sleep(30 * time.Millisecond)
+	g.release <- struct{}{} // the first run ends: the request is NOT answered yet
+	g.waitStart()           // the follow-up started
+	select {
+	case <-res:
+		t.Fatal("RequestWait returned when only the run that began before the request ended")
+	case <-time.After(50 * time.Millisecond):
+	}
+	g.release <- struct{}{}
+	select {
+	case done := <-res:
+		if !done {
+			t.Fatal("done = false")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RequestWait did not return after the follow-up ended")
+	}
+}
+
+func TestRequestWaitGivesUpWhenItsContextEnds(t *testing.T) {
+	g := newGatedJob(t)
+	r := New(context.Background(), "inventory", g.run)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, done := r.RequestWait(ctx); done {
+		t.Fatal("done = true although the run never ended")
+	}
+	g.release <- struct{}{}
+}
