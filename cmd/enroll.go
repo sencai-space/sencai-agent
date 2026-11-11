@@ -210,6 +210,9 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if msg := consentRequiredMessage(resp.StatusCode, body); msg != "" {
+			return fmt.Errorf("%s", msg)
+		}
 		return fmt.Errorf("enroll failed: gateway returned %s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
 
@@ -374,4 +377,56 @@ func certMatchesAgent(certPEM, agentID string) error {
 		return fmt.Errorf("the issued certificate is for %q, but the gateway reported agent_id %q", c.Subject.CommonName, agentID)
 	}
 	return nil
+}
+
+// consentRequiredMessage turns the gateway's 409 root_agent_consent_required into a sentence a person can act on, or
+// returns "" for any other answer. The organization has to give a written consent to the root agent for the
+// environment the token was created for before a host can be enrolled; without this the user would see only a status
+// code and a JSON body. Only the safe fields of the body are used, stripped of control characters (the text is printed
+// on the customer's terminal).
+func consentRequiredMessage(status int, body []byte) string {
+	if status != http.StatusConflict {
+		return ""
+	}
+	var b struct {
+		Code        string `json:"code"`
+		AcceptPage  string `json:"accept_page"`
+		State       string `json:"state"`
+		Environment *struct {
+			Name string `json:"name"`
+		} `json:"environment"`
+	}
+	if json.Unmarshal(body, &b) != nil || b.Code != "root_agent_consent_required" {
+		return ""
+	}
+	clean := func(s string, max int) string {
+		s = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, s)
+		if len(s) > max {
+			s = s[:max]
+		}
+		return s
+	}
+	env := "this enrollment"
+	if b.Environment != nil && b.Environment.Name != "" {
+		env = "environment " + clean(b.Environment.Name, 128)
+	}
+	what := "is missing"
+	switch clean(b.State, 16) {
+	case "outdated":
+		what = "must be confirmed again (the text changed)"
+	case "withdrawn":
+		what = "was withdrawn"
+	}
+	msg := "enroll refused: the organization's consent to the root agent for " + env + " " + what + "; nothing was installed or changed on this host"
+	if page := clean(b.AcceptPage, 300); strings.HasPrefix(page, "https://") || strings.HasPrefix(page, "http://") {
+		msg += ". Give it at " + page + " and run the same command again (the token stays valid)"
+	} else {
+		msg += ". Ask an owner or admin of the organization to give it in the Sencai app (Environments), then run the same command again (the token stays valid)"
+	}
+	return msg
 }
