@@ -242,3 +242,43 @@ func TestUnitAndLibraryNamesFitTheBackendPatterns(t *testing.T) {
 		t.Fatal("units are cut at 128 bytes")
 	}
 }
+
+func linkExe(t *testing.T, proc string, pid int, target string) {
+	t.Helper()
+	if err := os.Symlink(target, filepath.Join(proc, fmt.Sprint(pid), "exe")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnitWhoseMainExecutableWasReplacedIsReported(t *testing.T) {
+	d, proc, _ := detector(t, "6.12.57-amd64", "")
+	// qemu-ga: no deleted library, but the binary itself was replaced by the upgrade.
+	writeProc(t, proc, 100, "qemu-ga", "0::/system.slice/qemu-guest-agent.service", mapLine("/usr/lib/x86_64-linux-gnu/libc.so.6"))
+	linkExe(t, proc, 100, "/usr/sbin/qemu-ga (deleted)")
+	// a running, unchanged binary
+	writeProc(t, proc, 200, "sshd", "0::/system.slice/ssh.service", mapLine("/usr/lib/x86_64-linux-gnu/libc.so.6"))
+	linkExe(t, proc, 200, "/usr/sbin/sshd")
+	// deleted binaries that are not package files
+	writeProc(t, proc, 300, "tool", "0::/system.slice/tool.service")
+	linkExe(t, proc, 300, "/tmp/tool (deleted)")
+	writeProc(t, proc, 301, "memfd", "0::/system.slice/memfd.service")
+	linkExe(t, proc, 301, "/memfd:x (deleted)")
+	writeProc(t, proc, 302, "home", "0::/system.slice/home.service")
+	linkExe(t, proc, 302, "/home/u/bin/x (deleted)")
+	r := d.Detect(context.Background())
+	want := []Unit{{Unit: "qemu-guest-agent.service", Processes: 1, Libs: []string{"qemu-ga"}}}
+	if !reflect.DeepEqual(r.Units, want) {
+		t.Fatalf("units = %+v\nwant %+v", r.Units, want)
+	}
+}
+
+func TestDeletedExeAndDeletedLibraryOfOneUnitAreMerged(t *testing.T) {
+	d, proc, _ := detector(t, "6.12.57-amd64", "")
+	writeProc(t, proc, 100, "mongod", "0::/system.slice/mongod.service", mapLine("/usr/lib/x86_64-linux-gnu/libssl.so.3 (deleted)"))
+	linkExe(t, proc, 100, "/usr/bin/mongod (deleted)")
+	r := d.Detect(context.Background())
+	want := []Unit{{Unit: "mongod.service", Processes: 1, Libs: []string{"libssl.so.3", "mongod"}}}
+	if !reflect.DeepEqual(r.Units, want) {
+		t.Fatalf("units = %+v\nwant %+v", r.Units, want)
+	}
+}

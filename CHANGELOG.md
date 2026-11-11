@@ -8,6 +8,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed (2026-11-11 - restart-needed, replaced main executable)
+
+- **`restartneeded` also reports a unit whose main executable was replaced.** Units were found only through deleted shared libraries in `/proc/<pid>/maps`, so a service upgraded together with its own package (live proof: `qemu-guest-agent`, `/proc/<pid>/exe -> /usr/sbin/qemu-ga (deleted)`, restart deferred by policy-rc.d) came back with `restart.units []`. A process whose `/proc/<pid>/exe` readlink ends in ` (deleted)` and points at a system binary directory (the executable counterpart of the library-path rule; scratch, memfd and home paths are ignored) is now mapped to its systemd unit like the library case, with the binary's base name in `libs`. Like the library case, the check is host-state based, not scoped to one transaction.
+
 ### Added (2026-11-10 - dev reference build)
 
 - **`scripts/build-dev-reference.sh`: a DEV REFERENCE BUILD for test machines on dev.** Compiles the public half of the dev fleet signing key (Vault Transit `fleet-command`, kid pinned from the `fleet-trust` ConfigMap's `*devkey*` line and checked against the PEM) into the binary as ONE extra command key, so a test host accepts the dev backend's signed commands without `SENCAI_AGENT_ALLOW_EXTRA_KEYS` or `extra-command-keys.pub`. Built with the Go tag `devtrust` (`internal/fleetsig/devtrust_on.go`; a normal build has `devtrust_off.go` and is unchanged), version `<base>-devref.<commit>`, linux amd64 + arm64 into a directory outside the repository, with `SHA256SUMS` and `BUILDINFO`. The key file `internal/fleetsig/dev-command-keys.pub` is generated, git-ignored and removed when the script ends; a wrong or missing pin makes the key set unusable (fail closed).

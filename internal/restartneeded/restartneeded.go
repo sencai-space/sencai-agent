@@ -223,6 +223,11 @@ func (d Detector) units(ctx context.Context, r *Result) {
 		}
 		seen++
 		libs := deletedLibs(filepath.Join(d.ProcRoot, name, "maps"))
+		if exe := deletedExe(filepath.Join(d.ProcRoot, name, "exe")); exe != "" {
+			// The main executable itself was replaced (an upgrade of the service's own
+			// package): the running process still executes the old binary.
+			libs = append(libs, exe)
+		}
 		if len(libs) == 0 {
 			continue
 		}
@@ -286,6 +291,33 @@ func deletedLibs(mapsPath string) []string {
 		}
 	}
 	return out
+}
+
+// isExecutablePath reports whether p is a binary under the system directories a package
+// installs to (the executable counterpart of isLibraryPath). Scratch files, memfd and home
+// directories are not package files and are ignored.
+func isExecutablePath(p string) bool {
+	for _, pre := range []string{"/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/usr/lib/", "/usr/lib64/", "/usr/local/bin/", "/usr/local/sbin/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/"} {
+		if strings.HasPrefix(p, pre) {
+			return true
+		}
+	}
+	return false
+}
+
+// deletedExe returns the sanitized base name of the process executable when
+// /proc/<pid>/exe points at a system binary that was deleted or replaced on disk
+// (readlink ends in " (deleted)"), else "".
+func deletedExe(exePath string) string {
+	t, err := os.Readlink(exePath)
+	if err != nil || !strings.HasSuffix(t, " (deleted)") {
+		return "" // not readable (kernel thread, other user) or not deleted
+	}
+	t = strings.TrimSuffix(t, " (deleted)")
+	if !isExecutablePath(t) {
+		return ""
+	}
+	return SanitizeLib(filepath.Base(t))
 }
 
 // SanitizeUnit makes a unit or command name fit what the backend stores, [A-Za-z0-9@_.:\\-]
