@@ -8,7 +8,7 @@ import (
 func TestConsentRequiredMessage(t *testing.T) {
 	body := []byte(`{"error":"x","code":"root_agent_consent_required","state":"none","accept_page":"https://app.example.test/gravity/environments/e?rootAgentConsent=1","environment":{"documentId":"e","name":"Prod\nuction"}}`)
 	got := consentRequiredMessage(409, body)
-	for _, want := range []string{"environment Production", "is missing", "https://app.example.test/gravity/environments/e?rootAgentConsent=1", "nothing was installed"} {
+	for _, want := range []string{"environment Production", "is missing", "https://app.example.test/gravity/environments/e?rootAgentConsent=1", "this host is not enrolled"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("message lacks %q: %s", want, got)
 		}

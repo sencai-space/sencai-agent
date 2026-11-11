@@ -422,7 +422,7 @@ func consentRequiredMessage(status int, body []byte) string {
 	case "withdrawn":
 		what = "was withdrawn"
 	}
-	msg := "enroll refused: the organization's consent to the root agent for " + env + " " + what + "; nothing was installed or changed on this host"
+	msg := "enroll refused: the organization's consent to the root agent for " + env + " " + what + "; this host is not enrolled and the agent is not started"
 	if page := clean(b.AcceptPage, 300); strings.HasPrefix(page, "https://") || strings.HasPrefix(page, "http://") {
 		msg += ". Give it at " + page + " and run the same command again (the token stays valid)"
 	} else {
