@@ -56,6 +56,9 @@ jobs:
             -o sencai-agent .
           ./sencai-agent --version || true
 
+      - name: No dev reference build in the package
+        run: bash scripts/check-no-dev-reference.sh --tree ./sencai-agent
+
       # Pinned release tarball + SHA-256 (same as release.yml): the old installer-script host
       # (install.goreleaser.com) no longer resolves.
       - name: Install nfpm

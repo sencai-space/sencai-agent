@@ -35,7 +35,7 @@ jobs:
       - name: install.sh signature verification (openssl path, real cosign fixture)
         run: bash scripts/test-install-verify.sh
       - name: shellcheck
-        run: shellcheck install.sh scripts/check-pinned-key.sh scripts/check-fleet-keys.sh scripts/test-check-fleet-keys.sh scripts/test-install-verify.sh
+        run: shellcheck install.sh scripts/check-pinned-key.sh scripts/check-fleet-keys.sh scripts/test-check-fleet-keys.sh scripts/test-install-verify.sh scripts/check-no-dev-reference.sh scripts/build-dev-reference.sh
       # internal/secretdelivery has root-only negative tests (files owned by
       # another uid, symlink and permission refusals) that SKIP for the
       # unprivileged runner user -- so the step above runs them as skips and

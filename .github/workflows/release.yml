@@ -197,6 +197,12 @@ jobs:
           done
           ls -l dist/
 
+      # A DEV REFERENCE BUILD (scripts/build-dev-reference.sh, Go tag devtrust) carries the dev
+      # fleet key. Nothing in this workflow sets that tag; this step makes sure that a stray
+      # GOFLAGS, a dev key file in the tree or a dev version can never reach a signed release.
+      - name: No dev reference build in the release
+        run: bash scripts/check-no-dev-reference.sh --tree dist/sencai-agent-linux-amd64 dist/sencai-agent-linux-arm64
+
       # --- Distro packages ---------------------------------------------------
       #
       # Folded in from the old package.yml, which triggered on the same 'v*' tag
