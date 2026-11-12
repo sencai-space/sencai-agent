@@ -8,6 +8,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+## [0.3.3] — 2026-11-12
+
 ### Fixed (2026-11-11 - restart-needed, replaced main executable)
 
 - **`restartneeded` also reports a unit whose main executable was replaced.** Units were found only through deleted shared libraries in `/proc/<pid>/maps`, so a service upgraded together with its own package (live proof: `qemu-guest-agent`, `/proc/<pid>/exe -> /usr/sbin/qemu-ga (deleted)`, restart deferred by policy-rc.d) came back with `restart.units []`. A process whose `/proc/<pid>/exe` readlink ends in ` (deleted)` and points at a system binary directory (the executable counterpart of the library-path rule; scratch, memfd and home paths are ignored) is now mapped to its systemd unit like the library case, with the binary's base name in `libs`. Like the library case, the check is host-state based, not scoped to one transaction.
