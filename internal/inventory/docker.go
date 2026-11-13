@@ -112,11 +112,24 @@ type dockerContainerResponse struct {
 // fails — that is a genuine, unexpected anomaly worth surfacing, not a
 // "no Docker" case.
 func CollectDocker(ctx context.Context, socketPath string) (*DockerInfo, error) {
+	info, _, err := collectDocker(ctx, socketPath)
+	return info, err
+}
+
+// DockerUnreachable is the value of ScanResult.DockerUnavailable when a Docker socket file EXISTS on the host but nothing
+// usable answers on it (a permission error, a stale socket of a stopped daemon). It is NOT set when there is no socket at all:
+// that is a host without Docker, a normal state. The difference matters downstream: a host with an unreachable engine may be
+// running containers whose images are therefore not scanned (VM-202).
+const DockerUnreachable = "unreachable"
+
+// collectDocker is CollectDocker plus the reason the Docker block is absent: "" when there is no socket (no Docker) or the
+// block was collected, DockerUnreachable when the socket exists but did not answer.
+func collectDocker(ctx context.Context, socketPath string) (*DockerInfo, string, error) {
 	socketPath = resolveDockerSocketPath(socketPath)
 
 	if _, err := os.Stat(socketPath); err != nil {
 		log.Printf("inventory: docker socket %q not found, skipping Docker BOM collection: %v", socketPath, err)
-		return nil, nil
+		return nil, "", nil
 	}
 
 	client := &http.Client{
@@ -137,15 +150,15 @@ func CollectDocker(ctx context.Context, socketPath string) (*DockerInfo, error) 
 		// this is the "Docker isn't actually available" case, not a
 		// mid-scan anomaly, so it degrades the same as a missing socket.
 		log.Printf("inventory: docker socket %q present but unreachable, skipping Docker BOM collection: %v", socketPath, err)
-		return nil, nil
+		return nil, DockerUnreachable, nil
 	}
 
 	containers, err := dockerContainers(ctx, client)
 	if err != nil {
-		return nil, fmt.Errorf("docker: list containers: %w", err)
+		return nil, "", fmt.Errorf("docker: list containers: %w", err)
 	}
 
-	return &DockerInfo{Version: version, Containers: containers}, nil
+	return &DockerInfo{Version: version, Containers: containers}, "", nil
 }
 
 func dockerVersion(ctx context.Context, client *http.Client) (string, error) {

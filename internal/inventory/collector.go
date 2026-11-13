@@ -65,6 +65,11 @@ type ScanResult struct {
 	// these two states as interchangeable; see CollectDocker's doc comment.
 	Docker *DockerInfo `json:"docker,omitempty"`
 
+	// DockerUnavailable is "unreachable" when a Docker socket exists on the host but did not answer (permission error, stale
+	// socket), so the Docker block is missing although containers may be running. Empty for a host without Docker and for a
+	// host whose Docker was collected. Without it the backend cannot tell this host from one without containers (VM-202).
+	DockerUnavailable string `json:"docker_unavailable,omitempty"`
+
 	// KubernetesVersion is empty when this host does not run a kubelet
 	// node agent (also the common case) — see CollectKubernetesNodeVersion.
 	// Node-level, not cluster-level: unrelated to k8s-agent's own separate
@@ -125,11 +130,12 @@ func collect(ctx context.Context, s sys, dockerSocketPath string) ScanResult {
 	// Docker/Kubernetes BOM. A missing/unreachable Docker or absent kubelet
 	// is a normal state (nil / "", no error) — only a genuine mid-scan
 	// failure against a Docker daemon we know IS present gets surfaced.
-	if dockerInfo, err := CollectDocker(ctx, dockerSocketPath); err != nil {
+	if dockerInfo, unavailable, err := collectDocker(ctx, dockerSocketPath); err != nil {
 		log.Printf("inventory: docker BOM collection failed: %v", err)
 		res.Error = appendError(res.Error, fmt.Sprintf("docker: %v", err))
 	} else {
 		res.Docker = dockerInfo
+		res.DockerUnavailable = unavailable
 	}
 
 	if kv, err := CollectKubernetesNodeVersion(ctx); err != nil {

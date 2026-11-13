@@ -322,3 +322,39 @@ func TestCollectDocker_UnexpectedImageIDNeverReachesTheURL(t *testing.T) {
 		}
 	}
 }
+
+// VM-202: only a socket that exists and does not answer is reported as unreachable; no socket at all is a host without Docker.
+func TestCollectDocker_ReasonDistinguishesNoDockerFromUnreachableDocker(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "does-not-exist.sock")
+	info, reason, err := collectDocker(context.Background(), missing)
+	if err != nil || info != nil || reason != "" {
+		t.Fatalf("no socket: info=%v reason=%q err=%v, want nil, empty reason, nil", info, reason, err)
+	}
+
+	sockPath := filepath.Join(t.TempDir(), "stale.sock")
+	l, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	// Go removes the socket file when a listener closes; keep it, as a stopped daemon leaves it behind.
+	l.(*net.UnixListener).SetUnlinkOnClose(false)
+	l.Close()
+	info, reason, err = collectDocker(context.Background(), sockPath)
+	if err != nil || info != nil || reason != DockerUnreachable {
+		t.Fatalf("stale socket: info=%v reason=%q err=%v, want nil, %q, nil", info, reason, err, DockerUnreachable)
+	}
+}
+
+func TestScanResult_DockerUnavailableIsOmittedWhenEmpty(t *testing.T) {
+	b, err := json.Marshal(ScanResult{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "docker_unavailable") {
+		t.Fatalf("an empty reason must not be serialised (the golden inventory frame stays byte-identical): %s", b)
+	}
+	b, _ = json.Marshal(ScanResult{DockerUnavailable: DockerUnreachable})
+	if !strings.Contains(string(b), `"docker_unavailable":"unreachable"`) {
+		t.Fatalf("the reason is missing from %s", b)
+	}
+}

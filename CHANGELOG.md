@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added (VM-202, 2026-11-13)
+- `inventory_result` carries `docker_unavailable: "unreachable"` when a Docker socket exists on the host but nothing usable answers on it (a permission error, a stale socket of a stopped daemon), so the missing `docker` block is no longer the same as a host without containers. The key is omitted otherwise (a missing socket is a host without Docker; the golden frame is unchanged). `CollectDocker` keeps its signature. The backend does not read the key yet; it ignores unknown members.
+
 ## [0.3.3] — 2026-11-12
 
 ### Fixed (2026-11-11 - restart-needed, replaced main executable)
