@@ -8,6 +8,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+## [0.3.4] — 2026-11-14
+
 ### Added (VM-103, 2026-11-14)
 - **The inventory v2 `host` object carries the host's own addresses and, on AWS, its instance id.** `network_addresses` (global-unicast interface addresses without loopback, link-local, multicast and container or pod network interfaces, sorted, at most 16), `provider` (`aws`) and `provider_instance_id` (`i-...`, read from `board_asset_tag` when `sys_vendor` is `Amazon EC2`; no network request). All three are omitted when empty, so the inventory frame of a host that reports nothing stays byte-identical (golden file unchanged). Hetzner, GCP, Azure and DigitalOcean are deliberately not read: their id is not in a firmware field that was verified. sencai-backend uses the keys to suggest which cloud instance a host is (`internal/agentvmlink`). Needs a release of the agent to take effect; not released.
 
