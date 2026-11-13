@@ -182,6 +182,17 @@ func (c *Client) workStart() func() {
 	return func() { c.workN.Add(-1) }
 }
 
+// TrackWork marks one unit of work that is not a command (a scan job started by the
+// daily timer or an on-demand request) as running, exactly like workStart does for
+// exec, runbooks and patches, so a commanded update waits for it (VM-204 debt). Call
+// the returned func when the job ends; it is safe on a nil Client and returns a no-op.
+func (c *Client) TrackWork() func() {
+	if c == nil {
+		return func() {}
+	}
+	return c.workStart()
+}
+
 func (c *Client) busy() bool {
 	if c.workN.Load() > 0 {
 		return true

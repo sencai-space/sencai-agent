@@ -175,3 +175,23 @@ func TestScanWithoutARunnerIsLoggedNotFatal(t *testing.T) {
 	p.pushFrame(t, a.frame(t, "scan", "scan-1", `{"scans":["inventory"]}`, nil))
 	waitFor(t, "the log line", func() bool { return strings.Contains(logs.String(), "no runner") })
 }
+
+// VM-204 debt: a scan is work an update has to wait for. TrackWork is what cmd/start.go
+// puts around every scan job, so the work counter (and so busy(), which the update's
+// drain waits on) is non-zero for exactly as long as the job runs.
+func TestTrackWorkMakesTheClientBusyWhileAScanRuns(t *testing.T) {
+	c := &Client{}
+	if c.busy() {
+		t.Fatal("a fresh client must not be busy")
+	}
+	done := c.TrackWork()
+	if !c.busy() {
+		t.Fatal("a tracked scan must make the client busy, otherwise an update does not wait for it")
+	}
+	done()
+	if c.busy() {
+		t.Fatal("the client must be idle again once the scan ended")
+	}
+	var nilClient *Client
+	nilClient.TrackWork()() // a nil client (a test, a build without a gateway) must not panic
+}

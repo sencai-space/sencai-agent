@@ -95,6 +95,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 
 	// Patch scan.
 	patchRunner := scanrun.New(ctx, "patches", func(ctx context.Context) {
+		defer client.TrackWork()() // an update waits for a running scan (VM-204)
 		result := patch.Scan(ctx)
 		if result.Error != "" {
 			log.Printf("patch scan error: %s", result.Error)
@@ -110,6 +111,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 
 	// Software inventory.
 	inventoryRunner := scanrun.New(ctx, "inventory", func(ctx context.Context) {
+		defer client.TrackWork()() // an update waits for a running scan (VM-204)
 		result := inventory.Collect(ctx, cfg.DockerSocketPath)
 		if result.Error != "" {
 			log.Printf("inventory scan error: %s", result.Error)
@@ -138,6 +140,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 		log.Println("cis: lynis not installed, skipping CIS scans")
 	} else {
 		cisRunner := scanrun.New(ctx, "cis", func(ctx context.Context) {
+			defer client.TrackWork()() // an update waits for a running scan (VM-204)
 			result := cis.Run(ctx)
 			if result.Error != "" {
 				log.Printf("cis scan error: %s", result.Error)
