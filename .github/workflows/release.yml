@@ -259,11 +259,13 @@ jobs:
         run: |
           # install.sh is mirrored to the bucket; customers curl it from there.
           cp install.sh dist/install.sh
+          # The pre-install check for on-premise hosts (read-only), mirrored next to install.sh.
+          cp scripts/onprem-preflight.sh dist/onprem-preflight.sh
           cd dist
           # Bare filenames, no ./ prefix: install.sh greps this manifest for the
           # binary name and takes field 1.
           sha256sum sencai-agent-linux-* sencai-agent_*.deb sencai-agent_*.rpm \
-                    sbom.spdx.json install.sh > checksums.txt
+                    sbom.spdx.json install.sh onprem-preflight.sh > checksums.txt
           cat checksums.txt
 
       # --- Authenticate to GCP ----------------------------------------------
@@ -315,7 +317,7 @@ jobs:
           # below would then look for `sencai-agent-linux-amd64.sig.sig` and fail.
           for f in sencai-agent-linux-amd64 sencai-agent-linux-arm64 \
                    sencai-agent_*.deb sencai-agent_*.rpm \
-                   sbom.spdx.json install.sh checksums.txt; do
+                   sbom.spdx.json install.sh onprem-preflight.sh checksums.txt; do
             echo "signing ${f}"
             cosign sign-blob --yes --key "${KMS_KEY_URI}" \
               --output-signature "${f}.sig" "${f}"
@@ -338,7 +340,7 @@ jobs:
           # `sencai-agent-linux-*` glob would also pick up `sencai-agent-linux-amd64.sig`).
           for f in sencai-agent-linux-amd64 sencai-agent-linux-arm64 \
                    sencai-agent_*.deb sencai-agent_*.rpm \
-                   sbom.spdx.json install.sh checksums.txt; do
+                   sbom.spdx.json install.sh onprem-preflight.sh checksums.txt; do
             if cosign verify-blob --key cosign.pub --signature "${f}.sig" "${f}"; then
               echo "OK  ${f}"
             else
@@ -356,7 +358,7 @@ jobs:
           expected="sencai-agent-linux-amd64 sencai-agent-linux-arm64
                     sencai-agent_${NUMERIC}_amd64.deb sencai-agent_${NUMERIC}_arm64.deb
                     sencai-agent_${NUMERIC}_amd64.rpm sencai-agent_${NUMERIC}_arm64.rpm
-                    checksums.txt cosign.pub sbom.spdx.json install.sh"
+                    checksums.txt cosign.pub sbom.spdx.json install.sh onprem-preflight.sh"
           missing=0
           for f in $expected; do
             [ -s "$f" ] || { echo "::error::missing or empty artifact: $f"; missing=1; }

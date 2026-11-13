@@ -101,6 +101,7 @@ claimed anywhere. This is a systemd daemon; there is no macOS or Windows build.
 | `cosign.pub` | the public key, exported from KMS |
 | `sbom.spdx.json` | SBOM, checksummed and signed like everything else |
 | `install.sh` | mirrored so the `curl \| bash` install works |
+| `onprem-preflight.sh` | read-only pre-install check for on-premise hosts, checksummed and signed like `install.sh` (from the first release after VM-D03) |
 
 Published to the GitHub Release, to
 `gs://sencai-agent-downloads/<version>/`, and (stable only) to

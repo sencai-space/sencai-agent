@@ -14,6 +14,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 ### Added (VM-202, 2026-11-13)
 - `inventory_result` carries `docker_unavailable: "unreachable"` when a Docker socket exists on the host but nothing usable answers on it (a permission error, a stale socket of a stopped daemon), so the missing `docker` block is no longer the same as a host without containers. The key is omitted otherwise (a missing socket is a host without Docker; the golden frame is unchanged). `CollectDocker` keeps its signature. The backend does not read the key yet; it ignores unknown members.
 
+### Added (VM-D03, 2026-11-13)
+- `scripts/onprem-preflight.sh`: a read-only pre-install check for on-premise hosts (operating system, architecture, systemd, `curl`, signature verifier, clock, DNS, HTTPS to the download mirror, TCP/TLS to the gateway through `HTTPS_PROXY`/`NO_PROXY`, `endoflife.date`; prints the gateway certificate fingerprint; credentials in the proxy URL are never printed; exit 0/1/2). Exercised against the production gateway and mirror, a closed port, an unresolvable host, an `https://` proxy, a dead proxy and a working CONNECT proxy. README section "On-premise hosts: check before you install". `release.yml` stages, checksums, signs and verifies it next to `install.sh`, so the next release mirrors it at `/latest/onprem-preflight.sh` (not yet on the mirror; no release was cut for this).
+
 ## [0.3.3] — 2026-11-12
 
 ### Fixed (2026-11-11 - restart-needed, replaced main executable)

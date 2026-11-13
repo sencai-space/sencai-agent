@@ -549,6 +549,28 @@ gateway's address, not the proxy's, so isolating a host that reaches the gateway
 proxy cuts that channel and `quarantine_release` cannot arrive; the `iptables` rules tagged
 `sencai-quarantine-<agent id>` then have to be removed on the host by hand.
 
+### On-premise hosts: check before you install
+
+A server in your own network (behind a firewall, perhaps behind a proxy) can be checked
+before anything is installed with `scripts/onprem-preflight.sh`. It is read-only: it
+checks the operating system, architecture, systemd, the tools the installer needs
+(`curl`, `cosign` or `openssl`+`base64`), the clock, DNS, HTTPS to the download mirror,
+TCP/TLS to the gateway (through `HTTPS_PROXY` when one is set, with `NO_PROXY`
+honoured) and `endoflife.date`, and prints the SHA-256 fingerprint of the gateway
+certificate it sees, which must equal the one in your install command.
+
+```bash
+# from the release mirror (published with the first release after VM-D03; not yet there before that):
+curl -fsSL https://sencai-agent-downloads.hel1.your-objectstorage.com/latest/onprem-preflight.sh | bash
+# from a checkout (before that release):
+bash scripts/onprem-preflight.sh [--gateway URL] [--download-base URL] [--skip-eol]
+```
+
+Exit code `0` = nothing blocks the installation, `1` = at least one `[FAIL]`. The
+network requirements, the proxy and mirror options and what the agent does and does
+not do are in the customer documentation, "Installing the agent on-premise"
+(`docs.sencai.space/fleet/onprem-install/`).
+
 ### Kubernetes agent — environment variables only
 
 `cmd/k8sagent` **has no `config.yaml`** or anything under `/etc`. It reads only these
