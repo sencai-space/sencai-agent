@@ -2,10 +2,13 @@ package inventory
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
+	"net/netip"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -233,5 +236,100 @@ func TestReadFileBoundedCaps(t *testing.T) {
 	b, err := readFileBounded(p)
 	if err != nil || len(b) != maxHostFileBytes {
 		t.Fatalf("len=%d err=%v, want %d bytes", len(b), err, maxHostFileBytes)
+	}
+}
+
+func addr(t *testing.T, name, a string) ifaceAddr {
+	t.Helper()
+	p, err := netip.ParseAddr(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ifaceAddr{Name: name, Addr: p}
+}
+
+func TestCollectNetworkAddressesKeepsOnlyTheHostsOwnRoutableLookingAddresses(t *testing.T) {
+	f := &fakeSys{}
+	s := f.sys()
+	s.interfaceAddrs = func() ([]ifaceAddr, error) {
+		return []ifaceAddr{
+			addr(t, "lo", "127.0.0.1"),
+			addr(t, "lo", "::1"),
+			addr(t, "eth0", "203.0.113.7"),
+			addr(t, "eth0", "203.0.113.7"), // duplicate
+			addr(t, "eth0", "10.0.0.5"),
+			addr(t, "eth0", "fe80::1"), // link-local
+			addr(t, "eth0", "2001:db8::5"),
+			addr(t, "eth0", "224.0.0.1"), // multicast
+			addr(t, "docker0", "172.17.0.1"),
+			addr(t, "veth1234", "10.244.1.1"),
+			addr(t, "cni0", "10.42.0.1"),
+			addr(t, "flannel.1", "10.42.1.0"),
+			addr(t, "br-abc", "172.18.0.1"),
+		}, nil
+	}
+	got := collectNetworkAddresses(s)
+	want := []string{"10.0.0.5", "2001:db8::5", "203.0.113.7"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+func TestCollectNetworkAddressesIsCappedAndFailsQuietly(t *testing.T) {
+	f := &fakeSys{}
+	s := f.sys()
+	s.interfaceAddrs = func() ([]ifaceAddr, error) {
+		var all []ifaceAddr
+		for i := 1; i <= 40; i++ {
+			all = append(all, addr(t, "eth0", "198.51.100."+strconv.Itoa(i)))
+		}
+		return all, nil
+	}
+	if got := collectNetworkAddresses(s); len(got) != maxNetworkAddresses {
+		t.Fatalf("len = %d, want %d", len(got), maxNetworkAddresses)
+	}
+	s.interfaceAddrs = func() ([]ifaceAddr, error) { return nil, errors.New("boom") }
+	if got := collectNetworkAddresses(s); got != nil {
+		t.Fatalf("an error must give no addresses, got %v", got)
+	}
+	s.interfaceAddrs = nil
+	if got := collectNetworkAddresses(s); got != nil {
+		t.Fatalf("no reader must give no addresses, got %v", got)
+	}
+}
+
+func TestCollectProviderReadsAnAwsNitroInstanceIDAndNothingElse(t *testing.T) {
+	cases := []struct {
+		name         string
+		files        map[string]string
+		wantProv, id string
+	}{
+		{"nitro", map[string]string{dmiSysVendorPath: "Amazon EC2\n", dmiBoardAssetTagPath: "i-0123456789abcdef0\n"}, "aws", "i-0123456789abcdef0"},
+		{"nitro, upper case tag", map[string]string{dmiSysVendorPath: "Amazon EC2", dmiBoardAssetTagPath: "I-0123456789ABCDEF0"}, "aws", "i-0123456789abcdef0"},
+		{"aws without a usable tag", map[string]string{dmiSysVendorPath: "Amazon EC2", dmiBoardAssetTagPath: "Not Specified"}, "aws", ""},
+		{"aws, tag unreadable", map[string]string{dmiSysVendorPath: "Amazon EC2"}, "aws", ""},
+		{"a tag that is not an instance id", map[string]string{dmiSysVendorPath: "Amazon EC2", dmiBoardAssetTagPath: "i-123; rm -rf /"}, "aws", ""},
+		{"hetzner is not read", map[string]string{dmiSysVendorPath: "Hetzner", dmiBoardAssetTagPath: "i-0123456789abcdef0"}, "", ""},
+		{"an unknown vendor with an AWS-looking tag", map[string]string{dmiSysVendorPath: "QEMU", dmiBoardAssetTagPath: "i-0123456789abcdef0"}, "", ""},
+		{"no firmware tables", map[string]string{}, "", ""},
+	}
+	for _, c := range cases {
+		f := &fakeSys{files: c.files}
+		p, id := collectProvider(f.sys())
+		if p != c.wantProv || id != c.id {
+			t.Errorf("%s: got (%q, %q), want (%q, %q)", c.name, p, id, c.wantProv, c.id)
+		}
+	}
+}
+
+func TestHostFactsNewFieldsAreOmittedWhenEmpty(t *testing.T) {
+	b, err := json.Marshal(&HostFacts{RebootRequiredPackages: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"network_addresses", "provider", "provider_instance_id"} {
+		if strings.Contains(string(b), k) {
+			t.Fatalf("%s must be omitted when empty (the golden inventory frame stays byte-identical): %s", k, b)
+		}
 	}
 }

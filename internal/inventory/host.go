@@ -5,9 +5,12 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -25,6 +28,16 @@ type HostFacts struct {
 	RebootRequiredPackages []string `json:"reboot_required_packages"`
 	K3sVersion             string   `json:"k3s_version"`
 	ContainerdVersion      string   `json:"containerd_version"`
+	// NetworkAddresses are the host's own global-unicast interface addresses (no loopback, link-local,
+	// multicast; none of a container bridge or a pod network), without prefix length, sorted, at most
+	// maxNetworkAddresses. The backend uses them to suggest which cloud instance this host is (VM-103);
+	// a private address alone never decides that. Omitted when none could be read.
+	NetworkAddresses []string `json:"network_addresses,omitempty"`
+	// Provider and ProviderInstanceID say which cloud provider the host runs at and the machine's id there,
+	// read from the firmware tables the provider fills (no network request). Today only AWS (Nitro) is
+	// read: "aws" and the "i-..." id. Both omitted when the host is not recognised; a fact is never guessed.
+	Provider           string `json:"provider,omitempty"`
+	ProviderInstanceID string `json:"provider_instance_id,omitempty"`
 }
 
 // OSInfo is the subset of os-release(5) the matcher needs.
@@ -74,6 +87,14 @@ type sys struct {
 	run      func(ctx context.Context, name string, args ...string) ([]byte, error)
 	readFile func(path string) ([]byte, error)
 	stat     func(path string) error
+	// interfaceAddrs lists "interface name, address" pairs of the host. Nil in tests that do not care.
+	interfaceAddrs func() ([]ifaceAddr, error)
+}
+
+// ifaceAddr is one address of one network interface.
+type ifaceAddr struct {
+	Name string
+	Addr netip.Addr
 }
 
 var hostSys = sys{
@@ -85,6 +106,35 @@ var hostSys = sys{
 		_, err := os.Stat(path)
 		return err
 	},
+	interfaceAddrs: osInterfaceAddrs,
+}
+
+// osInterfaceAddrs reads the addresses of every interface from the kernel.
+func osInterfaceAddrs() ([]ifaceAddr, error) {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var out []ifaceAddr
+	for _, ifc := range ifs {
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if addr, ok := netip.AddrFromSlice(ip); ok {
+				out = append(out, ifaceAddr{Name: ifc.Name, Addr: addr.Unmap()})
+			}
+		}
+	}
+	return out, nil
 }
 
 // readFileBounded reads at most maxHostFileBytes of a file.
@@ -172,7 +222,82 @@ func collectHost(ctx context.Context, s sys, manager string) *HostFacts {
 		}
 	}
 
+	h.NetworkAddresses = collectNetworkAddresses(s)
+	h.Provider, h.ProviderInstanceID = collectProvider(s)
+
 	return h
+}
+
+const (
+	maxNetworkAddresses = 16
+
+	dmiSysVendorPath     = "/sys/class/dmi/id/sys_vendor"
+	dmiBoardAssetTagPath = "/sys/class/dmi/id/board_asset_tag"
+)
+
+// containerNetworkPrefixes are interfaces of container runtimes and pod networks. Their addresses are
+// private and identical on many hosts, so they identify nothing and only make noise.
+var containerNetworkPrefixes = []string{"docker", "br-", "veth", "cni", "flannel", "cali", "cilium", "kube-", "weave", "virbr", "lxc", "podman", "tunl", "vxlan"}
+
+// awsInstanceID is the shape of an EC2 instance id (8 or 17 hex digits after "i-").
+var awsInstanceID = regexp.MustCompile(`^i-(?:[0-9a-f]{8}|[0-9a-f]{17})$`)
+
+// collectNetworkAddresses returns the host's own routable-looking addresses (see HostFacts.NetworkAddresses).
+func collectNetworkAddresses(s sys) []string {
+	if s.interfaceAddrs == nil {
+		return nil
+	}
+	all, err := s.interfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, ia := range all {
+		a := ia.Addr
+		if !a.IsGlobalUnicast() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsMulticast() || a.IsUnspecified() {
+			continue
+		}
+		name := strings.ToLower(ia.Name)
+		skip := false
+		for _, p := range containerNetworkPrefixes {
+			if strings.HasPrefix(name, p) {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		str := a.String()
+		if !seen[str] {
+			seen[str] = true
+			out = append(out, str)
+		}
+	}
+	sort.Strings(out)
+	if len(out) > maxNetworkAddresses {
+		out = out[:maxNetworkAddresses]
+	}
+	return out
+}
+
+// collectProvider recognises the cloud provider from the firmware tables and, where the provider writes it
+// there, the machine's id. Only AWS Nitro is read today (sys_vendor "Amazon EC2", the instance id in
+// board_asset_tag, as AWS documents); every other provider needs its own verified source and is left empty
+// rather than guessed (Hetzner, GCP, Azure and DigitalOcean keep the id in places that were not checked).
+func collectProvider(s sys) (provider, id string) {
+	vendor, err := s.readFile(dmiSysVendorPath)
+	if err != nil || !strings.EqualFold(firstLine(vendor), "Amazon EC2") {
+		return "", ""
+	}
+	provider = "aws"
+	if tag, err := s.readFile(dmiBoardAssetTagPath); err == nil {
+		if t := strings.ToLower(firstLine(tag)); awsInstanceID.MatchString(t) {
+			id = t
+		}
+	}
+	return provider, id
 }
 
 // firstLine returns the first line of command output or file content, trimmed.
