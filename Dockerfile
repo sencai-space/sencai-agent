@@ -5,10 +5,13 @@ WORKDIR /app
 # Sensible default if the image is built without --build-arg AGENT_VERSION
 # (never an empty string).
 ARG AGENT_VERSION=0.1.0-dev
+# Unix time after which an agent in command_signing "auto" behaves like "required" (internal/fleetsig.autoSunsetUnixStr). release.yml passes
+# build date + 30 days, the same value it stamps into the release binaries; 0 = no sunset, the right default for a local build.
+ARG AUTO_SUNSET=0
 COPY go.mod go.sum* ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w -X github.com/sencai/sencai-agent/cmd.AgentVersion=${AGENT_VERSION}" -o /sencai-agent .
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w -X github.com/sencai/sencai-agent/cmd.AgentVersion=${AGENT_VERSION} -X github.com/sencai/sencai-agent/internal/fleetsig.autoSunsetUnixStr=${AUTO_SUNSET}" -o /sencai-agent .
 
 FROM scratch
 

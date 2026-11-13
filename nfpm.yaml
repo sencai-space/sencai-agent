@@ -17,6 +17,14 @@ contents:
       mode: 0755
   - src: systemd/sencai-agent.service
     dst: /lib/systemd/system/sencai-agent.service
+  # The unit lists /etc/sencai-agent in ReadWritePaths. systemd refuses to start a service whose ReadWritePaths entry does not exist
+  # (status=226/NAMESPACE), and the directory is otherwise only created by `sencai-agent enroll`, i.e. after the first start attempt.
+  - dst: /etc/sencai-agent
+    type: dir
+    file_info:
+      mode: 0700
+      owner: root
+      group: root
 scripts:
   postinstall: scripts/postinstall.sh
   preremove: scripts/preremove.sh

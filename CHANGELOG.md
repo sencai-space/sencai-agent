@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed (VULN-28, 2026-11-13)
+- **A deb/rpm upgrade no longer leaves the agent stopped.** `scripts/preremove.sh` stopped and disabled the service unconditionally, so `dpkg -i`/`rpm -U` of a newer package stopped it and nothing started it again. It now acts only on a real removal (deb `remove`/`purge`, rpm `0`); `postinstall.sh` re-enables it and, on an upgrade of a host that already has `/etc/sencai-agent/config.yaml`, restarts it. A fresh install still only enables it. `scripts/test-package-scripts.sh` runs both scripts against a stub `systemctl` for every deb and rpm argument form (wired into `ci.yml`). Package now creates `/etc/sencai-agent` with mode 0700. `release.yml` uploads `latest/` with `Cache-Control: no-cache` and passes `AUTO_SUNSET` to the Docker image build so the image carries the same sunset stamp as the binary. Takes effect with the next agent release; not tested on a real host (scripts tested with a stub only).
+
 ## [0.3.4] — 2026-11-14
 
 ### Added (VM-103, 2026-11-14)

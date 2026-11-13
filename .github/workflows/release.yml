@@ -385,7 +385,9 @@ jobs:
         env:
           VERSION: ${{ steps.v.outputs.version }}
         run: |
-          docker build --build-arg AGENT_VERSION="${VERSION}" \
+          # Same sunset the release binaries carry (see "Build binaries"): build date + 30 days.
+          AUTO_SUNSET="$(( $(date +%s) + 30 * 86400 ))"
+          docker build --build-arg AGENT_VERSION="${VERSION}" --build-arg AUTO_SUNSET="${AUTO_SUNSET}" \
             -t "${IMAGE}:${VERSION}" -f Dockerfile .
           docker push "${IMAGE}:${VERSION}"
           DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}:${VERSION}")
@@ -428,7 +430,8 @@ jobs:
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
         run: |
-          aws --endpoint-url "$S3_ENDPOINT" s3 cp dist/ "s3://${S3_BUCKET}/latest/" --recursive --only-show-errors
+          # no-cache: /latest/ is overwritten by every stable release and install.sh fetches it by name, so a cache that outlives the upload would keep serving the previous installer and binary.
+          aws --endpoint-url "$S3_ENDPOINT" s3 cp dist/ "s3://${S3_BUCKET}/latest/" --recursive --only-show-errors --cache-control "no-cache"
 
       # --- Hand-off ----------------------------------------------------------
       #
