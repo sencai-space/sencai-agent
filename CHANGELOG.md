@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added (VM-A06, 2026-11-14: shared probe-policy vectors)
+- `internal/probe/testdata/probe-arg-cases.json` (51 cases) and `argpolicy_vectors_test.go`: the probe argument policy of this agent is now tested against a vector file that is byte-identical with sencai-backend's `internal/probepolicy/testdata` (sha256 pinned in both tests). The backend keeps a copy of this policy so a probe definition or a fix gate the agent would refuse is rejected when it is saved. Test only, the agent binary does not change.
+
 ### Fixed (VM-204 debt, 2026-11-14)
 - **A running scan now counts as work an update waits for.** The inventory, patch and CIS scan jobs of `cmd/start.go` are wrapped in the new `Client.TrackWork()` (same work counter as exec, runbooks and patch applies), so a commanded update's drain (`waitIdle`, up to 60 s) no longer swaps the binary under a scan that has just started. Before, `busy()` ignored scans. A scan that runs longer than the drain wait is still cut off by the update, as every other kind of work is. Test: `TestTrackWorkMakesTheClientBusyWhileAScanRuns`; `go vet ./...` clean, `go test ./internal/ws ./cmd ./internal/scanrun` green. Not verified on a real host or against a live update.
 

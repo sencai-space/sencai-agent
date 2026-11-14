@@ -1,0 +1,529 @@
+{
+ "_comment": "Shared with sencai-agent internal/probe/testdata/probe-arg-cases.json - keep byte-identical (sha256 pinned in both repositories' tests). ok=true means the agent's argument policy accepts the definition.",
+ "cases": [
+  {
+   "binary": "docker",
+   "args": [
+    "ps"
+   ],
+   "ok": true,
+   "why": "plain ps"
+  },
+  {
+   "binary": "docker",
+   "args": [
+    "ps",
+    "-a",
+    "--format",
+    "{{.Names}}"
+   ],
+   "ok": true,
+   "why": "ps with format template"
+  },
+  {
+   "binary": "docker",
+   "args": [
+    "ps",
+    "-aq"
+   ],
+   "ok": true,
+   "why": "cluster of boolean short flags"
+  },
+  {
+   "binary": "docker",
+   "args": [
+    "inspect",
+    "--format",
+    "{{.State.Status}}",
+    "web"
+   ],
+   "ok": true,
+   "why": "inspect a container"
+  },
+  {
+   "binary": "docker",
+   "args": [
+    "ps",
+    "--filter",
+    "name=web",
+    "-n",
+    "5"
+   ],
+   "ok": true,
+   "why": "filter and bounded int"
+  },
+  {
+   "binary": "docker",
+   "args": [
+    "run",
+    "--privileged",
+    "img"
+   ],
+   "ok": false,
+   "why": "run is not an allowed subcommand"
+  },
+  {
+   "binary": "docker",
+   "args": [
+    "-H",
+    "tcp://attacker:2375",
+    "ps"
+   ],
+   "ok": false,
+   "why": "-H redirects the tool, not on the list"
+  },
+  {
+   "binary": "docker",
+   "args": [],
+   "ok": false,
+   "why": "needs a subcommand"
+  },
+  {
+   "binary": "docker",
+   "args": [
+    "ps",
+    "--last",
+    "abc"
+   ],
+   "ok": false,
+   "why": "non-integer value"
+  },
+  {
+   "binary": "docker",
+   "args": [
+    "ps",
+    "--"
+   ],
+   "ok": false,
+   "why": "double dash refused"
+  },
+  {
+   "binary": "docker",
+   "args": [
+    "ps",
+    "-n"
+   ],
+   "ok": false,
+   "why": "flag needs a value"
+  },
+  {
+   "binary": "docker",
+   "args": [
+    "ps",
+    "-a=true"
+   ],
+   "ok": false,
+   "why": "boolean flag does not take a value"
+  },
+  {
+   "binary": "kubectl",
+   "args": [
+    "get",
+    "pods",
+    "-n",
+    "kube-system"
+   ],
+   "ok": true,
+   "why": "get pods in a namespace"
+  },
+  {
+   "binary": "kubectl",
+   "args": [
+    "get",
+    "nodes",
+    "-o",
+    "wide"
+   ],
+   "ok": true,
+   "why": "built-in output format"
+  },
+  {
+   "binary": "kubectl",
+   "args": [
+    "get",
+    "pods",
+    "-o",
+    "jsonpath={.items[*].metadata.name}"
+   ],
+   "ok": true,
+   "why": "inline jsonpath"
+  },
+  {
+   "binary": "kubectl",
+   "args": [
+    "describe",
+    "pod",
+    "web-1",
+    "--namespace=default"
+   ],
+   "ok": true,
+   "why": "describe with =value"
+  },
+  {
+   "binary": "kubectl",
+   "args": [
+    "exec",
+    "-it",
+    "web",
+    "--",
+    "sh"
+   ],
+   "ok": false,
+   "why": "exec not allowed"
+  },
+  {
+   "binary": "kubectl",
+   "args": [
+    "get",
+    "pods",
+    "-o",
+    "go-template-file=/etc/shadow"
+   ],
+   "ok": false,
+   "why": "template read from a file"
+  },
+  {
+   "binary": "kubectl",
+   "args": [
+    "get",
+    "pods",
+    "--kubeconfig",
+    "/tmp/k"
+   ],
+   "ok": false,
+   "why": "kubeconfig redirects the tool"
+  },
+  {
+   "binary": "kubectl",
+   "args": [
+    "delete",
+    "pod",
+    "web"
+   ],
+   "ok": false,
+   "why": "delete not allowed"
+  },
+  {
+   "binary": "systemctl",
+   "args": [
+    "is-active",
+    "sshd"
+   ],
+   "ok": true,
+   "why": "is-active"
+  },
+  {
+   "binary": "systemctl",
+   "args": [
+    "show",
+    "sshd",
+    "--property=ActiveState",
+    "--no-pager"
+   ],
+   "ok": true,
+   "why": "show with property"
+  },
+  {
+   "binary": "systemctl",
+   "args": [
+    "status",
+    "nginx",
+    "-n",
+    "20",
+    "--no-pager"
+   ],
+   "ok": true,
+   "why": "status with lines"
+  },
+  {
+   "binary": "systemctl",
+   "args": [
+    "restart",
+    "sshd"
+   ],
+   "ok": false,
+   "why": "restart changes the host"
+  },
+  {
+   "binary": "systemctl",
+   "args": [
+    "-H",
+    "root@other",
+    "status"
+   ],
+   "ok": false,
+   "why": "-H redirects the tool"
+  },
+  {
+   "binary": "systemctl",
+   "args": [],
+   "ok": false,
+   "why": "needs a subcommand"
+  },
+  {
+   "binary": "journalctl",
+   "args": [
+    "-u",
+    "sshd",
+    "-n",
+    "50",
+    "--no-pager"
+   ],
+   "ok": true,
+   "why": "unit and line count"
+  },
+  {
+   "binary": "journalctl",
+   "args": [
+    "--since",
+    "2026-11-01 00:00:00",
+    "-p",
+    "err"
+   ],
+   "ok": true,
+   "why": "since and priority"
+  },
+  {
+   "binary": "journalctl",
+   "args": [
+    "--vacuum-size=1M"
+   ],
+   "ok": false,
+   "why": "vacuum deletes logs"
+  },
+  {
+   "binary": "journalctl",
+   "args": [
+    "-D",
+    "/var/log/journal/x"
+   ],
+   "ok": false,
+   "why": "-D reads another directory"
+  },
+  {
+   "binary": "journalctl",
+   "args": [
+    "-n",
+    "many"
+   ],
+   "ok": false,
+   "why": "non-integer value"
+  },
+  {
+   "binary": "dpkg-query",
+   "args": [
+    "-W",
+    "-f",
+    "${Package} ${Version}\\n",
+    "openssl"
+   ],
+   "ok": true,
+   "why": "show with format"
+  },
+  {
+   "binary": "dpkg-query",
+   "args": [
+    "--version"
+   ],
+   "ok": true,
+   "why": "version alone"
+  },
+  {
+   "binary": "dpkg-query",
+   "args": [
+    "--version",
+    "-W"
+   ],
+   "ok": false,
+   "why": "--version must be the only argument"
+  },
+  {
+   "binary": "dpkg-query",
+   "args": [
+    "-i",
+    "pkg.deb"
+   ],
+   "ok": false,
+   "why": "-i is not on the list"
+  },
+  {
+   "binary": "rpm",
+   "args": [
+    "-q",
+    "openssl"
+   ],
+   "ok": true,
+   "why": "query a package"
+  },
+  {
+   "binary": "rpm",
+   "args": [
+    "-qa",
+    "--queryformat",
+    "%{NAME} %{VERSION}\\n"
+   ],
+   "ok": true,
+   "why": "cluster plus query format"
+  },
+  {
+   "binary": "rpm",
+   "args": [
+    "--version"
+   ],
+   "ok": true,
+   "why": "version alone"
+  },
+  {
+   "binary": "rpm",
+   "args": [
+    "-i",
+    "pkg.rpm"
+   ],
+   "ok": false,
+   "why": "install: query mode required"
+  },
+  {
+   "binary": "rpm",
+   "args": [
+    "-q",
+    "--eval",
+    "%(id)"
+   ],
+   "ok": false,
+   "why": "--eval is not on the list"
+  },
+  {
+   "binary": "rpm",
+   "args": [
+    "-q",
+    "--queryformat",
+    "%(id)"
+   ],
+   "ok": false,
+   "why": "shell macro in the query format"
+  },
+  {
+   "binary": "rpm",
+   "args": [
+    "--version",
+    "-q"
+   ],
+   "ok": false,
+   "why": "--version must be the only argument"
+  },
+  {
+   "binary": "cat",
+   "args": [
+    "/etc/os-release"
+   ],
+   "ok": true,
+   "why": "the one allowed path"
+  },
+  {
+   "binary": "cat",
+   "args": [],
+   "ok": true,
+   "why": "cat with no path is accepted by the policy"
+  },
+  {
+   "binary": "cat",
+   "args": [
+    "/etc/shadow"
+   ],
+   "ok": false,
+   "why": "any other path"
+  },
+  {
+   "binary": "cat",
+   "args": [
+    "/etc/os-release",
+    "/etc/passwd"
+   ],
+   "ok": false,
+   "why": "every path must be allowed"
+  },
+  {
+   "binary": "bash",
+   "args": [
+    "-c",
+    "id"
+   ],
+   "ok": false,
+   "why": "binary not in the allowlist"
+  },
+  {
+   "binary": "",
+   "args": [
+    "ps"
+   ],
+   "ok": false,
+   "why": "empty binary"
+  },
+  {
+   "binary": "docker",
+   "args": [
+    "ps",
+    "a\u0000b"
+   ],
+   "ok": false,
+   "why": "NUL byte in an argument"
+  },
+  {
+   "binary": "docker",
+   "args": [
+    "ps",
+    "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+   ],
+   "ok": false,
+   "why": "argument longer than 512 bytes"
+  },
+  {
+   "binary": "docker",
+   "args": [
+    "ps",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a",
+    "-a"
+   ],
+   "ok": false,
+   "why": "more than 32 arguments"
+  }
+ ]
+}
