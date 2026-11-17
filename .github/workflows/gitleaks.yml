@@ -1,0 +1,26 @@
+name: Gitleaks Secret Scan
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["dev", "main", "master"]
+  pull_request:
+    branches: ["dev", "main", "master"]
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    name: Scan for committed secrets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # gitleaks/gitleaks-action@v2 started requiring a paid GITLEAKS_LICENSE
+      # for org repos (2026) — gacts/gitleaks wraps the same free/OSS gitleaks
+      # scanner binary without that license gate (see repo CLAUDE.md gotcha).
+      - name: Run gitleaks
+        uses: gacts/gitleaks@4fd785dcdaf557fda64e05b0ae033b8f7d82fb81 # v1
