@@ -8,6 +8,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+## [0.3.8] — 2026-11-17
+
 ### Added (VULN-23 C, 2026-11-17)
 - **A bad self-update undoes itself.** The new binary decides about itself at start (`internal/update/watchdog.go`, state in `update-state.json` next to `config.yaml`): a running version that
   differs from the last confirmed one while `<exec>.bak` exists is an update on trial. The compiled-in signing self test runs first; every start counts as an attempt (a crash loop gets 3);

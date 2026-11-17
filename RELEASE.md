@@ -378,3 +378,12 @@ signing request; the gateway signs the public key and never sees the private one
 (see `agent-gateway/README.md`), an older agent that enrolls without a request is refused with `400 CSR_REQUIRED`. `install.sh` downloads `/latest/`,
 so a new install always enrolls with a request; an agent that is already enrolled keeps its certificate and is not affected. Do not move `/latest/`
 back to a version older than v0.3.7 while the gateway runs with the switch off.
+
+---
+
+## Update safety net (from v0.3.8)
+
+A self-update (force_update / update_available) replaces the binary and keeps the old one as `<exec>.bak`. From v0.3.8 the NEW binary proves itself: until it reaches the gateway for the first
+time it is "on trial" (`update-state.json` next to `config.yaml`). A failing signing self test, three starts without a connection, or no connection within `SENCAI_AGENT_UPDATE_CONFIRM_SECONDS`
+(default 300) put the `.bak` back and exit 75, so systemd starts the old binary; the restored agent then reports an ordinary `update_result` `failed`. Before releasing, remember that the first
+update from a version older than v0.3.8 TO v0.3.8 is already protected (the new binary finds the `.bak` itself), while an update FROM v0.3.8 to a worse version is protected by v0.3.8's own code.
