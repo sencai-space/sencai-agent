@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added (VULN-33, 2026-11-17)
+- **On Hetzner the inventory host facts carry `provider: "hetzner"` and `provider_instance_id` (the numeric server id).** Read from the firmware serial (`/sys/class/dmi/id/product_serial`, root only, `sys_vendor` = `Hetzner`), with the link-local metadata service (`169.254.169.254/hetzner/v1/metadata/instance-id`, 2 s timeout, no redirects, bounded body) as the fallback; a value that is not a plain number is dropped. The backend's agent-to-VM matching uses it as its strongest signal. Before, only AWS Nitro hosts sent the pair. Tests: `TestCollectProvider*` (vendor and serial cases, metadata fallback, serial wins over metadata).
+
 ## [0.3.5] — 2026-11-17
 
 ### Added (VULN-32, 2026-11-17)

@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -34,8 +35,9 @@ type HostFacts struct {
 	// a private address alone never decides that. Omitted when none could be read.
 	NetworkAddresses []string `json:"network_addresses,omitempty"`
 	// Provider and ProviderInstanceID say which cloud provider the host runs at and the machine's id there,
-	// read from the firmware tables the provider fills (no network request). Today only AWS (Nitro) is
-	// read: "aws" and the "i-..." id. Both omitted when the host is not recognised; a fact is never guessed.
+	// read from the firmware tables the provider fills. Today AWS (Nitro: "aws", the "i-..." id) and Hetzner
+	// ("hetzner", the numeric server id) are read; Hetzner falls back to its link-local metadata service when
+	// the firmware serial is unusable. Both omitted when the host is not recognised; a fact is never guessed.
 	Provider           string `json:"provider,omitempty"`
 	ProviderInstanceID string `json:"provider_instance_id,omitempty"`
 }
@@ -89,6 +91,8 @@ type sys struct {
 	stat     func(path string) error
 	// interfaceAddrs lists "interface name, address" pairs of the host. Nil in tests that do not care.
 	interfaceAddrs func() ([]ifaceAddr, error)
+	// httpGet fetches a link-local metadata URL (short timeout, no redirects). Nil in tests that do not care.
+	httpGet func(ctx context.Context, url string) ([]byte, error)
 }
 
 // ifaceAddr is one address of one network interface.
@@ -107,6 +111,28 @@ var hostSys = sys{
 		return err
 	},
 	interfaceAddrs: osInterfaceAddrs,
+	httpGet:        metadataGet,
+}
+
+// metadataGet reads a small link-local metadata document. Redirects are refused, so the request can
+// never be steered off the link-local address, and the body is bounded.
+func metadataGet(ctx context.Context, url string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, metadataTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New("metadata: unexpected status " + resp.Status)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 1<<10))
 }
 
 // osInterfaceAddrs reads the addresses of every interface from the kernel.
@@ -223,7 +249,7 @@ func collectHost(ctx context.Context, s sys, manager string) *HostFacts {
 	}
 
 	h.NetworkAddresses = collectNetworkAddresses(s)
-	h.Provider, h.ProviderInstanceID = collectProvider(s)
+	h.Provider, h.ProviderInstanceID = collectProvider(ctx, s)
 
 	return h
 }
@@ -233,7 +259,14 @@ const (
 
 	dmiSysVendorPath     = "/sys/class/dmi/id/sys_vendor"
 	dmiBoardAssetTagPath = "/sys/class/dmi/id/board_asset_tag"
+	dmiProductSerialPath = "/sys/class/dmi/id/product_serial" // readable by root only; the agent runs as root
+
+	hetznerMetadataInstanceIDURL = "http://169.254.169.254/hetzner/v1/metadata/instance-id"
+	metadataTimeout              = 2 * time.Second
 )
+
+// hetznerServerID is the shape of a Hetzner Cloud server id: a plain decimal number.
+var hetznerServerID = regexp.MustCompile(`^[0-9]{1,18}$`)
 
 // containerNetworkPrefixes are interfaces of container runtimes and pod networks. Their addresses are
 // private and identical on many hosts, so they identify nothing and only make noise.
@@ -282,19 +315,38 @@ func collectNetworkAddresses(s sys) []string {
 	return out
 }
 
-// collectProvider recognises the cloud provider from the firmware tables and, where the provider writes it
-// there, the machine's id. Only AWS Nitro is read today (sys_vendor "Amazon EC2", the instance id in
-// board_asset_tag, as AWS documents); every other provider needs its own verified source and is left empty
-// rather than guessed (Hetzner, GCP, Azure and DigitalOcean keep the id in places that were not checked).
-func collectProvider(s sys) (provider, id string) {
+// collectProvider recognises the cloud provider from the firmware tables and the machine's id there.
+// AWS Nitro: sys_vendor "Amazon EC2", the instance id in board_asset_tag (as AWS documents). Hetzner Cloud:
+// sys_vendor "Hetzner", the numeric server id in product_serial (checked on a live server against the
+// Hetzner API), with the link-local metadata service as a bounded fallback. Every other provider needs its
+// own verified source and is left empty rather than guessed (GCP, Azure and DigitalOcean keep the id in
+// places that were not checked).
+func collectProvider(ctx context.Context, s sys) (provider, id string) {
 	vendor, err := s.readFile(dmiSysVendorPath)
-	if err != nil || !strings.EqualFold(firstLine(vendor), "Amazon EC2") {
+	if err != nil {
 		return "", ""
 	}
-	provider = "aws"
-	if tag, err := s.readFile(dmiBoardAssetTagPath); err == nil {
-		if t := strings.ToLower(firstLine(tag)); awsInstanceID.MatchString(t) {
-			id = t
+	switch strings.ToLower(firstLine(vendor)) {
+	case "amazon ec2":
+		provider = "aws"
+		if tag, err := s.readFile(dmiBoardAssetTagPath); err == nil {
+			if t := strings.ToLower(firstLine(tag)); awsInstanceID.MatchString(t) {
+				id = t
+			}
+		}
+	case "hetzner":
+		provider = "hetzner"
+		if serial, err := s.readFile(dmiProductSerialPath); err == nil {
+			if t := firstLine(serial); hetznerServerID.MatchString(t) {
+				return provider, t
+			}
+		}
+		if s.httpGet != nil {
+			if body, err := s.httpGet(ctx, hetznerMetadataInstanceIDURL); err == nil {
+				if t := firstLine(body); hetznerServerID.MatchString(t) {
+					id = t
+				}
+			}
 		}
 	}
 	return provider, id

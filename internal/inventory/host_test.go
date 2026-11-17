@@ -309,16 +309,55 @@ func TestCollectProviderReadsAnAwsNitroInstanceIDAndNothingElse(t *testing.T) {
 		{"aws without a usable tag", map[string]string{dmiSysVendorPath: "Amazon EC2", dmiBoardAssetTagPath: "Not Specified"}, "aws", ""},
 		{"aws, tag unreadable", map[string]string{dmiSysVendorPath: "Amazon EC2"}, "aws", ""},
 		{"a tag that is not an instance id", map[string]string{dmiSysVendorPath: "Amazon EC2", dmiBoardAssetTagPath: "i-123; rm -rf /"}, "aws", ""},
-		{"hetzner is not read", map[string]string{dmiSysVendorPath: "Hetzner", dmiBoardAssetTagPath: "i-0123456789abcdef0"}, "", ""},
+		{"hetzner ignores an AWS-looking tag", map[string]string{dmiSysVendorPath: "Hetzner", dmiBoardAssetTagPath: "i-0123456789abcdef0"}, "hetzner", ""},
+		{"hetzner reads the server id from the firmware serial", map[string]string{dmiSysVendorPath: "Hetzner\n", dmiProductSerialPath: "176477047\n"}, "hetzner", "176477047"},
+		{"hetzner with an unusable serial and no metadata", map[string]string{dmiSysVendorPath: "Hetzner", dmiProductSerialPath: "Not Specified"}, "hetzner", ""},
+		{"hetzner serial that is not a number", map[string]string{dmiSysVendorPath: "Hetzner", dmiProductSerialPath: "1234; rm -rf /"}, "hetzner", ""},
 		{"an unknown vendor with an AWS-looking tag", map[string]string{dmiSysVendorPath: "QEMU", dmiBoardAssetTagPath: "i-0123456789abcdef0"}, "", ""},
 		{"no firmware tables", map[string]string{}, "", ""},
 	}
 	for _, c := range cases {
 		f := &fakeSys{files: c.files}
-		p, id := collectProvider(f.sys())
+		p, id := collectProvider(context.Background(), f.sys())
 		if p != c.wantProv || id != c.id {
 			t.Errorf("%s: got (%q, %q), want (%q, %q)", c.name, p, id, c.wantProv, c.id)
 		}
+	}
+}
+
+func TestCollectProviderHetznerFallsBackToMetadata(t *testing.T) {
+	files := map[string]string{dmiSysVendorPath: "Hetzner", dmiProductSerialPath: "unreadable-garbage"}
+	cases := []struct {
+		name, body string
+		err        error
+		want       string
+	}{
+		{"metadata id", "176477047\n", nil, "176477047"},
+		{"metadata garbage", "<html>", nil, ""},
+		{"metadata down", "", errors.New("timeout"), ""},
+	}
+	for _, c := range cases {
+		f := &fakeSys{files: files}
+		s := f.sys()
+		var url string
+		s.httpGet = func(_ context.Context, u string) ([]byte, error) { url = u; return []byte(c.body), c.err }
+		p, id := collectProvider(context.Background(), s)
+		if p != "hetzner" || id != c.want {
+			t.Errorf("%s: got (%q, %q), want (hetzner, %q)", c.name, p, id, c.want)
+		}
+		if url != hetznerMetadataInstanceIDURL {
+			t.Errorf("%s: metadata asked at %q", c.name, url)
+		}
+	}
+	// A readable firmware serial wins: the metadata service is not asked at all.
+	f := &fakeSys{files: map[string]string{dmiSysVendorPath: "Hetzner", dmiProductSerialPath: "42"}}
+	s := f.sys()
+	s.httpGet = func(context.Context, string) ([]byte, error) {
+		t.Fatal("metadata asked although the serial is usable")
+		return nil, nil
+	}
+	if _, id := collectProvider(context.Background(), s); id != "42" {
+		t.Errorf("serial: got %q", id)
 	}
 }
 
