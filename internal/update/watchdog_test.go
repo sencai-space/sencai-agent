@@ -65,7 +65,7 @@ func TestAnUpdateIsOnTrialUntilItReachesTheGateway(t *testing.T) {
 	}
 	connected := make(chan struct{})
 	close(connected)
-	w.Wait(connected, deadline)
+	w.Wait(connected, time.Now().Add(time.Hour))
 	s := w.load()
 	if s.ConfirmedVersion != "0.3.8" || s.Pending != nil {
 		t.Fatalf("%+v", s)

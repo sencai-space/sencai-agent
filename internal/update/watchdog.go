@@ -179,6 +179,13 @@ func (w *Watchdog) Begin() (armed bool, deadline time.Time) {
 
 // Wait blocks until the first gateway connection (then Confirm) or the deadline (then undo). Run it in a goroutine.
 func (w *Watchdog) Wait(connected <-chan struct{}, deadline time.Time) {
+	// A connection that is already up wins over a deadline that has passed at the same moment.
+	select {
+	case <-connected:
+		w.Confirm()
+		return
+	default:
+	}
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	select {
