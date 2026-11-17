@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added (VULN-38, 2026-11-17)
+- **The result of a signed command names the envelope it answers.** When a signed command is verified, its `jti` is remembered for a day (256 entries, `internal/ws/jti.go`) under its command id; every outgoing result frame of that command (`exec_result`, `runbook_result`, `secret_delivery_result`, `patch_preview_result`, `patch_apply_progress`, `patch_apply_result`, `gate_check_result`, and `update_result`, which has no command id and uses the latest update envelope) gets a `"jti":"<32 hex>"` member. It is added in the one place frames are written (`Client.writeJSON` and `writeFrame`), so no result type can forget it; a result with no known envelope (an unsigned legacy frame) and the scheduled scan reports (`inventory_result`, `patch_scan_result`, `cis_scan_result`, `probe_result`, which answer no command) carry none. The platform compares it with the envelope it sealed (sencai-backend `internal/fleetresult`); an agent that predates it sends none and is still accepted. The agent-side copy of the backend wire contract accepts `jti` as an envelope member (the gateway lifts it out of the fix payload).
+
 ### Added (VULN-13, 2026-11-17)
 - `release.yml` also builds, pushes and signs the in-cluster Kubernetes agent image `ghcr.io/sencai-space/sencai-k8s-agent:<version>` (`Dockerfile.k8sagent`, `AGENT_VERSION` = the release version) with the KMS key of the host agent, and verifies it with the pinned `cosign.pub` in the run. Before, that image existed only as the moving tags `dev-latest`, `prod-latest`, `prod-<sha>`, unsigned. `RELEASE.md` section 3 explains how a customer verifies and pins it. Takes effect with the next release; the first signed k8s image is that release's.
 

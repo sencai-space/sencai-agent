@@ -82,6 +82,8 @@ var errUpdateApplied = errors.New("agent applied self-update, restarting")
 // Client is the agent's WebSocket client.
 type Client struct {
 	cfg      *config.Config
+	// jtis remembers the envelope id of each verified signed command, to echo it in the result (VULN-38).
+	jtis jtiLedger
 	pgClient *pushgateway.Client // nil if SENCAI_PUSHGATEWAY_URL is not set
 
 	// agentVersion is the version of the RUNNING binary (cmd.AgentVersion, injected
@@ -897,7 +899,7 @@ func (c *Client) handleExecuteRunbook(ctx context.Context, msg serverMsg) {
 			log.Printf("ws: execute_runbook: set write deadline: %v", err)
 			return
 		}
-		if err := c.conn.WriteJSON(reply); err != nil {
+		if err := c.writeJSON(c.conn, reply); err != nil {
 			log.Printf("ws: execute_runbook: send runbook_result failed: %v", err)
 		}
 	}()
@@ -1028,7 +1030,7 @@ func (c *Client) sendExecResult(resultID string, exitCode int, stdout, stderr st
 		log.Printf("ws: exec: set write deadline: %v", err)
 		return
 	}
-	if err := c.conn.WriteJSON(reply); err != nil {
+	if err := c.writeJSON(c.conn, reply); err != nil {
 		log.Printf("ws: exec: send exec_result failed: %v", err)
 	}
 }
@@ -1105,7 +1107,7 @@ func (c *Client) sendQuarantineAck(msgType string, success bool, errMsg string) 
 		log.Printf("ws: %s: set write deadline: %v", msgType, err)
 		return
 	}
-	if err := c.conn.WriteJSON(reply); err != nil {
+	if err := c.writeJSON(c.conn, reply); err != nil {
 		log.Printf("ws: %s: send ack failed: %v", msgType, err)
 	}
 }
@@ -1473,7 +1475,7 @@ func (c *Client) sendRunbookDenied(executionID string, actions []runbook.Action,
 		log.Printf("ws: sendRunbookDenied: set write deadline: %v", err)
 		return
 	}
-	if err := c.conn.WriteJSON(reply); err != nil {
+	if err := c.writeJSON(c.conn, reply); err != nil {
 		log.Printf("ws: sendRunbookDenied: send runbook_result failed: %v", err)
 	}
 }

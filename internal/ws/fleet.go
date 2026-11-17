@@ -263,6 +263,11 @@ func (c *Client) handleSignedFrame(ctx context.Context, data []byte) error {
 		return nil
 	}
 	cmd := res.Cmd
+	// The result of this command will name the envelope it answers (VULN-38).
+	if cmd.Kind == fleetsig.KindUpdate {
+		c.jtis.record(jtiKeyUpdate, cmd.JTI)
+	}
+	c.jtis.record(cmd.CID, cmd.JTI)
 	log.Printf("fleetsig accepted kind=%s cid=%q jti=%q kid=%q by=%q exp=%d applied=%v",
 		cmd.Kind, trimLog(cmd.CID), trimLog(cmd.JTI), trimLogN(cmd.KID, 16), trimLog(cmd.By.Act+":"+cmd.By.Sub), cmd.EXP, res.Applied)
 

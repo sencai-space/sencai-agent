@@ -1559,7 +1559,7 @@ environment `SENCAI_FIRST_SCAN_INVENTORY_SECONDS`, `_PATCHES_SECONDS`, `_CIS_SEC
 
 **Not implemented here (from the same design, deferred):** the second trust-update channel (hourly
 download from locations independent of the gateway), `update-pending` + return to `.bak` +
-selftest inside the update healthchecks, `jti` in result frames. (The backend signer, the gateway relay
+selftest inside the update healthchecks. (`jti` in result frames exists since VULN-38: `internal/ws/jti.go` remembers the envelope id of each verified command and `Client.writeJSON`/`writeFrame` add it to the result frames; the gateway and backend compare it.) (The backend signer, the gateway relay
 and the `fleet-trust` tool exist since VM-207; the signer and relay live in the other repositories.)
 
 **`cmd/fleet-trust` (VM-207b, 2026-11-05) - the operator tool for a `trust_update`.** A separate `package main` in this

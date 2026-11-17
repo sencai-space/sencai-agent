@@ -47,7 +47,7 @@ func (c *Client) writeFrame(msg any) error {
 	if err := c.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
 		return err
 	}
-	return c.conn.WriteJSON(msg)
+	return c.writeJSON(c.conn, msg)
 }
 
 // capabilityGranted reports whether item is in the persisted capability set.

@@ -76,7 +76,9 @@ const (
 // Members the backend reads (everything else it drops), plus the members this agent adds that
 // the backend ignores on purpose. A member in neither list is a rename or a typo.
 var (
-	envelope = []string{"type", "agent_id", "cid", "result_seq", "final"}
+	// jti is the id of the signed envelope the result answers (VULN-38): the gateway lifts it out of the frame into the top
+	// level of the report (internal/fixattempt Report.JTI), it never reaches the payload the backend validates.
+	envelope = []string{"type", "agent_id", "cid", "result_seq", "final", "jti"}
 
 	progressMembers = []string{"phase", "done", "total", "ts", "overrun"}
 
@@ -101,6 +103,8 @@ type Options struct {
 	AllowDeps []string
 }
 
+var jtiShape = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
 type checker struct {
 	problems []string
 }
@@ -123,6 +127,9 @@ func Validate(msg []byte, opt Options) []string {
 	c.members("message", top, append(append([]string{}, envelope...), membersOf(typ)...), ignoredOf(typ))
 	if cid := c.rawString(top, "cid"); cid == "" {
 		c.addf("message: cid is missing")
+	}
+	if _, has := top["jti"]; has && !jtiShape.MatchString(c.rawString(top, "jti")) {
+		c.addf("message: jti must be 32 lower-case hex characters")
 	}
 	var seq int64
 	if raw, has := top["result_seq"]; !has || json.Unmarshal(raw, &seq) != nil || seq < 1 || seq > 1<<31 {
