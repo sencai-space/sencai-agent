@@ -899,3 +899,7 @@ downloaded binary prints every module and its exact version (measured
 who downloads a build can run `govulncheck` against it and reach the same
 conclusions a dependency alert would. Dependency hygiene answers that;
 visibility does not.
+
+## Enrollment
+
+Enrollment requires sencai-agent v0.3.7 or newer: the agent makes its own private key and enrolls with a certificate signing request, so the gateway never sees the key (see `RELEASE.md`).

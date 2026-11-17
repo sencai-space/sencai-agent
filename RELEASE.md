@@ -369,3 +369,12 @@ What does not exist or has not been done:
   compiled-in keys again and reports epoch 0, which makes the backend ask the gateway to resend (read from the code,
   not exercised); `signing reset` keeps the trust state.
 
+---
+
+## Minimum agent version for enrollment
+
+**Enrollment requires sencai-agent >= v0.3.7** (SEC-17). From v0.3.7 `sencai-agent enroll` makes its own private key and sends a certificate
+signing request; the gateway signs the public key and never sees the private one. Once the gateway runs with `AGENT_ENROLL_LEGACY_KEYGEN=false`
+(see `agent-gateway/README.md`), an older agent that enrolls without a request is refused with `400 CSR_REQUIRED`. `install.sh` downloads `/latest/`,
+so a new install always enrolls with a request; an agent that is already enrolled keeps its certificate and is not affected. Do not move `/latest/`
+back to a version older than v0.3.7 while the gateway runs with the switch off.

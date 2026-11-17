@@ -8,6 +8,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+## [0.3.7] — 2026-11-17
+
 ### Changed (SEC-17, 2026-11-17)
 - `sencai-agent enroll` makes its own private key (RSA 2048, as the secret delivery proof needs an RSA key) and sends a certificate signing request; the gateway signs the public key and never sees the
   private one (`key.pem` is written from the agent's own key, 0600). The certificate must be for that key. A gateway that predates CSR support ignores the request
