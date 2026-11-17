@@ -20,7 +20,10 @@ import (
 type Sample struct {
 	CPUPercent      float64
 	MemoryUsedBytes uint64
-	DiskUsedBytes   uint64
+	// MemoryTotalBytes and DiskTotalBytes are the capacities (VULN-32). 0 = not measured: the heartbeat then omits them.
+	MemoryTotalBytes uint64
+	DiskUsedBytes    uint64
+	DiskTotalBytes   uint64
 	UptimeSeconds   uint64
 }
 
@@ -48,6 +51,7 @@ func Collect() (Sample, error) {
 		log.Printf("metrics: mem.VirtualMemory failed: %v", err)
 	} else if vm != nil {
 		s.MemoryUsedBytes = vm.Used
+		s.MemoryTotalBytes = vm.Total
 		ok = true
 	}
 
@@ -55,6 +59,7 @@ func Collect() (Sample, error) {
 		log.Printf("metrics: disk.Usage failed: %v", err)
 	} else if du != nil {
 		s.DiskUsedBytes = du.Used
+		s.DiskTotalBytes = du.Total
 		ok = true
 	}
 

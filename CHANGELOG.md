@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added (VULN-32, 2026-11-17)
+- The heartbeat carries `memory_total_bytes` and `disk_total_bytes` (capacity of the root filesystem) next to the used figures. A capacity the collector could not read is omitted, never sent as 0. Needs a gateway and a backend that relay and store them (VULN-32), older ones ignore the fields.
+
 ### Added (VM-A06, 2026-11-14: shared probe-policy vectors)
 - `internal/probe/testdata/probe-arg-cases.json` (51 cases) and `argpolicy_vectors_test.go`: the probe argument policy of this agent is now tested against a vector file that is byte-identical with sencai-backend's `internal/probepolicy/testdata` (sha256 pinned in both tests). The backend keeps a copy of this policy so a probe definition or a fix gate the agent would refuse is rejected when it is saved. Test only, the agent binary does not change.
 

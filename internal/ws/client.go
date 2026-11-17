@@ -252,6 +252,10 @@ type heartbeatMsg struct {
 	CPUPercent      float64 `json:"cpu_percent"`
 	MemoryUsedBytes uint64  `json:"memory_used_bytes"`
 	DiskUsedBytes   uint64  `json:"disk_used_bytes"`
+	// Capacities (VULN-32): omitted when not measured, so an older gateway or backend ignores them and a failed
+	// collector never reports a capacity of 0.
+	MemoryTotalBytes uint64 `json:"memory_total_bytes,omitempty"`
+	DiskTotalBytes   uint64 `json:"disk_total_bytes,omitempty"`
 }
 
 // serverMsg is the envelope for server-push messages; fields are decoded based on Type.
@@ -608,6 +612,9 @@ func (c *Client) sendHeartbeat(conn *websocket.Conn) error {
 		CPUPercent:      sample.CPUPercent,
 		MemoryUsedBytes: sample.MemoryUsedBytes,
 		DiskUsedBytes:   sample.DiskUsedBytes,
+
+		MemoryTotalBytes: sample.MemoryTotalBytes,
+		DiskTotalBytes:   sample.DiskTotalBytes,
 	}
 
 	// Sending to Pushgateway happens asynchronously so it doesn't delay the heartbeat.
