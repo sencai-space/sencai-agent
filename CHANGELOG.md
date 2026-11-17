@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added (VULN-13, 2026-11-17)
+- `release.yml` also builds, pushes and signs the in-cluster Kubernetes agent image `ghcr.io/sencai-space/sencai-k8s-agent:<version>` (`Dockerfile.k8sagent`, `AGENT_VERSION` = the release version) with the KMS key of the host agent, and verifies it with the pinned `cosign.pub` in the run. Before, that image existed only as the moving tags `dev-latest`, `prod-latest`, `prod-<sha>`, unsigned. `RELEASE.md` section 3 explains how a customer verifies and pins it. Takes effect with the next release; the first signed k8s image is that release's.
+
 ## [0.3.8] — 2026-11-17
 
 ### Added (VULN-23 C, 2026-11-17)

@@ -179,6 +179,23 @@ cosign verify --key cosign.pub ghcr.io/sencai-space/sencai-agent:v0.1.0
 
 ---
 
+### The in-cluster Kubernetes agent image (VULN-13)
+
+Every release also builds, pushes and signs `ghcr.io/sencai-space/sencai-k8s-agent:<version>` (`Dockerfile.k8sagent`, `cmd/k8sagent`), with the same KMS key and the same `cosign.pub` as
+the host agent. It is the image a pod with a ClusterRole runs, so a customer pins a **version and its digest**, never a moving tag: `dev-latest`, `prod-latest` and `prod-<sha>` (`ci.yml`)
+are development builds and nothing signs them. The Helm chart (`k8s-agent` repository) has no default `image.tag` any more and refuses to render without one.
+
+```bash
+# the key is the one of section 3 (cosign.pub of the release; the agent pins the same one)
+cosign verify --key cosign.pub ghcr.io/sencai-space/sencai-k8s-agent:v0.3.9
+# pin by content: take the digest of the verified tag, give BOTH to the chart
+docker buildx imagetools inspect ghcr.io/sencai-space/sencai-k8s-agent:v0.3.9 | sed -n 's/^Digest: *//p'
+helm install sencai-agent <chart> --set image.tag=v0.3.9 --set image.digest=sha256:<digest> ...
+```
+
+A version tag is published once and never moved (same rule as section 2). The chart itself is published by the `k8s-agent` repository (`release.yml` there, OCI in GHCR); it is NOT signed with the KMS
+key, because the trust in GCP that lets a workflow use that key is bound to this repository (an owner step in GCP IAM). The chart contains no binary; what it starts is the image above, verified by digest.
+
 ## 4. After the release — fleet rollout is a separate, manual act
 
 Publishing a release does **not** offer it to any running agent. To start a

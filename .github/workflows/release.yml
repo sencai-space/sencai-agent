@@ -68,6 +68,7 @@ env:
   # while dev-latest went to ghcr.io/sencai-space/… -- a real, long-standing
   # split that meant no tagged image ever landed next to the dev images.
   IMAGE: "ghcr.io/sencai-space/sencai-agent"
+  K8S_IMAGE: "ghcr.io/sencai-space/sencai-k8s-agent"
 
 jobs:
   release:
@@ -396,6 +397,23 @@ jobs:
           cosign verify --key dist/cosign.pub "${DIGEST}"
           echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
 
+      # The in-cluster Kubernetes agent (cmd/k8sagent) is a second image from the same repository and the same release (VULN-13). It runs in a pod with a
+      # ClusterRole, so what the pod pulls must be a version somebody released, signed with the same KMS key as the host agent and verifiable with the same
+      # cosign.pub; until now only the moving tags dev-latest/prod-latest existed (ci.yml) and nothing was signed. The version tag is immutable by convention
+      # (a version is published once, see RELEASE.md section 2); the Helm chart and the flat manifest reference it, k8s-agent/CLAUDE.md.
+      - name: Build, push and sign the Kubernetes agent image
+        id: k8simage
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          docker build --build-arg AGENT_VERSION="${VERSION}" -t "${K8S_IMAGE}:${VERSION}" -f Dockerfile.k8sagent .
+          docker push "${K8S_IMAGE}:${VERSION}"
+          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${K8S_IMAGE}:${VERSION}")
+          echo "Signing ${DIGEST}"
+          cosign sign --yes --key "${KMS_KEY_URI}" "${DIGEST}"
+          cosign verify --key dist/cosign.pub "${DIGEST}"
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -459,6 +477,7 @@ jobs:
         env:
           VERSION: ${{ steps.v.outputs.version }}
           DIGEST: ${{ steps.image.outputs.digest }}
+          K8S_DIGEST: ${{ steps.k8simage.outputs.digest }}
           STABLE: ${{ steps.v.outputs.stable }}
         run: |
           AMD64_SHA=$(grep ' sencai-agent-linux-amd64$' dist/checksums.txt | cut -d' ' -f1)
@@ -474,6 +493,7 @@ jobs:
             echo "| sencai-agent-linux-arm64 | \`${ARM64_SHA}\` |"
             echo
             echo "Image: \`${DIGEST}\`"
+            echo "Kubernetes agent image (signed with the same key): \`${K8S_DIGEST}\`"
             echo "Stable (promoted to /latest/): \`${STABLE}\`"
             echo
             echo "### Remaining manual step"
