@@ -483,10 +483,12 @@ jobs:
             echo '```json'
             echo "{"
             echo "  \"version\": \"${VERSION}\","
-            echo "  \"binary_url\": \"https://sencai-agent-downloads.hel1.your-objectstorage.com/${VERSION}/sencai-agent-linux-amd64\","
-            echo "  \"binary_sha256\": \"${AMD64_SHA}\","
+            echo "  \"binaryUrl\": \"https://sencai-agent-downloads.hel1.your-objectstorage.com/${VERSION}/sencai-agent-linux-amd64\","
+            echo "  \"binarySha256\": \"${AMD64_SHA}\","
+            echo "  \"cosignSignature\": \"<contents of sencai-agent-linux-amd64.sig>\","
+            echo "  \"sbomUrl\": \"https://sencai-agent-downloads.hel1.your-objectstorage.com/${VERSION}/sbom.spdx.json\","
             echo "  \"status\": \"staged\","
-            echo "  \"current_ring\": \"ring1\""
+            echo "  \"currentRing\": \"ring1\""
             echo "}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

@@ -186,6 +186,22 @@ staged rollout, a platform admin signs in and creates an `agent-update-policy`
 (`POST /api/v1/agent-update-policies`) with the version, the binary URL and the
 SHA-256 that the workflow prints in its run summary.
 
+The body uses the backend's camelCase field names (`version`, `binaryUrl`, `binarySha256`,
+`cosignSignature` = the text of `sencai-agent-linux-amd64.sig`, `sbomUrl`, `status`, `currentRing`);
+snake_case names are silently ignored and leave the URL and hash empty. A policy carries one binary
+(linux/amd64). `POST /agent-update-policies/{id}/verify-signature` checks the stored signature with the
+backend's release key.
+
+**Rollout waves (owner decision 2026-11-17): 10 % / 50 % / 100 % with 24 hours between them.** A new
+policy starts in `ring1` (default `stagedRollout` `{"ring1_pct":10,"ring2_pct":50,"ring3_pct":100}`);
+24 hours later `POST /agent-update-policies/{id}/promote` moves it to `ring2`, another 24 hours later to
+`ring3`. An agent is in a ring when `sum(character codes of its agent id) % 100` is below the ring's
+percentage, so the same agents are always first. Nothing promotes automatically. What the policy does
+today: `cloud-connector` answers `GET /v1/fleet/agents/{id}/rollout-decision` from it (service secret,
+in cluster); no component calls that route yet, and the update an operator actually sends is the signed
+`force_update` bulk action (`POST /sencai-agents/bulk-actions`), which needs the release resolver and the
+operator's confirmation of the checksums file. Check both before telling anyone that a policy "rolls out".
+
 This is deliberately manual. The endpoint is `accessAuthenticated` and
 platform-admin gated, so CI has no credential for it and should not have one —
 pushing a new root-privileged binary to every customer host deserves a human.
