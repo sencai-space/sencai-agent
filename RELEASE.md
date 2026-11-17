@@ -181,7 +181,7 @@ cosign verify --key cosign.pub ghcr.io/sencai-space/sencai-agent:v0.1.0
 
 ### The in-cluster Kubernetes agent image (VULN-13)
 
-Every release also builds, pushes and signs `ghcr.io/sencai-space/sencai-k8s-agent:<version>` (`Dockerfile.k8sagent`, `cmd/k8sagent`), with the same KMS key and the same `cosign.pub` as
+Once the repository variable `K8S_IMAGE_RELEASE_ENABLED` is `true` (off until the GHCR package `sencai-k8s-agent` is connected to this repository with the Write role: owner step, see the comment in `release.yml`; the first attempt, v0.3.9-rc1, failed with `permission_denied: write_package`), every release also builds, pushes and signs `ghcr.io/sencai-space/sencai-k8s-agent:<version>` (`Dockerfile.k8sagent`, `cmd/k8sagent`), with the same KMS key and the same `cosign.pub` as
 the host agent. It is the image a pod with a ClusterRole runs, so a customer pins a **version and its digest**, never a moving tag: `dev-latest`, `prod-latest` and `prod-<sha>` (`ci.yml`)
 are development builds and nothing signs them. The Helm chart (`k8s-agent` repository) has no default `image.tag` any more and refuses to render without one.
 

@@ -401,8 +401,16 @@ jobs:
       # ClusterRole, so what the pod pulls must be a version somebody released, signed with the same KMS key as the host agent and verifiable with the same
       # cosign.pub; until now only the moving tags dev-latest/prod-latest existed (ci.yml) and nothing was signed. The version tag is immutable by convention
       # (a version is published once, see RELEASE.md section 2); the Helm chart and the flat manifest reference it, k8s-agent/CLAUDE.md.
+      #
+      # OFF until the repository variable K8S_IMAGE_RELEASE_ENABLED is "true". The first run (v0.3.9-rc1, 2026-11-17) failed here with
+      # `permission_denied: write_package`: the GHCR package sencai-k8s-agent was created by a personal token (the dev-latest pushes of
+      # build-push.sh), so it is NOT linked to this repository and this workflow's GITHUB_TOKEN may not write to it. An owner step fixes it:
+      # GitHub > Organization > Packages > sencai-k8s-agent > Package settings > Manage Actions access > add sencai-agent with the Write role;
+      # then set the variable (Settings > Secrets and variables > Actions > Variables). Without the gate that failure stopped EVERY release
+      # of the host agent, because this step runs before the GitHub Release and the mirror upload.
       - name: Build, push and sign the Kubernetes agent image
         id: k8simage
+        if: ${{ vars.K8S_IMAGE_RELEASE_ENABLED == 'true' }}
         env:
           VERSION: ${{ steps.v.outputs.version }}
         run: |
@@ -493,7 +501,11 @@ jobs:
             echo "| sencai-agent-linux-arm64 | \`${ARM64_SHA}\` |"
             echo
             echo "Image: \`${DIGEST}\`"
-            echo "Kubernetes agent image (signed with the same key): \`${K8S_DIGEST}\`"
+            if [ -n "${K8S_DIGEST}" ]; then
+              echo "Kubernetes agent image (signed with the same key): \`${K8S_DIGEST}\`"
+            else
+              echo "Kubernetes agent image: NOT published by this release (variable K8S_IMAGE_RELEASE_ENABLED is not \"true\", see the comment in release.yml)"
+            fi
             echo "Stable (promoted to /latest/): \`${STABLE}\`"
             echo
             echo "### Remaining manual step"
