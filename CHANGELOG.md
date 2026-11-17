@@ -8,6 +8,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+## [0.3.5] — 2026-11-17
+
 ### Added (VULN-32, 2026-11-17)
 - The heartbeat carries `memory_total_bytes` and `disk_total_bytes` (capacity of the root filesystem) next to the used figures. A capacity the collector could not read is omitted, never sent as 0. Needs a gateway and a backend that relay and store them (VULN-32), older ones ignore the fields.
 
