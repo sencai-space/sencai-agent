@@ -65,6 +65,26 @@ same version produces different binaries with different SHA-256 and overwrites t
 files in the bucket and in `/latest/`. A failed run that got as far as the upload needs the
 versioned path inspected (and cleaned) before the next attempt.
 
+**If a step after the signing fails (upload to the mirror, promote to `/latest/`).** Do not
+dispatch `release.yml` again: the new run would rebuild different binaries and overwrite a
+version that is already signed and partly published. First measure what is already out: the
+GitHub Release assets against `https://sencai-agent-downloads.hel1.your-objectstorage.com/<version>/<file>`
+(sha256 of each file). If the versioned path is complete and identical, only `/latest/` is
+missing, and `promote-latest.yml` repairs exactly that without building or signing anything:
+
+```bash
+gh workflow run promote-latest.yml --ref main -f version=v0.3.6
+gh run watch "$(gh run list --workflow promote-latest.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
+```
+
+It refuses a prerelease, requires every GitHub Release file on the mirror with an identical
+sha256 and `checksums.txt` to match, uploads those verified files to `latest/` with
+`Cache-Control: no-cache`, then downloads `latest/` over HTTPS and compares again. It deletes
+nothing. If the versioned path is incomplete or differs, stop and ask the owner: that case needs the
+bucket cleaned by hand before any new attempt. (First used for v0.3.6, 2026-11-17: the upload
+step failed on a transient throughput error on the last `.sig`. `release.yml` now retries the
+upload steps up to three times with the same files.)
+
 A prerelease tag (`v0.3.0-rc1`) is published to its own versioned path and marked as a
 prerelease on GitHub, but is **not** promoted to `/latest/` — otherwise every new customer
 install would pick up a release candidate. `install.sh` can still install it explicitly, with

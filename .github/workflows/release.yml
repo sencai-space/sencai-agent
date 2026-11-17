@@ -419,7 +419,12 @@ jobs:
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
           VERSION: ${{ steps.v.outputs.version }}
         run: |
-          aws --endpoint-url "$S3_ENDPOINT" s3 cp dist/ "s3://${S3_BUCKET}/${VERSION}/" --recursive --only-show-errors
+          # Same files every attempt, so a retry cannot produce a different artifact (v0.3.6 failed once on a transient throughput error).
+          for attempt in 1 2 3; do
+            aws --endpoint-url "$S3_ENDPOINT" s3 cp dist/ "s3://${S3_BUCKET}/${VERSION}/" --recursive --only-show-errors && break
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            sleep 5
+          done
 
       - name: Promote to /latest/ (stable releases only)
         if: steps.v.outputs.stable == 'true'
@@ -431,7 +436,11 @@ jobs:
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
         run: |
           # no-cache: /latest/ is overwritten by every stable release and install.sh fetches it by name, so a cache that outlives the upload would keep serving the previous installer and binary.
-          aws --endpoint-url "$S3_ENDPOINT" s3 cp dist/ "s3://${S3_BUCKET}/latest/" --recursive --only-show-errors --cache-control "no-cache"
+          for attempt in 1 2 3; do
+            aws --endpoint-url "$S3_ENDPOINT" s3 cp dist/ "s3://${S3_BUCKET}/latest/" --recursive --only-show-errors --cache-control "no-cache" && break
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            sleep 5
+          done
 
       # --- Hand-off ----------------------------------------------------------
       #
