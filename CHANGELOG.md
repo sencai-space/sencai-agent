@@ -8,6 +8,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added (VULN-23 C, 2026-11-17)
+- **A bad self-update undoes itself.** The new binary decides about itself at start (`internal/update/watchdog.go`, state in `update-state.json` next to `config.yaml`): a running version that
+  differs from the last confirmed one while `<exec>.bak` exists is an update on trial. The compiled-in signing self test runs first; every start counts as an attempt (a crash loop gets 3);
+  the first gateway connection is the proof (it confirms the version and removes the `.bak`); no connection within `SENCAI_AGENT_UPDATE_CONFIRM_SECONDS` (default 300) of the first attempt, a failing self
+  test or too many starts put the `.bak` back, write `update-rolled-back.json` and exit 75 so the service manager starts the old binary. It works from the first rollout (the old binary writes no marker; the new one
+  finds the `.bak`). A host with no `.bak` (fresh install, package upgrade) is stamped confirmed at start. The restored agent reports the undo as an ordinary `update_result` `failed`
+  ("rolled back: ..."), so the wire shape is unchanged.
+
 ## [0.3.7] — 2026-11-17
 
 ### Changed (SEC-17, 2026-11-17)

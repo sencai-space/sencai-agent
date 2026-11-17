@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/patch"
 	"github.com/sencai/sencai-agent/internal/patchjournal"
 	"github.com/sencai/sencai-agent/internal/scanrun"
+	"github.com/sencai/sencai-agent/internal/update"
 	"github.com/sencai/sencai-agent/internal/ws"
 )
 
@@ -52,6 +54,10 @@ func runStart(cmd *cobra.Command, args []string) error {
 	defer releaseState()
 
 	client := ws.NewAt(cfg, AgentVersion, configPath)
+
+	// VULN-23 C: a version that was just installed by an update is on trial until it reaches the gateway; if it cannot
+	// (self test, crash loop, deadline) the old binary is put back. See internal/update/watchdog.go.
+	startUpdateWatchdog(client)
 
 	// Scans. Each kind has a scanrun.Runner (one run at a time, whoever asks) and a
 	// scanrun.Periodic driver. The first scan runs a short while after the gateway
@@ -185,4 +191,38 @@ func runStart(cmd *cobra.Command, args []string) error {
 
 	log.Println("sencai-agent stopped")
 	return nil
+}
+
+// startUpdateWatchdog arms the post-update trial and, on a host whose last start was undone, reports that to the
+// platform once the connection is up.
+func startUpdateWatchdog(client *ws.Client) {
+	dir := filepath.Dir(configPath)
+	if rb, ok := update.ConsumeRolledBack(dir); ok {
+		go func() {
+			<-client.FirstConnected()
+			client.ReportRolledBack(rb.Tried, rb.Restored, rb.Reason)
+		}()
+	}
+	execPath, err := os.Executable()
+	if err != nil {
+		log.Printf("update watchdog: cannot find the executable, no trial: %v", err)
+		return
+	}
+	if resolved, rerr := filepath.EvalSymlinks(execPath); rerr == nil {
+		execPath = resolved
+	}
+	wd := &update.Watchdog{
+		Dir:      dir,
+		ExecPath: execPath,
+		Running:  AgentVersion,
+		SelfTest: func() error { _, err := fleetsig.SelfTest(stateDir()); return err },
+	}
+	if v := os.Getenv(update.ConfirmWindowEnv); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			wd.ConfirmWindow = time.Duration(n) * time.Second
+		}
+	}
+	if armed, deadline := wd.Begin(); armed {
+		go wd.Wait(client.FirstConnected(), deadline)
+	}
 }
