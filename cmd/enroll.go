@@ -78,13 +78,16 @@ type enrollRequest struct {
 	OS              string `json:"os"`
 	Arch            string `json:"arch"`
 	Version         string `json:"version"`
+	// CSR is the PKCS#10 request for the key this agent made itself (SEC-17). An older gateway ignores it and answers
+	// with a key of its own; see runEnroll.
+	CSR string `json:"csr,omitempty"`
 }
 
 // enrollResponse is the gateway's response with the issued certificates.
 type enrollResponse struct {
 	AgentID      string   `json:"agent_id"`
 	Cert         string   `json:"cert"`
-	Key          string   `json:"key"`
+	Key          string   `json:"key,omitempty"` // only an older gateway (no CSR support) returns a key
 	CACert       string   `json:"ca_cert"`
 	Capabilities []string `json:"capabilities"`
 }
@@ -132,12 +135,17 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 		hostname = "unknown"
 	}
 
+	agentKey, csrPEM, err := newEnrollKey(hostname)
+	if err != nil {
+		return err
+	}
 	reqBody := enrollRequest{
 		EnrollmentToken: token,
 		Hostname:        hostname,
 		OS:              "linux",
 		Arch:            runtime.GOARCH,
 		Version:         AgentVersion,
+		CSR:             csrPEM,
 	}
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
@@ -220,8 +228,24 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 	if err := json.Unmarshal(body, &er); err != nil {
 		return fmt.Errorf("parse enroll response: %w", err)
 	}
-	if er.AgentID == "" || er.Cert == "" || er.Key == "" {
-		return fmt.Errorf("enroll response missing required fields (agent_id/cert/key)")
+	if er.AgentID == "" || er.Cert == "" {
+		return fmt.Errorf("enroll response missing required fields (agent_id/cert)")
+	}
+	// The key this host uses is the one it made. A gateway that predates CSR enrollment ignores the request, makes a
+	// key itself and returns it: that still works (the key is used as given, with a warning), so an agent can be
+	// updated before its gateway. A gateway that returns no key must have signed OUR key.
+	keyPEM := ""
+	if er.Key != "" {
+		fmt.Fprintln(os.Stderr, "WARNING: this gateway does not support certificate signing requests and generated the private key of this "+
+			"agent itself; update the gateway so that the key never leaves this host.")
+		keyPEM = er.Key
+	} else {
+		if err := certMatchesKey(er.Cert, agentKey); err != nil {
+			return fmt.Errorf("enroll response rejected: %w", err)
+		}
+		if keyPEM, err = encodeKeyPEM(agentKey); err != nil {
+			return err
+		}
 	}
 
 	// The certificate must be for the agent id the gateway reports: a gateway that
@@ -249,7 +273,7 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 	if err := os.WriteFile(certPath, []byte(er.Cert), 0o644); err != nil {
 		return fmt.Errorf("write cert: %w", err)
 	}
-	if err := os.WriteFile(keyPath, []byte(er.Key), 0o600); err != nil {
+	if err := os.WriteFile(keyPath, []byte(keyPEM), 0o600); err != nil {
 		return fmt.Errorf("write key: %w", err)
 	}
 	if err := os.WriteFile(caPath, []byte(er.CACert), 0o644); err != nil {
