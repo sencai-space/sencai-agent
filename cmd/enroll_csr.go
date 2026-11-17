@@ -2,9 +2,8 @@ package cmd
 
 import (
 	"crypto"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -15,10 +14,11 @@ import (
 // public key and never sees the private one. The key stays in memory until the gateway has answered, and is written to
 // disk (0600) only together with the certificate.
 
-// newEnrollKey makes the agent's key (ECDSA P-256) and the PEM PKCS#10 request for it. The subject only names the host;
+// newEnrollKey makes the agent's key (RSA 2048: the secret delivery proof of this agent is signed with the mTLS key and
+// needs an RSA key of at least 2048 bits, internal/secretdelivery/proof.go) and the PEM PKCS#10 request for it. The subject only names the host;
 // the gateway ignores it and puts the agent id it assigned into the certificate.
-func newEnrollKey(hostname string) (*ecdsa.PrivateKey, string, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+func newEnrollKey(hostname string) (*rsa.PrivateKey, string, error) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, "", fmt.Errorf("generate agent key: %w", err)
 	}
@@ -32,7 +32,7 @@ func newEnrollKey(hostname string) (*ecdsa.PrivateKey, string, error) {
 }
 
 // encodeKeyPEM is the PKCS#8 PEM of the agent key, as written to key.pem (tls.LoadX509KeyPair reads it).
-func encodeKeyPEM(key *ecdsa.PrivateKey) (string, error) {
+func encodeKeyPEM(key *rsa.PrivateKey) (string, error) {
 	der, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
 		return "", fmt.Errorf("encode agent key: %w", err)
@@ -42,7 +42,7 @@ func encodeKeyPEM(key *ecdsa.PrivateKey) (string, error) {
 
 // certMatchesKey checks that the certificate the gateway returned is for OUR public key: a gateway that signed some
 // other key would leave this host with a certificate it cannot use (or, worse, a key it did not make).
-func certMatchesKey(certPEM string, key *ecdsa.PrivateKey) error {
+func certMatchesKey(certPEM string, key *rsa.PrivateKey) error {
 	block, _ := pem.Decode([]byte(certPEM))
 	if block == nil {
 		return fmt.Errorf("the issued certificate is not PEM")

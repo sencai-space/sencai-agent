@@ -1,9 +1,8 @@
 package cmd
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -14,7 +13,7 @@ import (
 	"time"
 )
 
-func selfSigned(t *testing.T, key *ecdsa.PrivateKey) string {
+func selfSigned(t *testing.T, key *rsa.PrivateKey) string {
 	t.Helper()
 	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
 		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "agent_1"},
@@ -52,7 +51,7 @@ func TestNewEnrollKeyMakesAValidSelfSignedCSR(t *testing.T) {
 
 func TestCertMatchesKey(t *testing.T) {
 	key, _, _ := newEnrollKey("h")
-	other, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	other, _ := rsa.GenerateKey(rand.Reader, 2048)
 	if err := certMatchesKey(selfSigned(t, key), key); err != nil {
 		t.Errorf("own certificate: %v", err)
 	}

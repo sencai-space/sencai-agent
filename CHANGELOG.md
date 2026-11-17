@@ -9,7 +9,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 ## [Unreleased]
 
 ### Changed (SEC-17, 2026-11-17)
-- `sencai-agent enroll` makes its own private key (ECDSA P-256) and sends a certificate signing request; the gateway signs the public key and never sees the
+- `sencai-agent enroll` makes its own private key (RSA 2048, as the secret delivery proof needs an RSA key) and sends a certificate signing request; the gateway signs the public key and never sees the
   private one (`key.pem` is written from the agent's own key, 0600). The certificate must be for that key. A gateway that predates CSR support ignores the request
   and returns a key of its own: that still works (with a warning), so the agent can be updated before the gateway.
 
