@@ -138,3 +138,20 @@ The `kid` of a key is the SHA-256 of its SubjectPublicKeyInfo DER, in lowercase 
 ## How an update reaches the agents, and the operator procedure
 
 See `RELEASE.md`, section 7 of this repository, and `kubernetes/PROD-FLEET-SIGNING.md` in `orchestration`.
+
+## Publishing
+
+Agents pull the finished frame once an hour from `trust/trust-update.json` under the release mirror
+(`https://sencai-agent-downloads.hel1.your-objectstorage.com/trust/trust-update.json`), independently of the gateway, and
+also still receive it from the gateway when it is delivered. Publishing is therefore an upload of the finished,
+verified file, with the credentials of the release bucket:
+
+```
+fleet-trust verify --in trust-update.json                  # must say accepted
+aws s3 cp trust-update.json s3://sencai-agent-downloads/trust/trust-update.json \
+    --endpoint-url https://hel1.your-objectstorage.com --content-type application/json --cache-control no-cache
+```
+
+A file that is not a trust update, is not signed by two roots, or has an epoch that is not above the one an agent applied
+is refused by the agent (and logged there); publishing the same file again is harmless. To withdraw nothing is needed:
+a bad update is replaced by a higher epoch, not deleted. A missing file (404) is the normal state before the first update.

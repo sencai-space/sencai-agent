@@ -405,6 +405,8 @@ func (c *Client) Run(ctx context.Context) error {
 	// The apply result reporter lives as long as the process, not as long as a connection:
 	// it keeps reporting across reconnects (fix-design 8.5.4).
 	go c.runPatchReporter(ctx)
+	// The trust update also comes from a source that is not the gateway (VULN-35).
+	c.startTrustPull(ctx)
 	wsURL, err := deriveWSURL(c.cfg.GatewayURL)
 	if err != nil {
 		return err

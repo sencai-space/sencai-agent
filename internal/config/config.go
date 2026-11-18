@@ -47,6 +47,11 @@ type Config struct {
 	// as "required". See internal/fleetsig.
 	CommandSigning string `yaml:"command_signing,omitempty"`
 
+	// TrustUpdateURL is where the agent pulls the fleet trust update (a frame signed by the offline roots) from, once
+	// an hour, independently of the gateway (internal/trustpull). Empty = <release mirror>/trust/trust-update.json;
+	// "off" switches the pull off; anything but an https URL is ignored with a log line.
+	TrustUpdateURL string `yaml:"trust_update_url,omitempty"`
+
 	// Log shipping configuration (F2.AGT.03)
 	LogShippingEnabled bool     `yaml:"log_shipping_enabled"`
 	LokiURL            string   `yaml:"loki_url"`
