@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -135,6 +136,11 @@ type Deps struct {
 	// directly.
 	secretInjection *secretInjectionState
 
+	// Dynamic reads and writes TraefikService objects for k8s_traffic.* (traffic.go). nil = those commands answer kube_error.
+	Dynamic dynamic.Interface
+	// trafficVerifiers holds the per-agent signed-command verifiers; the zero value is ready to use.
+	trafficVerifiers *trafficVerifiers
+
 	// creds is where Run publishes (agentId, connectionToken) for the inventory
 	// runner (inventory.go). Run builds it when nil; tests set it directly.
 	creds *credentialHolder
@@ -170,6 +176,9 @@ func Run(ctx context.Context, d Deps) error {
 	// It has its own goroutine and never touches Health (inventory.go).
 	if d.creds == nil {
 		d.creds = &credentialHolder{}
+	}
+	if d.trafficVerifiers == nil {
+		d.trafficVerifiers = &trafficVerifiers{}
 	}
 	if d.inventory == nil {
 		d.inventory = newInventoryRunnerFromDeps(d)

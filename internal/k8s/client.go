@@ -488,6 +488,9 @@ type AgentCommand struct {
 	ID      string          `json:"id"`
 	Type    string          `json:"type"`
 	Payload json.RawMessage `json:"payload,omitempty"`
+	// Signed is the signed_command frame of a command that is accepted only in a signed envelope (k8s_traffic.*). The unsigned
+	// Payload is never used for those: the arguments come from the verified envelope.
+	Signed json.RawMessage `json:"signed,omitempty"`
 }
 
 type heartbeatResponseBody struct {

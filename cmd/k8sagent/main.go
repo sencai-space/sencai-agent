@@ -29,6 +29,7 @@ import (
 	"syscall"
 	"time"
 
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
@@ -64,6 +65,13 @@ func main() {
 	clientset, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
 		logger.Fatalf("fatal: build Kubernetes clientset: %v", err)
+	}
+	// Dynamic client for the Traefik objects of k8s_traffic.* (internal/k8s/traffic.go). Not fatal on failure: those commands
+	// then answer kube_error and monitoring continues.
+	dynClient, err := dynamic.NewForConfig(restConfig)
+	if err != nil {
+		logger.Printf("ERROR: build Kubernetes dynamic client: %v — k8s_traffic.* commands will fail until this is fixed (monitoring continues)", err)
+		dynClient = nil
 	}
 	// Metadata-only Secret reads for Secret Injection's ownership checks
 	// (internal/k8s/secretmeta.go). Not fatal on failure: monitoring does
@@ -130,6 +138,7 @@ func main() {
 		Logger:         logger,
 		Health:         health,
 		SecretMetadata: secretMetadata,
+		Dynamic:        dynClient,
 	}); err != nil {
 		logger.Fatalf("fatal: %v", err)
 	}

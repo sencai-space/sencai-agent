@@ -78,6 +78,8 @@ type Config struct {
 	// value here is NEVER a LoadConfig error — see
 	// parseSecretInjectionConfig for why.
 	SecretInjection SecretInjectionConfig
+	// Traffic is the opt-in for switching traffic between two versions of a service (SENCAI_TRAFFIC_*, traffic.go).
+	Traffic TrafficConfig
 	// Inventory is the opt-in for the cluster inventory (SENCAI_INVENTORY_*, inventory_config.go). Like SecretInjection,
 	// a bad value is NEVER a LoadConfig error: the feature stays off and the reason is reported on the heartbeat.
 	Inventory InventoryConfig
@@ -307,6 +309,11 @@ func LoadConfig() (*Config, error) {
 		SecretInjection: parseSecretInjectionConfig(
 			os.Getenv("SENCAI_SECRET_INJECTION_ENABLED"),
 			os.Getenv("SENCAI_SECRET_INJECTION_NAMESPACES"),
+			namespaceOrDefault(namespace),
+		),
+		Traffic: parseTrafficConfig(
+			os.Getenv("SENCAI_TRAFFIC_ENABLED"),
+			os.Getenv("SENCAI_TRAFFIC_ALLOW"),
 			namespaceOrDefault(namespace),
 		),
 		Inventory: parseInventoryConfig(os.LookupEnv),
