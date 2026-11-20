@@ -82,6 +82,9 @@ type Options struct {
 	// (anti-downgrade). Both may be nil.
 	RunningVersion string
 	VersionCmp     func(a, b string) (int, bool)
+	// Profile selects the command kinds this verifier accepts: ProfileHost (default) every host
+	// kind, ProfileK8s only the k8s traffic kinds. The two sets never overlap.
+	Profile string
 	// Logf receives diagnostics; it never gets a value taken from an envelope
 	// unquoted. nil = silent.
 	Logf func(format string, args ...any)
@@ -104,6 +107,7 @@ type Verifier struct {
 	version string
 	vcmp    func(a, b string) (int, bool)
 	logf    func(format string, args ...any)
+	profile string
 
 	st         *State
 	latched    bool
@@ -123,7 +127,7 @@ type Verifier struct {
 func New(o Options) *Verifier {
 	v := &Verifier{
 		agentID: o.AgentID, keys: o.Keys, store: o.Store, now: o.Now, sunset: o.AutoSunsetUnix,
-		gate: o.KindGate, version: o.RunningVersion, vcmp: o.VersionCmp, logf: o.Logf,
+		gate: o.KindGate, profile: o.Profile, version: o.RunningVersion, vcmp: o.VersionCmp, logf: o.Logf,
 		rej: map[Reason]uint64{},
 	}
 	if v.now == nil {
@@ -484,7 +488,7 @@ func (v *Verifier) process(raw []byte, a *attempt) Result {
 		a.kind, a.stateKind = kind, true
 		return v.processTrust(a, pm, payload, fkid, k, 1+len(cosigs), nowEff)
 	}
-	if !commandKinds[kind] {
+	if !commandKinds[kind] || k8sKinds[kind] != (v.profile == ProfileK8s) {
 		return v.reject(a, BadPayload)
 	}
 	a.kind = kind
@@ -747,6 +751,7 @@ var gatedKinds = map[string]bool{
 var oneShotCID = map[string]bool{
 	KindExec: true, KindRunbook: true, KindPatches: true, KindScan: true,
 	KindPatchPreview: true, KindPatchApply: true, KindGateCheck: true,
+	KindK8sTrafficSwitch: true, KindK8sTrafficRollback: true,
 }
 
 func parseCosigs(raw json.RawMessage) ([]cosig, bool) {

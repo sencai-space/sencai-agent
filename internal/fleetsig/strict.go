@@ -25,13 +25,15 @@ import (
 const maxSafeInt = 1<<53 - 1
 
 var (
-	reHex64  = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	reHex32  = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	reDocID  = regexp.MustCompile(`^[a-z0-9]{24,32}$`)
-	reCID    = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
-	reB64URL = regexp.MustCompile(`^[A-Za-z0-9_-]*$`)
-	reCap    = regexp.MustCompile(`^[a-z0-9_:.-]{1,64}$`)
-	reVer    = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
+	reHex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	reHex32 = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	reDocID = regexp.MustCompile(`^[a-z0-9]{24,32}$`)
+	// reK8sName is a DNS-1123 label, at most 63 characters: the namespace and object names an envelope may name.
+	reK8sName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+	reCID     = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
+	reB64URL  = regexp.MustCompile(`^[A-Za-z0-9_-]*$`)
+	reCap     = regexp.MustCompile(`^[a-z0-9_:.-]{1,64}$`)
+	reVer     = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
 )
 
 var errStrict = errors.New("strict json")

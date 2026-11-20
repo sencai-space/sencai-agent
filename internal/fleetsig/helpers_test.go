@@ -113,6 +113,10 @@ func defaultArgs(kind string) string {
 		return `{"maintenance_windows":["*"]}`
 	case KindScan:
 		return `{"scans":["inventory"]}`
+	case KindK8sTrafficSwitch:
+		return `{"deployment":"` + tOrg + `","namespace":"shop","object_kind":"TraefikService","object_name":"api","green_weight":100}`
+	case KindK8sTrafficRollback:
+		return `{"deployment":"` + tOrg + `","namespace":"shop","object_kind":"TraefikService","object_name":"api"}`
 	case KindQuarantine, KindQuarantineRelease, KindRevoke:
 		return `{"reason":"test"}`
 	case KindCaps:

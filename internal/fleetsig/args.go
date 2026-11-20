@@ -26,6 +26,23 @@ const (
 	KindGateCheck    = "gate_check"    // run the checks of a post-fix gate
 )
 
+// The kinds of the in-cluster Kubernetes agent (CLOUD-36). They belong to a separate profile
+// (Options.Profile = ProfileK8s): a host agent refuses them as an unknown kind and a k8s agent
+// refuses every host kind, so a command signed for one cannot be accepted by the other even if
+// the agent id and organisation matched.
+const (
+	KindK8sTrafficSwitch   = "k8s_traffic_switch"   // set the green weight of one allowlisted traffic object
+	KindK8sTrafficRollback = "k8s_traffic_rollback" // restore the state recorded before the last switch
+)
+
+// Verifier profiles.
+const (
+	ProfileHost = ""
+	ProfileK8s  = "k8s"
+)
+
+var k8sKinds = map[string]bool{KindK8sTrafficSwitch: true, KindK8sTrafficRollback: true}
+
 // The scans a KindScan command may name. A closed set: a name outside it is a bad
 // payload, so a signed envelope can never make the agent run anything else.
 const (
@@ -44,6 +61,7 @@ var commandKinds = map[string]bool{
 	KindQuarantineRelease: true, KindUpdate: true, KindSecretDelivery: true,
 	KindSecretMaterial: true, KindRevoke: true, KindCaps: true, KindProbes: true, KindScan: true,
 	KindPatchPreview: true, KindPatchApply: true, KindGateCheck: true,
+	KindK8sTrafficSwitch: true, KindK8sTrafficRollback: true,
 }
 
 // ttlMax is the longest allowed exp-iat per kind, seconds.
@@ -54,6 +72,8 @@ var ttlMax = map[string]int64{
 	KindScan: 300,
 	// patch v2: the envelope life is a ceiling; the backend uses 300 s (preview, gate) and 600 s (apply).
 	KindPatchPreview: 900, KindPatchApply: 900, KindGateCheck: 900,
+	// k8s traffic: the agent sees the command on its next heartbeat, so five minutes is the ceiling.
+	KindK8sTrafficSwitch: 300, KindK8sTrafficRollback: 300,
 }
 
 var actorTypes = map[string]bool{"user": true, "service": true, "policy": true, "apikey": true, "system": true}
@@ -137,6 +157,10 @@ func validateArgs(kind string, a map[string]json.RawMessage) (argsInfo, bool) {
 			}
 		}
 		return info, true
+	case KindK8sTrafficSwitch:
+		return validateK8sTraffic(a, true)
+	case KindK8sTrafficRollback:
+		return validateK8sTraffic(a, false)
 	case KindPatchPreview:
 		return validatePatchPreview(a)
 	case KindPatchApply:
@@ -242,4 +266,32 @@ func containsNUL(s string) bool {
 		}
 	}
 	return false
+}
+
+// validateK8sTraffic checks the args of the two k8s traffic kinds. Identifiers only: the objects an
+// agent may touch are decided by its own allowlist, so the envelope can name one but never widen it.
+func validateK8sTraffic(a map[string]json.RawMessage, sw bool) (argsInfo, bool) {
+	var info argsInfo
+	keys := []string{"deployment", "namespace", "object_kind", "object_name"}
+	if sw {
+		keys = append(keys, "green_weight")
+	}
+	if !exactKeys(a, keys) {
+		return info, false
+	}
+	dep, ok1 := gStr(a["deployment"])
+	ns, ok2 := gStr(a["namespace"])
+	kind, ok3 := gStr(a["object_kind"])
+	name, ok4 := gStr(a["object_name"])
+	if !ok1 || !ok2 || !ok3 || !ok4 || !reDocID.MatchString(dep) || !reK8sName.MatchString(ns) ||
+		!reK8sName.MatchString(name) || (kind != "TraefikService" && kind != "Service") {
+		return info, false
+	}
+	if sw {
+		w, ok := gInt(a["green_weight"])
+		if !ok || w < 0 || w > 100 {
+			return info, false
+		}
+	}
+	return info, true
 }
