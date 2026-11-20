@@ -471,3 +471,38 @@ func init() {
 	handlers[commandTypeK8sTrafficSwitch] = trafficCommand(fleetsig.KindK8sTrafficSwitch, handleTrafficSwitch)
 	handlers[commandTypeK8sTrafficRollback] = trafficCommand(fleetsig.KindK8sTrafficRollback, handleTrafficRollback)
 }
+
+// TrafficReportProtocol is the capability protocol of the "trafficSwitch" heartbeat member.
+const TrafficReportProtocol = 1
+
+// TrafficObjectReport names one allowlisted object. Names are the customer's own configuration and are sent so the
+// platform can offer the switch only for a deployment whose object this agent may touch.
+type TrafficObjectReport struct {
+	Namespace string `json:"namespace"`
+	Kind      string `json:"kind"`
+	Name      string `json:"name"`
+}
+
+// TrafficReport is the heartbeat capability report of traffic switching: sent by every agent that knows the feature, also
+// when it is off, so "supported but disabled" differs from "too old to know it".
+type TrafficReport struct {
+	Protocol    int                   `json:"protocol"`
+	Enabled     bool                  `json:"enabled"`
+	Objects     []TrafficObjectReport `json:"objects"`
+	ConfigError string                `json:"configError,omitempty"`
+}
+
+// Report builds the capability report from the local configuration.
+func (c TrafficConfig) Report() *TrafficReport {
+	r := &TrafficReport{Protocol: TrafficReportProtocol, Enabled: c.Enabled && c.ConfigError == "", ConfigError: c.ConfigError, Objects: []TrafficObjectReport{}}
+	if !r.Enabled {
+		return r
+	}
+	for _, e := range c.Allow {
+		parts := strings.SplitN(e, "/", 3)
+		if len(parts) == 3 {
+			r.Objects = append(r.Objects, TrafficObjectReport{Namespace: parts[0], Kind: parts[1], Name: parts[2]})
+		}
+	}
+	return r
+}

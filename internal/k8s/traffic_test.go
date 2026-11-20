@@ -227,3 +227,18 @@ func TestParseTrafficConfig(t *testing.T) {
 		t.Errorf("unset is plain off: %+v", c)
 	}
 }
+
+func TestTrafficReportCarriesTheAllowlistOnlyWhenEnabled(t *testing.T) {
+	on := parseTrafficConfig("true", "shop/TraefikService/api", "sencai-agent").Report()
+	if !on.Enabled || len(on.Objects) != 1 || on.Objects[0] != (TrafficObjectReport{Namespace: "shop", Kind: "TraefikService", Name: "api"}) {
+		t.Fatalf("%+v", on)
+	}
+	off := TrafficConfig{}.Report()
+	if off.Enabled || len(off.Objects) != 0 || off.Protocol != TrafficReportProtocol {
+		t.Fatalf("%+v", off)
+	}
+	bad := parseTrafficConfig("maybe", "", "x").Report()
+	if bad.Enabled || bad.ConfigError == "" {
+		t.Fatalf("%+v", bad)
+	}
+}

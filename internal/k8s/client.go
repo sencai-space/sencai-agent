@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -127,7 +128,12 @@ type BackendClient struct {
 	baseURL    string
 	httpClient *http.Client
 	userAgent  string
+	// traffic is the traffic-switching capability report of the next heartbeats (SetTrafficReport); nil omits it.
+	traffic atomic.Pointer[TrafficReport]
 }
+
+// SetTrafficReport sets the capability report that every following heartbeat carries as "trafficSwitch"; nil stops sending it.
+func (c *BackendClient) SetTrafficReport(r *TrafficReport) { c.traffic.Store(r) }
 
 // NewBackendClient builds a BackendClient. httpClient may be nil, in
 // which case a default with defaultHTTPTimeout is used; tests pass their
@@ -356,6 +362,9 @@ type heartbeatRequestBody struct {
 	// Inventory is the cluster-inventory capability report (inventory.go). An agent that knows the feature always sends
 	// it, also when the feature is off; an older backend decodes the heartbeat leniently and ignores the field.
 	Inventory *InventoryReport `json:"inventory,omitempty"`
+	// TrafficSwitch is the traffic-switching capability report (traffic.go). An agent that knows the feature sends it
+	// also when it is off; an older backend decodes the heartbeat leniently and ignores the field.
+	TrafficSwitch *TrafficReport `json:"trafficSwitch,omitempty"`
 }
 
 // Heartbeat calls POST /api/v1/k8s-agents/{agentID}/heartbeat with
@@ -387,6 +396,7 @@ func (c *BackendClient) Heartbeat(ctx context.Context, agentID, connectionToken 
 		NamespaceCount:  m.NamespaceCount,
 		SecretInjection: secretInjection,
 		Inventory:       inventory,
+		TrafficSwitch:   c.traffic.Load(),
 	}
 	if m.Usage != nil {
 		body.Usage = &heartbeatUsageBody{

@@ -282,6 +282,7 @@ func Run(ctx context.Context, d Deps) error {
 			// budget (capability.go), so it cannot hold the heartbeat back
 			// for longer than that.
 			report := d.secretInjection.Report(ctx, d.Clientset)
+			d.Backend.SetTrafficReport(d.Config.Traffic.Report())
 			commands, hbErr := d.Backend.Heartbeat(ctx, agentID, connectionToken, m, d.AgentVersion, report, d.inventory.Report())
 			// Record the real outcome — including ErrHeartbeatTokenInvalid
 			// and any other failure — before the switch below decides what
