@@ -45,6 +45,10 @@ const (
 	annotationPreviousWeights = "sencai.space/previous-weights"
 	annotationLastDeployment  = "sencai.space/last-deployment"
 
+	// A recorded previous weight is whatever the customer had (Traefik weights are not percentages); only absurd values
+	// are refused when restoring.
+	maxRestorableWeight = 1_000_000
+
 	trafficCommandTimeout = 90 * time.Second
 	maxTrafficAllowed     = 50
 )
@@ -314,7 +318,12 @@ func readWeights(obj *unstructured.Unstructured, name string) (blueIdx, greenIdx
 			return 0, 0, w, "", errors.New("a weighted service is not an object")
 		}
 		n, _ := m["name"].(string)
-		wt, _ := toInt64(m["weight"])
+		wt, ok := toInt64(m["weight"])
+		if (n == name+"-blue" || n == name+"-green") && (!ok || wt < 0) {
+			// Traefik treats a missing weight as 1, not 0: reading it as 0 would let a switch write {0,0} and a rollback
+			// restore it, leaving the route without traffic. Refuse instead of guessing (CLOUD-36 review M3).
+			return 0, 0, w, "", fmt.Errorf("service %s has no usable integer weight", n)
+		}
 		switch n {
 		case name + "-blue":
 			blueIdx, w.Blue = i, wt
@@ -385,6 +394,8 @@ func handleTrafficSwitch(ctx context.Context, d Deps, a trafficArgs, cmdID strin
 	if ann == nil {
 		ann = map[string]string{}
 	}
+	oldPrev, hadPrev := ann[annotationPreviousWeights]
+	oldLast, hadLast := ann[annotationLastDeployment]
 	ann[annotationPreviousWeights] = string(prev)
 	ann[annotationLastDeployment] = a.Deployment
 	obj.SetAnnotations(ann)
@@ -395,20 +406,39 @@ func handleTrafficSwitch(ctx context.Context, d Deps, a trafficArgs, cmdID strin
 	if err != nil {
 		return mapKubeErr(err, "update the TraefikService")
 	}
-	if want.Green > 0 {
-		if ready, why := d.greenReady(ctx, a.Namespace, greenSvc); !ready {
-			// put the weights back before reporting
+	blueSvc := a.ObjectName + "-blue"
+	for _, chk := range []struct {
+		svc    string
+		weight int64
+	}{{greenSvc, want.Green}, {blueSvc, want.Blue}} {
+		if chk.weight == 0 {
+			continue
+		}
+		if ready, why := d.serviceReady(ctx, a.Namespace, chk.svc); !ready {
+			// put the weights and the annotations back before reporting
 			if bi2, gi2, _, _, e := readWeights(updated, a.ObjectName); e == nil {
 				if err2 := setWeights(updated, bi2, gi2, cur); err2 == nil {
 					a2 := updated.GetAnnotations()
-					delete(a2, annotationPreviousWeights)
+					if a2 == nil {
+						a2 = map[string]string{}
+					}
+					if hadPrev {
+						a2[annotationPreviousWeights] = oldPrev
+					} else {
+						delete(a2, annotationPreviousWeights)
+					}
+					if hadLast {
+						a2[annotationLastDeployment] = oldLast
+					} else {
+						delete(a2, annotationLastDeployment)
+					}
 					updated.SetAnnotations(a2)
 					if _, err3 := res.Update(ctx, updated, metav1.UpdateOptions{FieldManager: "sencai-agent"}); err3 != nil {
-						return trafficFail(trafficCodeKubeError, "green service %s has no ready endpoint (%s) and the weights could not be put back: %v", greenSvc, why, err3)
+						return trafficFail(trafficCodeKubeError, "service %s has no ready endpoint (%s) and the weights could not be put back: %v", chk.svc, why, err3)
 					}
 				}
 			}
-			return trafficFail(trafficCodeHealthFailed, "green service %s has no ready endpoint (%s); the previous weights were restored", greenSvc, why)
+			return trafficFail(trafficCodeHealthFailed, "service %s has no ready endpoint (%s); the previous weights were restored", chk.svc, why)
 		}
 	}
 	return trafficOK(trafficCodeSwitched, "%s/%s now has green %d, blue %d", a.Namespace, a.ObjectName, want.Green, want.Blue)
@@ -428,8 +458,13 @@ func handleTrafficRollback(ctx context.Context, d Deps, a trafficArgs, cmdID str
 	if !ok {
 		return trafficFail(trafficCodeNoPrevious, "%s/%s has no recorded previous state to restore", a.Namespace, a.ObjectName)
 	}
+	// The recorded state belongs to the deployment that switched the object. A rollback signed for another deployment
+	// must not undo it (CLOUD-36 review M1).
+	if last := ann[annotationLastDeployment]; a.Deployment == "" || last != a.Deployment {
+		return trafficFail(trafficCodeRefusedBinding, "%s/%s was last switched by another deployment; this rollback is not for it", a.Namespace, a.ObjectName)
+	}
 	var prev weights
-	if json.Unmarshal([]byte(raw), &prev) != nil || prev.Blue < 0 || prev.Green < 0 || prev.Blue > 100 || prev.Green > 100 {
+	if json.Unmarshal([]byte(raw), &prev) != nil || prev.Blue < 0 || prev.Green < 0 || prev.Blue > maxRestorableWeight || prev.Green > maxRestorableWeight {
 		return trafficFail(trafficCodeRefusedShape, "the recorded previous state is not readable")
 	}
 	bi, gi, _, _, err := readWeights(obj, a.ObjectName)
@@ -447,19 +482,23 @@ func handleTrafficRollback(ctx context.Context, d Deps, a trafficArgs, cmdID str
 	return trafficOK(trafficCodeRolledBack, "%s/%s restored to green %d, blue %d", a.Namespace, a.ObjectName, prev.Green, prev.Blue)
 }
 
-// greenReady reports whether the green Service has at least one ready address. The hash only keeps the log line short.
-func (d Deps) greenReady(ctx context.Context, ns, svc string) (bool, string) {
+// serviceReady reports whether the Service has at least one ready address, read from its EndpointSlices (the Endpoints
+// object is deprecated). An endpoint whose ready condition is unset counts as ready, as the API defines. The hash only
+// keeps the log line short.
+func (d Deps) serviceReady(ctx context.Context, ns, svc string) (bool, string) {
 	if d.Clientset == nil {
 		return false, "no Kubernetes client"
 	}
-	ep, err := d.Clientset.CoreV1().Endpoints(ns).Get(ctx, svc, metav1.GetOptions{})
+	list, err := d.Clientset.DiscoveryV1().EndpointSlices(ns).List(ctx, metav1.ListOptions{LabelSelector: "kubernetes.io/service-name=" + svc})
 	if err != nil {
 		h := sha256.Sum256([]byte(err.Error()))
-		return false, "endpoints unreadable " + hex.EncodeToString(h[:4])
+		return false, "endpoint slices unreadable " + hex.EncodeToString(h[:4])
 	}
-	for _, sub := range ep.Subsets {
-		if len(sub.Addresses) > 0 {
-			return true, ""
+	for _, sl := range list.Items {
+		for _, ep := range sl.Endpoints {
+			if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
+				return true, ""
+			}
 		}
 	}
 	return false, "no ready address"

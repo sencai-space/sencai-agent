@@ -68,10 +68,11 @@ func main() {
 	}
 	// Dynamic client for the Traefik objects of k8s_traffic.* (internal/k8s/traffic.go). Not fatal on failure: those commands
 	// then answer kube_error and monitoring continues.
-	dynClient, err := dynamic.NewForConfig(restConfig)
-	if err != nil {
-		logger.Printf("ERROR: build Kubernetes dynamic client: %v — k8s_traffic.* commands will fail until this is fixed (monitoring continues)", err)
-		dynClient = nil
+	var dynClient dynamic.Interface // stays a bare nil interface on failure: a typed nil would pass Deps.Dynamic == nil checks
+	if dc, derr := dynamic.NewForConfig(restConfig); derr != nil {
+		logger.Printf("ERROR: build Kubernetes dynamic client: %v — k8s_traffic.* commands will fail until this is fixed (monitoring continues)", derr)
+	} else {
+		dynClient = dc
 	}
 	// Metadata-only Secret reads for Secret Injection's ownership checks
 	// (internal/k8s/secretmeta.go). Not fatal on failure: monitoring does

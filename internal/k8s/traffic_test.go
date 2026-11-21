@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -69,10 +69,14 @@ func newTrHarness(t *testing.T, allow string, endpoints bool) *trHarness {
 	h.dyn = dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{{Group: "traefik.io", Version: "v1alpha1", Resource: "traefikservices"}: "TraefikServiceList"}, svc)
 	cs := fake.NewSimpleClientset()
 	if endpoints {
-		_, _ = cs.CoreV1().Endpoints(trNS).Create(context.Background(), &corev1.Endpoints{
-			ObjectMeta: metav1.ObjectMeta{Name: "api-green", Namespace: trNS},
-			Subsets:    []corev1.EndpointSubset{{Addresses: []corev1.EndpointAddress{{IP: "10.0.0.5"}}}},
-		}, metav1.CreateOptions{})
+		ready := true
+		for _, name := range []string{"api-green", "api-blue"} {
+			_, _ = cs.DiscoveryV1().EndpointSlices(trNS).Create(context.Background(), &discoveryv1.EndpointSlice{
+				ObjectMeta:  metav1.ObjectMeta{Name: name + "-x", Namespace: trNS, Labels: map[string]string{"kubernetes.io/service-name": name}},
+				AddressType: discoveryv1.AddressTypeIPv4,
+				Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.0.0.5"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}}},
+			}, metav1.CreateOptions{})
+		}
 	}
 	h.d = Deps{
 		Config:    &Config{Namespace: "sencai-system", Traffic: parseTrafficConfig("true", allow, "sencai-system")},
@@ -240,5 +244,83 @@ func TestTrafficReportCarriesTheAllowlistOnlyWhenEnabled(t *testing.T) {
 	bad := parseTrafficConfig("maybe", "", "x").Report()
 	if bad.Enabled || bad.ConfigError == "" {
 		t.Fatalf("%+v", bad)
+	}
+}
+
+func (h *trHarness) setServices(blue, green any) {
+	h.t.Helper()
+	res := h.dyn.Resource(traefikServiceGVR).Namespace(trNS)
+	o, err := res.Get(context.Background(), "api", metav1.GetOptions{})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	mk := func(name string, w any) map[string]any {
+		m := map[string]any{"name": name, "port": int64(80)}
+		if w != nil {
+			m["weight"] = w
+		}
+		return m
+	}
+	_ = unstructured.SetNestedSlice(o.Object, []any{mk("api-blue", blue), mk("api-green", green)}, "spec", "weighted", "services")
+	if _, err := res.Update(context.Background(), o, metav1.UpdateOptions{}); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// CLOUD-36 review M3: a service without a weight is refused, never read as 0.
+func TestTrafficSwitchRefusesAMissingWeight(t *testing.T) {
+	h := newTrHarness(t, trNS+"/TraefikService/api", true)
+	h.setServices(nil, nil)
+	status, msg := h.run(AgentCommand{ID: "m1", Type: commandTypeK8sTrafficSwitch, Signed: h.envelope(fleetsig.KindK8sTrafficSwitch, "m1", swArgs(100), nil)})
+	if status != commandResultFailed || !strings.HasPrefix(msg, trafficCodeRefusedShape) {
+		t.Fatalf("%s %s", status, msg)
+	}
+	if _, _, ann := h.weights(); ann[annotationPreviousWeights] != "" {
+		t.Fatalf("nothing may be recorded: %v", ann)
+	}
+}
+
+// CLOUD-36 review M3: weights are not percentages; a rollback restores whatever was there, also above 100.
+func TestTrafficRollbackRestoresWeightsAbove100(t *testing.T) {
+	h := newTrHarness(t, trNS+"/TraefikService/api", true)
+	h.setServices(int64(200), int64(0))
+	if status, msg := h.run(AgentCommand{ID: "w1", Type: commandTypeK8sTrafficSwitch, Signed: h.envelope(fleetsig.KindK8sTrafficSwitch, "w1", swArgs(100), nil)}); status != commandResultCompleted {
+		t.Fatalf("%s %s", status, msg)
+	}
+	if status, msg := h.run(AgentCommand{ID: "w2", Type: commandTypeK8sTrafficRollback, Signed: h.envelope(fleetsig.KindK8sTrafficRollback, "w2", rbArgs(), nil)}); status != commandResultCompleted {
+		t.Fatalf("%s %s", status, msg)
+	}
+	if b, g, _ := h.weights(); b != 200 || g != 0 {
+		t.Fatalf("restored %d/%d", b, g)
+	}
+}
+
+// CLOUD-36 review M1: a rollback signed for another deployment must not undo this deployment's switch.
+func TestTrafficRollbackOfAnotherDeploymentIsRefused(t *testing.T) {
+	h := newTrHarness(t, trNS+"/TraefikService/api", true)
+	if status, msg := h.run(AgentCommand{ID: "d1", Type: commandTypeK8sTrafficSwitch, Signed: h.envelope(fleetsig.KindK8sTrafficSwitch, "d1", swArgs(100), nil)}); status != commandResultCompleted {
+		t.Fatalf("%s %s", status, msg)
+	}
+	other := strings.Replace(rbArgs(), trDep, "someotherdeployment0000000000000", 1)
+	status, msg := h.run(AgentCommand{ID: "d2", Type: commandTypeK8sTrafficRollback, Signed: h.envelope(fleetsig.KindK8sTrafficRollback, "d2", other, nil)})
+	if status != commandResultFailed || !strings.HasPrefix(msg, trafficCodeRefusedBinding) {
+		t.Fatalf("%s %s", status, msg)
+	}
+	if b, g, _ := h.weights(); b != 0 || g != 100 {
+		t.Fatalf("the switch must stay: %d/%d", b, g)
+	}
+}
+
+// CLOUD-36 review L4/L5: a switch back to blue checks blue, and a failed check restores the annotations too.
+func TestTrafficSwitchChecksTheServiceThatGetsTraffic(t *testing.T) {
+	h := newTrHarness(t, trNS+"/TraefikService/api", true)
+	_ = h.d.Clientset.DiscoveryV1().EndpointSlices(trNS).Delete(context.Background(), "api-blue-x", metav1.DeleteOptions{})
+	h.setServices(int64(0), int64(100))
+	status, msg := h.run(AgentCommand{ID: "b1", Type: commandTypeK8sTrafficSwitch, Signed: h.envelope(fleetsig.KindK8sTrafficSwitch, "b1", swArgs(0), nil)})
+	if status != commandResultFailed || !strings.HasPrefix(msg, trafficCodeHealthFailed) {
+		t.Fatalf("%s %s", status, msg)
+	}
+	if b, g, ann := h.weights(); b != 0 || g != 100 || ann[annotationPreviousWeights] != "" || ann[annotationLastDeployment] != "" {
+		t.Fatalf("not restored: %d/%d %v", b, g, ann)
 	}
 }

@@ -591,6 +591,16 @@ namespace): a Role with `get, create, update, delete` on `secrets`. Never a
 ClusterRole, never `patch/list/watch`. SelfSubjectAccessReview needs no
 grant.
 
+### Traffic switching (`internal/k8s/traffic.go`, CLOUD-36)
+
+`k8s_traffic.switch` / `k8s_traffic.rollback` accept only a signed envelope (profile k8s of `internal/fleetsig`) and only for objects on the local allowlist (`SENCAI_TRAFFIC_ALLOW`). Facts a reader trips over:
+
+- A weight that is missing or not an integer is refused (Traefik reads a missing one as 1). Weights are not percentages: a rollback restores whatever was recorded.
+- A rollback must carry the deployment that made the switch (annotation `sencai.space/last-deployment`); another deployment is `refused_binding`.
+- A switch checks the EndpointSlices of every Service that gets traffic and restores weights AND annotations when one has no ready address.
+- **Revocation of a command key does not reach this agent** (the `trust_update` store is in memory and the backend sends no such command to k8s agents). The answer to a compromised command key is a new agent image. Do not present it as revocable.
+- **RBAC cannot narrow an `update` to a field**: the chart's ValidatingAdmissionPolicy (`trafficSwitch.admissionPolicy`) limits this agent's ServiceAccount to changing weights; on a cluster without the API (below Kubernetes 1.30) a compromised agent token can rewrite the whole spec of an allowlisted TraefikService.
+
 ### Cluster inventory (`internal/k8s/inventory*.go`; VM-301, off by default)
 
 Contract: "cluster inventory" (M3). With `SENCAI_INVENTORY_ENABLED=true` the in-cluster agent lists nodes,
