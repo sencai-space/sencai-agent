@@ -3,11 +3,24 @@ package quarantine
 import (
 	"errors"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sencai/sencai-agent/internal/netproxy"
+	"github.com/sencai/sencai-agent/internal/netproxy/proxytest"
 )
+
+// TestMain makes every test hermetic: whatever HTTPS_PROXY the machine running the
+// tests has must not decide how these rules are built. A test that needs a proxy
+// says so itself (proxytest.UseEnv plus t.Setenv).
+func TestMain(m *testing.M) {
+	netproxy.FromEnvironment = func(*http.Request) (*url.URL, error) { return nil, nil }
+	os.Exit(m.Run())
+}
 
 // writeFakeIptables writes a tiny shell script standing in for the real
 // `iptables` binary and points iptablesBin at it for the duration of the
@@ -487,5 +500,275 @@ exit 1
 	}
 	if !strings.Contains(err.Error(), "DELETE failed") {
 		t.Errorf("error %q does not describe a delete failure", err.Error())
+	}
+}
+
+// ── VULN-57: the proxy the gateway link goes through ────────────────────────
+
+// proxiedHost makes the environment name an HTTP proxy (like HTTPS_PROXY does in the service unit) and gives the
+// names the tests use deterministic addresses.
+func proxiedHost(t *testing.T, proxy, noProxy string) {
+	t.Helper()
+	proxytest.UseEnv(t)
+	t.Setenv("HTTPS_PROXY", proxy)
+	t.Setenv("https_proxy", proxy)
+	t.Setenv("NO_PROXY", noProxy)
+	t.Setenv("no_proxy", noProxy)
+	stubLookupIP(t, func(host string) ([]net.IP, error) {
+		switch host {
+		case "gateway.test":
+			return []net.IP{net.ParseIP("10.1.1.1")}, nil
+		case "proxy.corp":
+			return []net.IP{net.ParseIP("10.7.7.7")}, nil
+		}
+		return nil, errors.New("no such host: " + host)
+	})
+}
+
+func loggedCalls(t *testing.T, script string) (logFile string) {
+	t.Helper()
+	logFile = filepath.Join(t.TempDir(), "calls.log")
+	writeFakeIptables(t, loggingIptablesHeader(logFile)+script)
+	return logFile
+}
+
+func insertCalls(calls []string) []string {
+	var out []string
+	for _, c := range calls {
+		if strings.HasPrefix(c, "-I") {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+const emptyChain = `
+case "$1" in
+  -S) echo '-P OUTPUT ACCEPT'; exit 0 ;;
+  -I) exit 0 ;;
+esac
+exit 1
+`
+
+// A host whose gateway link goes through a proxy keeps the control channel alive: the proxy's address and port are excepted
+// as well, and DROP goes below BOTH exception rules.
+func TestSetQuarantine_ExceptsTheProxyTheGatewayLinkGoesThrough(t *testing.T) {
+	setGOOS(t, "linux")
+	proxiedHost(t, "http://proxy.corp:3128", "")
+	log := loggedCalls(t, emptyChain)
+	if err := SetQuarantine("agent-1", "https://gateway.test:4400"); err != nil {
+		t.Fatalf("SetQuarantine: %v", err)
+	}
+	ins := insertCalls(readCallLog(t, log))
+	if len(ins) != 3 {
+		t.Fatalf("expected 3 inserts (gateway, proxy, DROP), got %d: %v", len(ins), ins)
+	}
+	if !strings.Contains(ins[0], "-d 10.1.1.1") || !strings.Contains(ins[0], "-j ACCEPT") {
+		t.Errorf("first insert should be the gateway exception: %q", ins[0])
+	}
+	if !strings.Contains(ins[1], "-d 10.7.7.7 -p tcp --dport 3128 -j ACCEPT") || !strings.Contains(ins[1], "sencai-quarantine-proxy-agent-1") {
+		t.Errorf("second insert should be the proxy exception limited to its TCP port, tagged with its own comment: %q", ins[1])
+	}
+	if !strings.Contains(ins[2], "OUTPUT 3") || !strings.Contains(ins[2], "-j DROP") {
+		t.Errorf("DROP must be inserted at position 3, below both exceptions: %q", ins[2])
+	}
+}
+
+func TestSetQuarantine_ProxyWithoutAPortUsesTheDefaultHTTPPort(t *testing.T) {
+	setGOOS(t, "linux")
+	proxiedHost(t, "http://proxy.corp", "")
+	log := loggedCalls(t, emptyChain)
+	if err := SetQuarantine("agent-1", "https://gateway.test:4400"); err != nil {
+		t.Fatal(err)
+	}
+	if ins := insertCalls(readCallLog(t, log)); len(ins) != 3 || !strings.Contains(ins[1], "--dport 80 ") {
+		t.Fatalf("a proxy URL without a port must be excepted on 80: %v", ins)
+	}
+}
+
+// NO_PROXY decides like it does for the real connection: a gateway the agent reaches directly needs no proxy rule.
+func TestSetQuarantine_NoProxyRuleWhenNoProxyCoversTheGateway(t *testing.T) {
+	setGOOS(t, "linux")
+	proxiedHost(t, "http://proxy.corp:3128", "gateway.test")
+	log := loggedCalls(t, emptyChain)
+	if err := SetQuarantine("agent-1", "https://gateway.test:4400"); err != nil {
+		t.Fatal(err)
+	}
+	ins := insertCalls(readCallLog(t, log))
+	if len(ins) != 2 || strings.Contains(strings.Join(ins, "\n"), "proxy") || !strings.Contains(ins[1], "OUTPUT 2") {
+		t.Fatalf("a direct link must keep the two-rule layout (gateway, DROP at 2): %v", ins)
+	}
+}
+
+func TestSetQuarantine_NoProxyConfiguredKeepsTheTwoRuleLayout(t *testing.T) {
+	setGOOS(t, "linux")
+	stubLookupIP(t, func(string) ([]net.IP, error) { return []net.IP{net.ParseIP("10.1.1.1")}, nil })
+	log := loggedCalls(t, emptyChain)
+	if err := SetQuarantine("agent-1", "https://gateway.test:4400"); err != nil {
+		t.Fatal(err)
+	}
+	if ins := insertCalls(readCallLog(t, log)); len(ins) != 2 || !strings.Contains(ins[1], "OUTPUT 2") {
+		t.Fatalf("without a proxy nothing changes: %v", ins)
+	}
+}
+
+// An https:// proxy is not supported by the agent's own link (netproxy refuses it), so there is no proxied link to keep alive.
+func TestSetQuarantine_AnUnsupportedProxySchemeAddsNoRule(t *testing.T) {
+	setGOOS(t, "linux")
+	proxiedHost(t, "https://proxy.corp:3128", "")
+	log := loggedCalls(t, emptyChain)
+	if err := SetQuarantine("agent-1", "https://gateway.test:4400"); err != nil {
+		t.Fatal(err)
+	}
+	if ins := insertCalls(readCallLog(t, log)); len(ins) != 2 {
+		t.Fatalf("an unsupported proxy URL must not add a rule: %v", ins)
+	}
+}
+
+// Same refusal as for an unresolvable gateway: isolating a host that cannot be reached back would defeat the exception. Nothing is
+// inserted and the proxy's credentials never reach the error.
+func TestSetQuarantine_UnresolvableProxyRefusesToIsolateAndLeaksNoCredentials(t *testing.T) {
+	setGOOS(t, "linux")
+	proxiedHost(t, "http://svcuser:s3cr3t@nowhere.corp:3128", "")
+	log := loggedCalls(t, emptyChain)
+	err := SetQuarantine("agent-1", "https://gateway.test:4400")
+	if err == nil {
+		t.Fatal("expected a refusal")
+	}
+	if strings.Contains(err.Error(), "s3cr3t") || strings.Contains(err.Error(), "svcuser") {
+		t.Errorf("the proxy's credentials reached the error: %v", err)
+	}
+	if ins := insertCalls(readCallLog(t, log)); len(ins) != 0 {
+		t.Fatalf("nothing may be inserted when the proxy cannot be resolved: %v", ins)
+	}
+}
+
+func TestSetQuarantine_ProxyCredentialsNeverReachIptables(t *testing.T) {
+	setGOOS(t, "linux")
+	proxiedHost(t, "http://svcuser:s3cr3t@proxy.corp:3128", "")
+	log := loggedCalls(t, emptyChain)
+	if err := SetQuarantine("agent-1", "https://gateway.test:4400"); err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(readCallLog(t, log), "\n")
+	if strings.Contains(all, "s3cr3t") || strings.Contains(all, "svcuser") {
+		t.Fatalf("credentials reached an iptables argument: %s", all)
+	}
+}
+
+// A host isolated by an earlier build (DROP and the gateway exception, no proxy exception) gets only the missing proxy exception, on top.
+func TestSetQuarantine_AddsOnlyTheMissingProxyExceptionToAnIsolatedHost(t *testing.T) {
+	setGOOS(t, "linux")
+	proxiedHost(t, "http://proxy.corp:3128", "")
+	log := loggedCalls(t, `
+case "$1" in
+  -S)
+    echo '-A OUTPUT -d 10.1.1.1/32 -j ACCEPT -m comment --comment "sencai-quarantine-gateway-agent-1"'
+    echo '-A OUTPUT -j DROP -m comment --comment "sencai-quarantine-agent-1"'
+    exit 0 ;;
+  -I) exit 0 ;;
+esac
+exit 1
+`)
+	if err := SetQuarantine("agent-1", "https://gateway.test:4400"); err != nil {
+		t.Fatal(err)
+	}
+	ins := insertCalls(readCallLog(t, log))
+	if len(ins) != 1 || !strings.Contains(ins[0], "--dport 3128") || strings.Contains(ins[0], "-j DROP") {
+		t.Fatalf("only the proxy exception should be added: %v", ins)
+	}
+}
+
+func TestSetQuarantine_IdempotentWhenAllThreeRulesArePresent(t *testing.T) {
+	setGOOS(t, "linux")
+	proxiedHost(t, "http://proxy.corp:3128", "")
+	writeFakeIptables(t, scriptHeader+`
+case "$1" in
+  -S)
+    echo '-A OUTPUT -d 10.7.7.7/32 -p tcp -m tcp --dport 3128 -j ACCEPT -m comment --comment "sencai-quarantine-proxy-agent-1"'
+    echo '-A OUTPUT -d 10.1.1.1/32 -j ACCEPT -m comment --comment "sencai-quarantine-gateway-agent-1"'
+    echo '-A OUTPUT -j DROP -m comment --comment "sencai-quarantine-agent-1"'
+    exit 0 ;;
+  -I) echo "should not be called" >&2; exit 9 ;;
+esac
+exit 1
+`)
+	if err := SetQuarantine("agent-1", "https://gateway.test:4400"); err != nil {
+		t.Fatalf("expected an idempotent no-op: %v", err)
+	}
+}
+
+// Release removes the proxy exception with the address and port that were inserted (read back from the chain), not whatever the
+// environment names now.
+func TestReleaseQuarantine_RemovesTheProxyExceptionReadBackFromTheChain(t *testing.T) {
+	setGOOS(t, "linux")
+	log := loggedCalls(t, `
+case "$1" in
+  -S)
+    echo '-A OUTPUT -d 10.7.7.7/32 -p tcp -m tcp --dport 3128 -j ACCEPT -m comment --comment "sencai-quarantine-proxy-agent-7"'
+    echo '-A OUTPUT -d 10.2.2.2/32 -j ACCEPT -m comment --comment "sencai-quarantine-gateway-agent-7"'
+    echo '-A OUTPUT -j DROP -m comment --comment "sencai-quarantine-agent-7"'
+    exit 0 ;;
+  -D) exit 0 ;;
+esac
+exit 1
+`)
+	if err := ReleaseQuarantine("agent-7"); err != nil {
+		t.Fatal(err)
+	}
+	var dels []string
+	for _, c := range readCallLog(t, log) {
+		if strings.HasPrefix(c, "-D") {
+			dels = append(dels, c)
+		}
+	}
+	if len(dels) != 3 {
+		t.Fatalf("expected DROP, proxy and gateway deleted: %v", dels)
+	}
+	found := false
+	for _, c := range dels {
+		if strings.Contains(c, "-d 10.7.7.7/32 -p tcp --dport 3128 -j ACCEPT") && strings.Contains(c, "sencai-quarantine-proxy-agent-7") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("the proxy rule was not deleted with its recorded address and port: %v", dels)
+	}
+}
+
+// A release that finds ONLY a leftover proxy rule (the DROP already gone) still removes it.
+func TestReleaseQuarantine_RemovesALeftoverProxyRuleOnItsOwn(t *testing.T) {
+	setGOOS(t, "linux")
+	log := loggedCalls(t, `
+case "$1" in
+  -S) echo '-A OUTPUT -d 10.7.7.7/32 -p tcp -m tcp --dport 3128 -j ACCEPT -m comment --comment "sencai-quarantine-proxy-agent-7"'; exit 0 ;;
+  -D) exit 0 ;;
+esac
+exit 1
+`)
+	if err := ReleaseQuarantine("agent-7"); err != nil {
+		t.Fatal(err)
+	}
+	dels := 0
+	for _, c := range readCallLog(t, log) {
+		if strings.HasPrefix(c, "-D") {
+			dels++
+		}
+	}
+	if dels != 1 {
+		t.Fatalf("expected exactly one delete (the proxy rule), got %d", dels)
+	}
+}
+
+func TestReleaseQuarantine_AnUnparsableProxyRuleIsReported(t *testing.T) {
+	setGOOS(t, "linux")
+	writeFakeIptables(t, scriptHeader+`
+case "$1" in
+  -S) echo '-A OUTPUT -j ACCEPT -m comment --comment "sencai-quarantine-proxy-agent-7"'; exit 0 ;;
+esac
+exit 1
+`)
+	if err := ReleaseQuarantine("agent-7"); err == nil || !strings.Contains(err.Error(), "proxy-exception") {
+		t.Fatalf("expected a parse error naming the proxy exception, got %v", err)
 	}
 }

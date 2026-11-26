@@ -543,11 +543,20 @@ and a proxy that answers `CONNECT` and then terminates TLS itself is rejected by
 Rules: the proxy URL must be `http://` (an `https://` or `socks5://` proxy is refused with
 a message saying so); credentials may be given as `http://user:password@host:3128` and are
 never logged (the log says only `http://host:3128`); Go never proxies `localhost` or a
-loopback address whatever `NO_PROXY` says. **Quarantine behind a proxy:** the firewall
-exception that keeps the control channel alive during network isolation covers only the
-gateway's address, not the proxy's, so isolating a host that reaches the gateway through a
-proxy cuts that channel and `quarantine_release` cannot arrive; the `iptables` rules tagged
-`sencai-quarantine-<agent id>` then have to be removed on the host by hand.
+loopback address whatever `NO_PROXY` says. **Quarantine behind a proxy:** network isolation
+keeps the control channel alive by excepting the gateway's address in the firewall and, when
+the gateway link goes through a proxy (the same decision the connection itself makes,
+`NO_PROXY` included), also the proxy's address, limited to the proxy's TCP port (default 80
+when the proxy URL names none). The rule is tagged `sencai-quarantine-proxy-<agent id>` and
+removed by `quarantine_release` like the other two. **What this means for isolation:** an
+isolated host can still use that proxy, so what it can still reach is whatever the proxy
+allows. Limit the proxy's access list to the gateway (for example a CONNECT allowlist of the
+gateway's host and port) if an isolated host must not reach anything else. If the proxy's
+name cannot be resolved when the host is to be isolated, the agent refuses to isolate, as it
+does for the gateway. A host that was isolated by an earlier release (DROP and the gateway
+exception only) is not repaired remotely: its link through the proxy is already cut, so
+remove the rules tagged `sencai-quarantine-<agent id>` and `sencai-quarantine-gateway-<agent id>`
+on the host once.
 
 ### On-premise hosts: check before you install
 

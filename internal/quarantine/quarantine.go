@@ -23,6 +23,20 @@
 // SetQuarantine's own doc comment for exactly how the insertion order is
 // made safe.
 //
+// Proxy exception (VULN-57): an agent that reaches the gateway through an HTTP
+// proxy (HTTPS_PROXY / NO_PROXY of the process, see internal/netproxy) never
+// connects to the gateway's address: its TCP connection goes to the PROXY and the
+// gateway is only named inside the CONNECT. An exception for the gateway address
+// alone therefore cut the control channel of such a host at the moment of
+// isolation, and quarantine_release could never arrive. SetQuarantine now asks
+// netproxy which proxy the gateway link would use (the same decision the
+// WebSocket dialer makes, NO_PROXY included) and adds a second ACCEPT rule for
+// that proxy's address, limited to the proxy's TCP port, tagged
+// "sencai-quarantine-proxy-<agentID>". ⚠️ Residual risk, by nature of an HTTP
+// proxy: an isolated host can still use the proxy, so what it may still reach is
+// whatever the proxy allows. The proxy's own access list (gateway only) is the
+// control that closes this; the rule here is as narrow as the firewall can make it.
+//
 // Security model:
 //   - Only supported on Linux. Non-Linux platforms return an explanatory
 //     error without attempting any system modification.
@@ -66,11 +80,15 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/sencai/sencai-agent/internal/netproxy"
 )
 
 // cmdTimeout bounds every individual iptables invocation.
@@ -101,6 +119,13 @@ func commentTag(agentID string) string {
 // rest of outbound traffic is dropped (F6.FLEET.01 B13).
 func gatewayCommentTag(agentID string) string {
 	return "sencai-quarantine-gateway-" + agentID
+}
+
+// proxyCommentTag identifies the OUTPUT ACCEPT rule for the HTTP proxy the
+// gateway link goes through (VULN-57). Deliberately a third tag, not the gateway
+// one, so Set/Release reason about the three rules independently.
+func proxyCommentTag(agentID string) string {
+	return "sencai-quarantine-proxy-" + agentID
 }
 
 func checkLinux() error {
@@ -240,6 +265,71 @@ func resolveGatewayIP(gatewayURL string) (string, error) {
 	return "", fmt.Errorf("no addresses found for gateway host %q", host)
 }
 
+// proxyEndpoint is the proxy the gateway link goes through, resolved for an
+// iptables match: IPv4 address and TCP port.
+type proxyEndpoint struct {
+	ip   string
+	port string
+}
+
+// proxyForGateway returns the proxy the agent would use to reach gatewayURL, nil
+// for a direct connection. It asks netproxy.ForRequest about the https form of the
+// gateway URL, the question the WebSocket dialer asks, so HTTPS_PROXY, NO_PROXY and
+// Go's loopback rule decide exactly as they do for the real connection. A proxy
+// configuration the agent cannot use (an https:// proxy, an unparsable value) means
+// the agent has no working proxied link either, so there is nothing to except and
+// it returns nil.
+func proxyForGateway(gatewayURL string) *url.URL {
+	host, err := extractGatewayHost(gatewayURL)
+	if err != nil {
+		return nil
+	}
+	u := &url.URL{Scheme: "https", Host: host}
+	if parsed, perr := url.Parse(gatewayURL); perr == nil && parsed.Host != "" {
+		u.Host = parsed.Host
+	}
+	req := &http.Request{Method: http.MethodGet, URL: u, Host: u.Host, Header: make(http.Header)}
+	p, err := netproxy.ForRequest(req)
+	if err != nil || p == nil {
+		return nil
+	}
+	return p
+}
+
+// resolveProxy turns a proxy URL into an IPv4 address and a TCP port. Like
+// resolveGatewayIP it must run BEFORE any OUTPUT rule is touched (a DNS lookup is
+// outbound traffic the DROP would block). The port is the one in the URL, 80 when
+// the URL names none (what net/http dials for an http:// proxy).
+func resolveProxy(p *url.URL) (proxyEndpoint, error) {
+	host := p.Hostname()
+	if host == "" {
+		return proxyEndpoint{}, fmt.Errorf("proxy URL has no host")
+	}
+	port := p.Port()
+	if port == "" {
+		port = "80"
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return proxyEndpoint{}, fmt.Errorf("proxy port %q is not a TCP port", port)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return proxyEndpoint{ip: ip.String(), port: port}, nil
+	}
+	ips, err := lookupIP(host)
+	if err != nil {
+		return proxyEndpoint{}, fmt.Errorf("resolve proxy host %q: %w", host, err)
+	}
+	for _, ip := range ips {
+		if v4 := ip.To4(); v4 != nil {
+			return proxyEndpoint{ip: v4.String(), port: port}, nil
+		}
+	}
+	if len(ips) > 0 {
+		return proxyEndpoint{ip: ips[0].String(), port: port}, nil
+	}
+	return proxyEndpoint{}, fmt.Errorf("no addresses found for proxy host %q", host)
+}
+
 // SetQuarantine activates network isolation of this host by inserting an
 // iptables OUTPUT DROP rule tagged with agentID's comment, with an
 // exception for the agent-gateway host (gatewayURL — pass
@@ -294,7 +384,24 @@ func SetQuarantine(agentID, gatewayURL string) error {
 	if err != nil {
 		return fmt.Errorf("quarantine: unable to determine current state for agent %s: %w", agentID, err)
 	}
-	if dropExists && gatewayExists {
+	proxyLineExists, err := ruleExists(listCtx, proxyCommentTag(agentID))
+	if err != nil {
+		return fmt.Errorf("quarantine: unable to determine current state for agent %s: %w", agentID, err)
+	}
+
+	// VULN-57: the proxy the gateway link goes through, if any, resolved before any rule changes.
+	var proxy *proxyEndpoint
+	if p := proxyForGateway(gatewayURL); p != nil && !proxyLineExists {
+		ep, err := resolveProxy(p)
+		if err != nil {
+			return fmt.Errorf("quarantine: refusing to isolate agent %s without a resolvable exception for the proxy %s the gateway link goes through: %w",
+				agentID, netproxy.Describe(p), err)
+		}
+		proxy = &ep
+	}
+	proxyNeeded := proxy != nil || proxyLineExists
+
+	if dropExists && gatewayExists && (proxy == nil) {
 		return nil
 	}
 
@@ -317,9 +424,30 @@ func SetQuarantine(agentID, gatewayURL string) error {
 		}
 	}
 
-	if !dropExists {
+	if proxy != nil {
 		out, err := execIptables(
-			"-I", "OUTPUT", "2",
+			"-I", "OUTPUT",
+			"-d", proxy.ip,
+			"-p", "tcp", "--dport", proxy.port,
+			"-j", "ACCEPT",
+			"-m", "comment",
+			"--comment", proxyCommentTag(agentID),
+		)
+		if err != nil {
+			return fmt.Errorf("quarantine: iptables INSERT failed (proxy exception) for agent %s: %w (output: %s)",
+				agentID, err, out)
+		}
+	}
+
+	if !dropExists {
+		// DROP goes directly below every exception rule: the gateway's and, when the
+		// link goes through a proxy, the proxy's (each `-I OUTPUT` landed on top).
+		dropPos := "2"
+		if proxyNeeded {
+			dropPos = "3"
+		}
+		out, err := execIptables(
+			"-I", "OUTPUT", dropPos,
 			"-j", "DROP",
 			"-m", "comment",
 			"--comment", commentTag(agentID),
@@ -374,7 +502,11 @@ func ReleaseQuarantine(agentID string) error {
 	if err != nil {
 		return fmt.Errorf("quarantine: unable to determine current state for agent %s: %w", agentID, err)
 	}
-	if !dropExists && !gatewayExists {
+	proxyLine, proxyExists, err := findRuleLine(listCtx, proxyCommentTag(agentID))
+	if err != nil {
+		return fmt.Errorf("quarantine: unable to determine current state for agent %s: %w", agentID, err)
+	}
+	if !dropExists && !gatewayExists && !proxyExists {
 		return nil
 	}
 
@@ -387,6 +519,30 @@ func ReleaseQuarantine(agentID string) error {
 		)
 		if err != nil {
 			return fmt.Errorf("quarantine: iptables DELETE failed (DROP) for agent %s: %w (output: %s)",
+				agentID, err, out)
+		}
+	}
+
+	// The proxy exception is read back from the live chain exactly like the gateway's: the address and port
+	// that were inserted, never a fresh lookup (the proxy's DNS may have changed, and the environment of this
+	// process may no longer name the same proxy).
+	if proxyExists {
+		proxyIP, ok1 := extractFlagValue(proxyLine, "-d")
+		proxyPort, ok2 := extractFlagValue(proxyLine, "--dport")
+		if !ok1 || !ok2 {
+			return fmt.Errorf("quarantine: could not parse destination and port from proxy-exception rule for agent %s (rule: %q)",
+				agentID, proxyLine)
+		}
+		out, err := execIptables(
+			"-D", "OUTPUT",
+			"-d", proxyIP,
+			"-p", "tcp", "--dport", proxyPort,
+			"-j", "ACCEPT",
+			"-m", "comment",
+			"--comment", proxyCommentTag(agentID),
+		)
+		if err != nil {
+			return fmt.Errorf("quarantine: iptables DELETE failed (proxy exception) for agent %s: %w (output: %s)",
 				agentID, err, out)
 		}
 	}

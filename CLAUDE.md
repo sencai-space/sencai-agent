@@ -1834,9 +1834,17 @@ environment's proxy credentials from error text before `Run` logs it and before 
 `netproxy.FromEnvironment` is a variable only because net/http reads the environment once per process
 and tests need to change it (`proxytest.UseEnv`); nothing else assigns it. `internal/netproxy/proxytest`
 (CONNECT proxy, certificate authority) is imported by tests only. Test against `gateway.test`, never
-`127.0.0.1`: requests to a loopback address bypass any proxy. **Known gap:** `internal/quarantine`
-adds its firewall exception for the gateway's address only, so isolating a host that reaches the
-gateway through a proxy cuts the control channel (see README, "Behind a proxy").
+`127.0.0.1`: requests to a loopback address bypass any proxy. **Quarantine behind a proxy (VULN-57):**
+`internal/quarantine` asks `netproxy.ForRequest` about the https form of the gateway URL (the question the
+WebSocket dialer asks, so `NO_PROXY` and the loopback rule decide the same way) and, when a proxy is used,
+adds a second ACCEPT rule for the proxy's IPv4 address and TCP port (80 when the URL names none), tagged
+`sencai-quarantine-proxy-<agentID>`; DROP then goes at position 3, not 2. Release reads the address and port
+back from the live chain, never from the environment. The proxy is resolved before any rule changes and an
+unresolvable proxy refuses isolation (same rule as the gateway). **Residual risk, inherent to an HTTP proxy:**
+an isolated host can still use the proxy for whatever the proxy's own access list allows; say so wherever
+quarantine is described. Verified on dev 2026-11-26 with two temporary Hetzner servers (agent host and a
+tinyproxy that allowed CONNECT only to the gateway port): the old code cut the link through the proxy, the new
+one kept it.
 
 **`inventory_result`'s `docker`/`kubernetes_version` fields.** `docker`
 is `null`/absent if this host has no reachable Docker Engine (a
