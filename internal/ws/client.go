@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/sencai/sencai-agent/internal/cis"
 	"github.com/sencai/sencai-agent/internal/config"
+	"github.com/sencai/sencai-agent/internal/credstore"
 	"github.com/sencai/sencai-agent/internal/fleetsig"
 	"github.com/sencai/sencai-agent/internal/inventory"
 	"github.com/sencai/sencai-agent/internal/metrics"
@@ -81,9 +83,9 @@ var errUpdateApplied = errors.New("agent applied self-update, restarting")
 
 // Client is the agent's WebSocket client.
 type Client struct {
-	cfg      *config.Config
+	cfg *config.Config
 	// jtis remembers the envelope id of each verified signed command, to echo it in the result (VULN-38).
-	jtis jtiLedger
+	jtis     jtiLedger
 	pgClient *pushgateway.Client // nil if SENCAI_PUSHGATEWAY_URL is not set
 
 	// agentVersion is the version of the RUNNING binary (cmd.AgentVersion, injected
@@ -118,6 +120,14 @@ type Client struct {
 	// the process should terminate (see errUpdateApplied above). Buffered to 1 —
 	// a non-blocking send, only once per process run.
 	restartRequested chan struct{}
+
+	// Renewal of the client certificate (certrenew.go, VULN-59). certRenewed ends the running session after a renewal so the
+	// next connection presents the new certificate (nil in a Client literal: the select case then never fires). dialer is the
+	// dialer Run uses for every connection; a renewal replaces it, hence the lock.
+	certRenewed chan struct{}
+	dialerMu    sync.RWMutex
+	dialer      *websocket.Dialer
+	renew       renewState
 
 	// capsMu guards cfg.Capabilities between handleCapabilitiesUpdate (the
 	// read loop replaces the slice) and host secret delivery goroutines, which
@@ -218,6 +228,7 @@ func NewAt(cfg *config.Config, agentVersion, configPath string) *Client {
 		agentVersion:     agentVersion,
 		configPath:       configPath,
 		restartRequested: make(chan struct{}, 1),
+		certRenewed:      make(chan struct{}, 1),
 		statusKick:       make(chan struct{}, 1),
 	}
 	c.initFleet()
@@ -412,6 +423,8 @@ func (c *Client) Run(ctx context.Context) error {
 		return err
 	}
 
+	// VULN-59: finish a renewal that was interrupted by a restart, before the pair is read.
+	c.prepareCredentials()
 	tlsCfg, err := c.buildTLSConfig()
 	if err != nil {
 		return fmt.Errorf("build TLS config: %w", err)
@@ -419,7 +432,9 @@ func (c *Client) Run(ctx context.Context) error {
 	// The mTLS private key is also the host secret delivery proof signer
 	// (contract §5.3, §5.6).
 	c.loadProofSigner(tlsCfg.Certificates[0].PrivateKey)
-	dialer := newDialer(tlsCfg)
+	c.setDialer(newDialer(tlsCfg))
+	// The agent renews its own client certificate long before it expires (certrenew.go).
+	go c.certRenewalLoop(ctx)
 	if note := proxyNote(wsURL); note != "" {
 		log.Printf("ws: %s", note)
 	}
@@ -432,9 +447,14 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 
 		connectedAt := time.Now()
-		err := c.runOnce(ctx, dialer, wsURL)
+		err := c.runOnce(ctx, c.currentDialer(), wsURL)
 
 		switch {
+		case errors.Is(err, errCertRenewed):
+			// A renewal ended the session on purpose: reconnect at once with the new certificate, no backoff.
+			log.Println("ws: reconnecting with the renewed client certificate")
+			backoff = backoffInitial
+			continue
 		case err == nil:
 			// runOnce returns nil only when the context is cancelled.
 			return nil
@@ -456,6 +476,13 @@ func (c *Client) Run(ctx context.Context) error {
 		// If the connection held long enough, reset the backoff.
 		if time.Since(connectedAt) >= stableThreshold {
 			backoff = backoffInitial
+		}
+
+		// VULN-59: the gateway refused a certificate we have just renewed (never activated): go back to the previous one.
+		var de *dialError
+		if errors.As(err, &de) && de.status == http.StatusForbidden && c.rollbackRenewedCert() {
+			backoff = backoffInitial
+			continue
 		}
 
 		// Scrub: the error may come from a connection through a proxy whose URL
@@ -480,12 +507,13 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer, wsURL st
 	conn, resp, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
 		if resp != nil {
-			return fmt.Errorf("dial %s: %w (status %s)", wsURL, err, resp.Status)
+			return &dialError{wsURL: wsURL, err: err, status: resp.StatusCode, statusText: resp.Status}
 		}
 		return fmt.Errorf("dial %s: %w", wsURL, err)
 	}
 	log.Println("ws: connected")
 	c.markConnected()
+	c.confirmRenewedCert() // VULN-59: a renewed certificate that has connected replaces the old one for good
 
 	c.mu.Lock()
 	c.conn = conn
@@ -571,6 +599,9 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer, wsURL st
 	case err := <-errCh:
 		// The first error ends the session; cancel stops the other goroutine.
 		return err
+	case <-c.certRenewed:
+		// The renewal installed a new certificate: end the session so the next connection presents it.
+		return errCertRenewed
 	case <-c.restartRequested:
 		// handleUpdateAvailable's goroutine successfully replaced the binary on
 		// disk (F6.FLEET.01, self-update) — end the session cleanly with the same
@@ -1493,7 +1524,8 @@ func (c *Client) sendRunbookDenied(executionID string, actions []runbook.Action,
 func (c *Client) buildTLSConfig() (*tls.Config, error) {
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 
-	cert, err := tls.LoadX509KeyPair(c.cfg.CertPath, c.cfg.KeyPath)
+	// credstore.Load picks the pair in use and survives a renewal that was interrupted half way (certrenew.go).
+	cert, err := credstore.Load(c.credPaths(), time.Now())
 	if err != nil {
 		return nil, fmt.Errorf("load client cert/key: %w", err)
 	}

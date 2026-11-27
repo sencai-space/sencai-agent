@@ -1614,6 +1614,16 @@ touching it or `internal/fleetsig/trust.go`:
   typing the first 12 characters of the payload sha256; no flag and no terminal (or `--key -`, which uses stdin for the key) refuses. Tests use `runSign` (adds the flag) or `runTTY`.
 - The partial document (`sencai-fleet-trust-partial/1`) is the tool's own working format; only the finished frame is a wire format.
 
+## Client certificate renewal (VULN-59)
+
+The mTLS client certificate the gateway issues at enrolment (365 days) is renewed by the agent itself; there is nothing for the operator to do. Code: `internal/ws/certrenew.go` (the loop and the request), `internal/credstore` (the files). The gateway side is `agent-gateway` `POST /renew`, the platform side `sencai-backend` `internal/sencaiagent/certrenewal.go`.
+
+- **When:** at 60-67 % of the certificate's life (a fraction fixed per agent id, `renewDueAt`). **How:** a NEW RSA 2048 key is generated on the host (never reuse the key: the gateway refuses a CSR with the key of the certificate that asks, and the secret delivery proof needs RSA), the CSR goes to `POST {gateway_url}/renew` over mTLS with the CURRENT certificate through the same proxy handling as the WebSocket (`netproxy`). No enrolment token.
+- **Install is two-phase.** `credstore.Install` keeps the replaced pair as `cert.pem.prev` / `key.pem.prev` until the new certificate has connected once (`confirmRenewedCert` in `runOnce` deletes it); if the gateway answers 403 to the new certificate in between, `rollbackRenewedCert` puts the old pair back. `credstore.Load` never trusts file names: it uses the first pair whose key matches its certificate and which has not expired, out of the pairs the files can form, so an agent that died half way through a swap still starts (`Recover` at the start of `Run`).
+- **Everything that holds the key is reloaded**: the dialer (`setDialer`, read by `Run` for every connection) and the host secret delivery proof signer (`loadProofSigner`). A new place that caches the client key or certificate must be reloaded in `reloadCredentials`, or it keeps presenting the retired one.
+- **The session ends on purpose** after a renewal (`errCertRenewed`, no backoff): the old connection presents the old certificate, which the platform retires at the first connection with the new one.
+- **Gotchas.** `buildTLSConfig` now reads the pair through `credstore.Load`, not `tls.LoadX509KeyPair` on the two configured paths. A failed WebSocket handshake is a `*dialError` that carries the HTTP status (`errors.As`); its text is unchanged. An agent whose certificate has already expired cannot renew (TLS refuses it first) and has to enrol again; `REENROLL_REQUIRED` means the identity is older than the platform's limit (730 days) and a person has to issue a new enrolment token.
+
 ## Tech stack
 
 | Layer | Technology |

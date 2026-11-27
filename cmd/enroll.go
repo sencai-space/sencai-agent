@@ -21,6 +21,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/sencai/sencai-agent/internal/config"
+	"github.com/sencai/sencai-agent/internal/credstore"
 	"github.com/sencai/sencai-agent/internal/fleetsig"
 	"github.com/sencai/sencai-agent/internal/netproxy"
 )
@@ -279,6 +280,9 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 	if err := os.WriteFile(caPath, []byte(er.CACert), 0o644); err != nil {
 		return fmt.Errorf("write ca cert: %w", err)
 	}
+	// VULN-59: a pair left by an earlier certificate renewal (.prev, .new) belongs to the identity that was just replaced; its private
+	// key must not linger next to the new enrolment.
+	credstore.Confirm(credstore.Paths{Cert: certPath, Key: keyPath})
 
 	newCfg := &config.Config{
 		GatewayURL:     enrollGateway,
