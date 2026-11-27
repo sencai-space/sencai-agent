@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Changed (public test data, 2026-11-27)
+- `internal/k8s/testdata/image-ref-vectors.json`: the nested-path private registry vector uses a neutral example registry (`registry.example.com/acme/platform/core`) instead of an internal host and a customer project path; the pinned sha256 in `inventory_wire_test.go` is updated and the file stays byte-identical to the `sencai-backend` copy.
+
 ### Changed (public text, 2026-11-27: no internal host names in a repository that is mirrored to GitHub)
 - `RELEASE.md`, `README.md`, `CLAUDE.md` and the CI files no longer name the internal CI host or its container registry. The one-time signing-trust setup (the exact `gcloud` commands, pool and provider names) moved to internal operations documentation, and `RELEASE.md` keeps only the list of CI variables and what the pipeline refuses. The OIDC audience in `.gitlab/ci/release.yml` is the neutral fixed string `sencai-agent-release` (it must equal the provider's allowed audience). Images are described as living in the project's private registry, not at a URL.
 

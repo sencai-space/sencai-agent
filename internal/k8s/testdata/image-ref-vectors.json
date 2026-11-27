@@ -128,14 +128,14 @@
       }
     },
     {
-      "name": "gitlab-registry",
-      "image": "registry.gitlab.livesystems.cz/ls/openplatform/core:2.3.1",
-      "imageId": "registry.gitlab.livesystems.cz/ls/openplatform/core@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "name": "private-registry-nested-path",
+      "image": "registry.example.com/acme/platform/core:2.3.1",
+      "imageId": "registry.example.com/acme/platform/core@sha256:2222222222222222222222222222222222222222222222222222222222222222",
       "want": {
         "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
         "digestKind": "repo_digest",
-        "registry": "registry.gitlab.livesystems.cz",
-        "repository": "ls/openplatform/core",
+        "registry": "registry.example.com",
+        "repository": "acme/platform/core",
         "tag": "2.3.1",
         "pinned": false,
         "parseOk": true

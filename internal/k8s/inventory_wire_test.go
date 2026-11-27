@@ -26,7 +26,7 @@ var updateWireGolden = flag.Bool("update-wire-golden", false, "rewrite testdata/
 // The two shared fixtures are pinned by hash: the integration step compares these values with the other repos'.
 const (
 	goldenSHA256  = "0fed678027fa906c5098f1cfb6e97c0551bc0167c6985d3b88048a260f1ccb9f"
-	vectorsSHA256 = "9eebf249f6224a0410c89d8b75d6112a3e980127ecf4df910074f90efa799806"
+	vectorsSHA256 = "0f9f7ac801815adcee6bed744ed64370b521e3f064b1ec93a9e88180616ffd13"
 )
 
 type invGolden struct {
