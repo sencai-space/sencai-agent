@@ -102,10 +102,8 @@ internal/
   whitelist/whitelist.go      # deny-by-default capability whitelist
   ws/client.go                # WSS+mTLS client, heartbeat, reconnect, revoke, whitelist-gated capabilities
   ws/secretdelivery.go        # glue: routes secret_delivery / secret_material(_refused) to secretdelivery.Handler
-.github/
-  workflows/ci.yml            # PR build: go build + vet + test
-  workflows/release.yml       # release: cross-compile + cosign KMS (key-based) signing + SBOM + GHCR push + GCS mirror
-  workflows/package.yml       # manual dispatch only: unsigned .deb/.rpm via nfpm as a workflow artifact (never published)
+.gitlab-ci.yml                # GitLab CI: tests, checks, dev/prod image publish, manual package-dev + promote-latest (includes sencai/ci-templates)
+.gitlab/ci/release.yml        # release: cross-compile + cosign KMS (key-based) signing + SBOM + registry push + Hetzner mirror
 nfpm.yaml                     # nfpm configuration for .deb/.rpm packages
 scripts/postinstall.sh        # deb/rpm postinstall — systemctl enable
 scripts/preremove.sh          # deb/rpm preremove — systemctl stop
@@ -137,9 +135,9 @@ manifest) as a `Deployment` with `replicas: 1` — an earlier version
 deployed it as a `DaemonSet`, which produced one independent cluster
 registration per node instead of one per cluster, which is why the
 workload type matters here — as the image
-`ghcr.io/sencai-space/sencai-k8s-agent:dev-latest`, published from this
-repo alongside the host-fleet `sencai-agent` image (built in the same CI
-workflow run as `.github/workflows/ci.yml`'s `publish-dev` job).
+`registry.gitlab.livesystems.cz/sencai/sencai-agent/sencai-k8s-agent:dev-latest`, published from this
+repo alongside the host-fleet `sencai-agent` image (the `publish-k8s-agent` and `publish-host-agent`
+jobs of `.gitlab-ci.yml`; the repository moved from GitHub to GitLab and the image names changed with it).
 
 **It exists because that DaemonSet used to deploy the `sencai-agent`
 image and set four env vars that binary never read** (verified via
@@ -789,14 +787,14 @@ so a test can assert that no full Secret read happened. The production
 customers is the **build**, not the source: signed binaries,
 `checksums.txt`, `.sig` signature files, `cosign.pub`, and `install.sh`
 are mirrored to a public GCS bucket on every tagged release. That mirror
-is the only way a customer actually obtains this agent — GitHub Releases
-on a private repo aren't anonymously downloadable, which is the reason
+is the only way a customer actually obtains this agent — GitLab Releases
+of a private project aren't anonymously downloadable, which is the reason
 this mirror exists at all.
 
 `install.sh` and this document both point at the public GCS bucket
 `gs://sencai-agent-downloads`
 (`https://storage.googleapis.com/sencai-agent-downloads`), which
-`release.yml` mirrors on every tagged release — it's where the binaries,
+`.gitlab/ci/release.yml` mirrors on every tagged release — it's where the binaries,
 `checksums.txt`, `.sig` files, and `cosign.pub` all live together for a
 single place to verify from. Layout: `/v<version>/<artifact>` plus a
 copy in `/latest/` (binaries, `checksums.txt`, `.sig` files,
@@ -814,15 +812,16 @@ secret (a key, a token) lives in this repo or its history — only a
 bucket name, a key path, and a service-account email with no key
 attached.
 
-The one-time GCP setup needed for `release.yml` to be able to sign at
-all (a Workload Identity Federation pool/provider, a service account,
-IAM grants) lives outside this repository, in internal documentation.
+The one-time GCP setup needed for the release to be able to sign at
+all (a Workload Identity Federation pool/provider for gitlab.livesystems.cz, a service account,
+IAM grants) and the CI variables are in `RELEASE.md`, section 1.
 
 ### CI/CD — cosign (KMS key-based) + SBOM
 
-`.github/workflows/release.yml` runs on a `v*` tag push, or manually (`workflow_dispatch`, input `version`).
-**Use the dispatch:** every commit in this repo carries the skip-CI directive, and a tag push whose tagged commit has
-it starts nothing (this is why `v0.1.0` and `v0.2.0` never produced a run). `RELEASE.md`, section 2, has the command.
+`.gitlab/ci/release.yml` runs for a `v*` tag pipeline, or for a manual pipeline with the variable `VERSION`.
+**Use the manual pipeline on the tag:** every commit in this repo carries the skip-CI directive, and GitLab starts no
+pipeline for a push whose commit message has it, a tag push included (this is why `v0.1.0` and `v0.2.0` never produced a run).
+`RELEASE.md`, section 2, has the command.
 
 Steps:
 
@@ -830,9 +829,8 @@ Steps:
    version injected via
    `-ldflags -X github.com/sencai/sencai-agent/cmd.AgentVersion=<tag>`.
 2. `sha256sum` manifest `checksums.txt`.
-3. Authenticate to GCP (`google-github-actions/auth`, Workload Identity
-   Federation or a service-account-key secret — see the comment at the
-   top of `release.yml` for the exact secrets used).
+3. Authenticate to GCP (GitLab `id_tokens` OIDC token, Workload Identity
+   Federation; the CI variables are listed in `RELEASE.md`, section 1).
 4. `cosign sign-blob --yes --key gcpkms://...` (key-based, **not**
    keyless) — the signing key lives in GCP KMS:
    `projects/sencaispace/locations/europe-west3/keyRings/sencai-release/cryptoKeys/agent-signing/cryptoKeyVersions/1`
@@ -848,8 +846,8 @@ Steps:
    keyless verification needs an online Rekor and a certificate-chain
    check on every single verification — a worse property for a binary
    that gets verified repeatedly on production hosts.
-5. `anchore/sbom-action` generates `sbom.spdx.json` (SPDX format).
-6. The Docker image is pushed to `ghcr.io/sencai-space/sencai-agent:<tag>`.
+5. `syft` (pinned, SHA-256 checked) generates `sbom.spdx.json` (SPDX format).
+6. The Docker image is pushed to `registry.gitlab.livesystems.cz/sencai/sencai-agent:<tag>` (and the Kubernetes agent to `.../sencai-agent/sencai-k8s-agent:<tag>`).
 7. Artifacts (binaries, `checksums.txt`, `.sig`, `cosign.pub`,
    `install.sh`) are uploaded to `gs://sencai-agent-downloads/<version>/`
    and `/latest/`.
@@ -946,7 +944,7 @@ hosts and replaces itself, so `CheckAndApply` is strict, in this order:
 
 `cosign.pub` may hold several PEM public keys (key rotation: ship a release
 that pins old+new, then sign with the new key). `TestEmbeddedKeyIsUsable` and
-`scripts/check-pinned-key.sh` (CI and `release.yml`) fail a placeholder or a key
+`scripts/check-pinned-key.sh` (CI and `.gitlab/ci/release.yml`) fail a placeholder or a key
 that is not the one KMS exports. `SENCAI_AGENT_ALLOW_UNSIGNED_UPDATE` and
 `SENCAI_AGENT_ALLOW_DOWNGRADE` are read from the agent's own environment (a
 systemd drop-in) — the gateway cannot send them — and only the exact value
@@ -1353,7 +1351,7 @@ answers `400 CSR_REQUIRED`; unset or any other value leaves the transitional pat
 verified envelope. That closes the forged-command points this section used to list as open (a forged delete in sequence, a
 forged apply that raises the recorded generation so the platform's next command ends as `superseded_noop`): both needed an
 unsigned frame. The agent enforces when `command_signing` is `required`, or the one-way latch exists (after the first
-committed signed non-trust envelope), or the mode is `auto` and the sunset compiled in by `release.yml` (build date plus
+committed signed non-trust envelope), or the mode is `auto` and the sunset compiled in by `.gitlab/ci/release.yml` (build date plus
 30 days) has passed (`Verifier.enforceLocked`). `enroll` defaults to `required` for a build with production fleet keys and to
 `auto` only for a development build or when `config.yaml` already says `auto`.
 
@@ -1421,7 +1419,7 @@ handlers; their local capability gates stay as the second layer.
   carries the published TEST keys (the key files as they were before that date) is recognised by
   `EmbeddedHasTestKeys()`, which drives the startup warning, `signing status`, the `enroll` default
   (`auto` for a test-key build) and the release guard; such a build cannot verify anything real.
-- `autoSunsetUnixStr` is set only by `-ldflags -X` in `release.yml`; `0` means no sunset.
+- `autoSunsetUnixStr` is set only by `-ldflags -X` in `.gitlab/ci/release.yml`; `0` means no sunset.
 - `min_version` rises when the running build verifies a signed envelope; it is the anti-downgrade
   floor of the commanded update. It is not a substitute for the planned `update-pending` marker.
 
@@ -1599,7 +1597,7 @@ selftest inside the update healthchecks. (`jti` in result frames exists since VU
 and the `fleet-trust` tool exist since VM-207; the signer and relay live in the other repositories.)
 
 **`cmd/fleet-trust` (VM-207b, 2026-11-05) - the operator tool for a `trust_update`.** A separate `package main` in this
-module, deliberately NOT built into either image and not by `release.yml`; it runs where the root keys are.
+module, deliberately NOT built into either image and not by `.gitlab/ci/release.yml`; it runs where the root keys are.
 `build` / `sign` / `verify` / `show`, README in the directory, procedure in `RELEASE.md` section 7. Facts that matter when
 touching it or `internal/fleetsig/trust.go`:
 

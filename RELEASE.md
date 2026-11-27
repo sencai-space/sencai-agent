@@ -10,102 +10,166 @@ no unsigned fallback path and none should be added.
 
 ---
 
-## 1. One-time setup — internal, not in this repository
+## 1. GitLab — CI variables and one-time GCP setup
 
-Nothing in this repository can produce a release until two GitHub repository
-secrets exist: `GCP_WORKLOAD_IDENTITY_PROVIDER` and `GCP_SERVICE_ACCOUNT_EMAIL`.
-Creating them requires GCP IAM rights on the `sencaispace` project that only
-the project owner has.
+> **Moved to GitLab (gitlab.livesystems.cz, project `sencai/sencai-agent`).** The GitHub Actions
+> workflows (`release.yml`, `ci.yml`, `package.yml`, `promote-latest.yml`, `gitleaks.yml`) are gone.
+> CI is `.gitlab-ci.yml` (tests, dev/prod images, manual `package-dev` and `promote-latest` jobs, gitleaks
+> from the shared `sencai/ci-templates`) and the release is `.gitlab/ci/release.yml`. The runner is a docker
+> executor without privileged services: no dind, images are built through the host Docker socket, jobs run as root.
 
-The exact `gcloud` commands (Workload Identity Federation pool/provider, the
-release-signing service account and its IAM bindings) are a map of internal
-GCP infrastructure, not customer-facing content, so they live in Sencai's
-internal operations documentation rather than here. Neither the commands nor
-the resource names they touch are secrets by themselves — the two GitHub
-secrets above are — but a step-by-step setup runbook naming a specific
-project, key ring and service account is not what belongs in a public
-repository's release doc.
+### CI/CD variables (Settings, CI/CD, Variables)
 
-What matters as a contributor: without those two secrets, `release.yml`
-refuses to start (see "Where the pipeline refuses to continue" below) — there
-is no path that falls back to publishing something unsigned.
+Nothing in this repository can produce a release until these exist. All four are **Masked** and
+**Protected** (available only on protected refs; `release-build` also refuses to run on an unprotected ref).
+Protect the `v*` tags (Settings, Repository, Protected tags: create allowed for Maintainers) and the `main` branch.
+
+| Variable | Purpose |
+|---|---|
+| `GCP_WORKLOAD_IDENTITY_PROVIDER` | full WIF provider resource name `projects/<NUMBER>/locations/global/workloadIdentityPools/<POOL>/providers/<PROVIDER>` (no leading `//iam.googleapis.com/`) |
+| `GCP_SERVICE_ACCOUNT_EMAIL` | service account the release impersonates; needs `roles/cloudkms.signerVerifier` on the `agent-signing` key (the key itself already exists, these commands do not create it) |
+| `HETZNER_S3_ACCESS_KEY` | access key of the Hetzner Object Storage project that holds the `sencai-agent-downloads` bucket (write) |
+| `HETZNER_S3_SECRET_KEY` | its secret |
+
+Optional: `FLEET_ALLOW_TEST_KEYS=true` (see "Fleet keys" in section 2; leave unset), `K8S_IMAGE_RELEASE_ENABLED=false`
+(disables the in-cluster agent image in a release; by default it is built, pushed and signed).
+
+The service account does **not** need write access to a bucket any more: the mirror is Hetzner, GCP is used only for the KMS key.
+
+### One-time GCP setup (run by the project owner)
+
+GitLab issues an OIDC token to the job (`id_tokens`, audience `https://gitlab.livesystems.cz/sencai/sencai-agent-release`);
+Workload Identity Federation exchanges it for the service account. The token is accepted only for **this project**
+on a **protected** ref. Replace the placeholders.
+
+```bash
+PROJECT=sencaispace
+POOL=gitlab-livesystems
+PROVIDER=sencai-agent-release
+SA=sencai-agent-release@${PROJECT}.iam.gserviceaccount.com   # existing release service account, or create it:
+# gcloud iam service-accounts create sencai-agent-release --project ${PROJECT}
+
+gcloud iam workload-identity-pools create ${POOL} --project ${PROJECT} --location global \
+  --display-name "gitlab.livesystems.cz"
+
+gcloud iam workload-identity-pools providers create-oidc ${PROVIDER} \
+  --project ${PROJECT} --location global --workload-identity-pool ${POOL} \
+  --issuer-uri "https://gitlab.livesystems.cz" \
+  --allowed-audiences "https://gitlab.livesystems.cz/sencai/sencai-agent-release" \
+  --attribute-mapping "google.subject=assertion.sub,attribute.project_path=assertion.project_path,attribute.ref=assertion.ref,attribute.ref_type=assertion.ref_type,attribute.ref_protected=assertion.ref_protected" \
+  --attribute-condition "assertion.project_path == 'sencai/sencai-agent' && assertion.ref_protected == 'true'"
+# Stricter (tags only, if prereleases are also always cut from tags):
+#   --attribute-condition "assertion.project_path == 'sencai/sencai-agent' && assertion.ref_type == 'tag' && assertion.ref_protected == 'true'"
+
+PROJECT_NUMBER=$(gcloud projects describe ${PROJECT} --format='value(projectNumber)')
+gcloud iam service-accounts add-iam-policy-binding ${SA} --project ${PROJECT} \
+  --role roles/iam.workloadIdentityUser \
+  --member "principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/attribute.project_path/sencai/sencai-agent"
+
+gcloud kms keys add-iam-policy-binding agent-signing --project ${PROJECT} \
+  --location europe-west3 --keyring sencai-release \
+  --member "serviceAccount:${SA}" --role roles/cloudkms.signerVerifier
+
+# Value of the CI variable GCP_WORKLOAD_IDENTITY_PROVIDER:
+echo "projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/providers/${PROVIDER}"
+```
+
+Two things to check before the first release:
+
+- **GCP must be able to reach the GitLab instance.** WIF fetches `https://gitlab.livesystems.cz/.well-known/openid-configuration`
+  and the JWKS from the public internet. If the instance is reachable only from a private network, create the provider with
+  `--jwk-json-path` (a JWKS file taken from `https://gitlab.livesystems.cz/oauth/discovery/keys`) instead; the file has to be
+  uploaded again whenever GitLab rotates its signing key.
+- **The audience is a fixed string** that appears in `.gitlab/ci/release.yml` (`id_tokens.GCP_ID_TOKEN.aud`) and in
+  `--allowed-audiences` above. The two must match.
+
+What matters as a contributor: without these variables `release-build` refuses to start (see "Where the pipeline
+refuses to continue" below) — there is no path that falls back to publishing something unsigned.
 
 ---
 
 ## 2. Cutting a release
 
-The release workflow has **no push-to-branch or pull-request trigger**. It starts for a
-`v*` tag push or for a manual dispatch (`workflow_dispatch`, input `version`, including
-the leading `v`).
+The release pipeline (`.gitlab/ci/release.yml`) has **no push-to-branch or merge-request trigger**. It starts for a
+`vX.Y.Z[-pre]` tag pipeline, or for a manual pipeline with the variable `VERSION` (including the leading `v`).
 
-**The skip-CI trap: use the dispatch, not the tag push.** Every commit in this repository
-carries the skip-CI directive (the `commit-msg` hook appends it), and GitHub does not start
-a push-triggered workflow for a commit whose message carries it. A tag push whose tagged
-commit has the directive therefore starts nothing: `v0.1.0` and `v0.2.0` were tagged that way
-and the workflow has never run for either. A dispatch is not subject to the directive.
+**The skip-CI trap: run the pipeline manually on the tag.** Every commit in this repository carries the
+skip-CI directive (the `commit-msg` hook appends it) and GitLab does not create a pipeline for a push whose commit
+message carries it (the whole message counts, and a tag push on such a commit too). A tag push therefore usually
+starts nothing. A manually created pipeline is not subject to the directive:
 
 ```bash
 # 1. Land the release notes in CHANGELOG.md under a real version heading and push main.
-# 2. Tag that commit and push the tag. This starts nothing; it gives the dispatch a ref.
+# 2. Tag that commit and push the tag. This usually starts nothing; it gives the pipeline a ref.
 git tag -a v0.3.0 -m "sencai-agent v0.3.0"
 git push origin v0.3.0
-# 3. Dispatch the workflow ON THE TAG and watch it.
-gh workflow run release.yml --ref v0.3.0 -f version=v0.3.0
-gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
+# 3. Create the pipeline ON THE TAG with VERSION (UI: CI/CD, Pipelines, Run pipeline, ref v0.3.0, variable VERSION=v0.3.0)
+#    or through the API (token with the api scope, read from a file, not typed into a shell history):
+curl --request POST --header "PRIVATE-TOKEN: $(cat <token-file>)" \
+  "https://gitlab.livesystems.cz/api/v4/projects/sencai%2Fsencai-agent/pipeline?ref=v0.3.0&variables[][key]=VERSION&variables[][value]=v0.3.0"
 ```
 
-`--ref` decides which commit is built, `-f version=` decides what the artifacts and the GitHub
-Release are called. For a stable version the workflow requires both to name the same tag and
-refuses a dispatch from a branch. If a tag push *did* start a run (the tagged commit carries no
-directive), let that run finish and do not dispatch a second one.
+`ref` decides which commit is built, `VERSION` decides what the artifacts and the GitLab Release are called. For a stable
+version the pipeline requires both to name the same tag and refuses a manual pipeline on a branch. A prerelease may be
+run from any **protected** ref. If a tag push *did* start a pipeline (the tagged commit carries no directive), let it
+finish and do not create a second one.
 
 **Never publish one version twice.** Every run stamps the build time plus 30 days into the
 binary (the `auto` signing sunset, see `CLAUDE.md`, "Signed commands"), so a second run of the
 same version produces different binaries with different SHA-256 and overwrites the first one's
-files in the bucket and in `/latest/`. A failed run that got as far as the upload needs the
-versioned path inspected (and cleaned) before the next attempt.
+files in the bucket and in `/latest/` (the second `POST /releases` fails because the GitLab Release exists, but only after the
+packages were uploaded). A failed run that got as far as the upload needs the versioned path inspected (and cleaned) before the next attempt.
 
 **If a step after the signing fails (upload to the mirror, promote to `/latest/`).** Do not
-dispatch `release.yml` again: the new run would rebuild different binaries and overwrite a
+run the release again: the new run would rebuild different binaries and overwrite a
 version that is already signed and partly published. First measure what is already out: the
-GitHub Release assets against `https://sencai-agent-downloads.hel1.your-objectstorage.com/<version>/<file>`
+GitLab Release files (generic package registry of the project) against `https://sencai-agent-downloads.hel1.your-objectstorage.com/<version>/<file>`
 (sha256 of each file). If the versioned path is complete and identical, only `/latest/` is
-missing, and `promote-latest.yml` repairs exactly that without building or signing anything:
+missing, and the manual job `promote-latest` repairs exactly that without building or signing anything.
+Create a pipeline on `main`, play `promote-latest` and give it the variable `PROMOTE_VERSION=v0.3.6`
+(not `VERSION`: that one starts a release):
 
 ```bash
-gh workflow run promote-latest.yml --ref main -f version=v0.3.6
-gh run watch "$(gh run list --workflow promote-latest.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
+curl --request POST --header "PRIVATE-TOKEN: $(cat <token-file>)" \
+  "https://gitlab.livesystems.cz/api/v4/projects/sencai%2Fsencai-agent/pipeline?ref=main"
+# then play the job promote-latest in the UI and set PROMOTE_VERSION
 ```
 
-It refuses a prerelease, requires every GitHub Release file on the mirror with an identical
+It refuses a prerelease, requires every GitLab Release file on the mirror with an identical
 sha256 and `checksums.txt` to match, uploads those verified files to `latest/` with
 `Cache-Control: no-cache`, then downloads `latest/` over HTTPS and compares again. It deletes
 nothing. If the versioned path is incomplete or differs, stop and ask the owner: that case needs the
 bucket cleaned by hand before any new attempt. (First used for v0.3.6, 2026-11-17: the upload
-step failed on a transient throughput error on the last `.sig`. `release.yml` now retries the
+step failed on a transient throughput error on the last `.sig`. The release retries the
 upload steps up to three times with the same files.)
 
 A prerelease tag (`v0.3.0-rc1`) is published to its own versioned path and marked as a
-prerelease on GitHub, but is **not** promoted to `/latest/` — otherwise every new customer
-install would pick up a release candidate. `install.sh` can still install it explicitly, with
+prerelease in the Release description, but is **not** promoted to `/latest/` — otherwise every new customer
+install would pick up a release candidate. (GitLab has no prerelease flag for a Release.) `install.sh` can still install it explicitly, with
 `BINARY_URL` and `CHECKSUMS_URL` pointing at the versioned path (`SIG_URL` defaults to
 `BINARY_URL.sig`).
 
-**Fleet keys and the `FLEET_ALLOW_TEST_KEYS` variable.** The first gate of the workflow runs
+**Fleet keys and the `FLEET_ALLOW_TEST_KEYS` variable.** The first gate of the pipeline runs
 `scripts/check-fleet-keys.sh --release`, which refuses a build whose key files contain the
-published TEST keys. The workflow reads the repository **variable** `FLEET_ALLOW_TEST_KEYS`
-(Settings, Secrets and variables, Variables; unset by default) and passes it to that script;
+published TEST keys. The script reads the CI/CD **variable** `FLEET_ALLOW_TEST_KEYS`
+(Settings, CI/CD, Variables; unset by default);
 only the value `true` lets a *pre-production* tag carry the test keys. The key files carry
 production keys since v0.3.0, so leave the variable unset.
 
-**The agent release stays on GCP.** The signing key (`agent-signing` in KMS) and the download
-bucket (`sencai-agent-downloads`) are in Google Cloud, the agent hardcodes the bucket URL
-(`update.DownloadBaseURL`, `install.sh`) and pins the key, and the key is not exportable.
+**The agent release stays on GCP (KMS key only).** The signing key (`agent-signing` in KMS) is in Google Cloud,
+the agent pins the key and hardcodes the download base URL (`update.DownloadBaseURL`, `install.sh`), and the key is not exportable.
 Moving the Sencai platform to Hetzner does not move them: the GCP project and its billing have
 to stay alive for as long as agents run in the field.
 
 **Protocol level.** v0.3.0 reports command protocol level 2 (the signed `scan` kind). The patch
 kinds of the fix program (VM-A02) need level 3 and therefore a further agent release.
+
+### Pipeline stages of a release
+
+`release-build` (gates, vet and tests, build, `.deb`/`.rpm`, SBOM, `checksums.txt`) -> `release-sign` (KMS signature of every
+artifact, verification with the customer's command, completeness check) -> `release-images` (host-agent image and Kubernetes-agent
+image, pushed and signed by digest) -> `release-publish` (GitLab Release with package files, upload to the Hetzner mirror, `/latest/` for
+stable versions, `release-summary.md`). All four share one `resource_group`; the artifacts of `release-sign` are kept 30 days.
 
 ### What a release produces
 
@@ -123,14 +187,13 @@ claimed anywhere. This is a systemd daemon; there is no macOS or Windows build.
 | `install.sh` | mirrored so the `curl \| bash` install works |
 | `onprem-preflight.sh` | read-only pre-install check for on-premise hosts, checksummed and signed like `install.sh` (from the first release after VM-D03) |
 
-Published to the GitHub Release, to
-`gs://sencai-agent-downloads/<version>/`, and (stable only) to
-`gs://sencai-agent-downloads/latest/`. The container image
-`ghcr.io/sencai-space/sencai-agent:<version>` is pushed and signed by digest.
+Published to the GitLab Release (files in the project's generic package registry), to the
+Hetzner mirror `sencai-agent-downloads/<version>/` and (stable only) to `sencai-agent-downloads/latest/`.
+The container image `registry.gitlab.livesystems.cz/sencai/sencai-agent:<version>` is pushed and signed by digest.
 
 ### Where the pipeline refuses to continue
 
-1. **Missing secrets** — checked before anything is built.
+1. **Missing CI variables or an unprotected ref** — checked before anything is built (all four variables of section 1).
 2. **Bad version string** — anything that is not `vX.Y.Z[-prerelease]`.
 3. **Public key export fails** — an empty or non-PEM `cosign.pub` aborts.
 4. **Empty signature** — a zero-byte `.sig` aborts.
@@ -142,7 +205,7 @@ Published to the GitHub Release, to
 7. **Test keys in the fleet key files** — `scripts/check-fleet-keys.sh --release`
    (see "Fleet keys and the `FLEET_ALLOW_TEST_KEYS` variable" above), and the pinned
    release key check `scripts/check-pinned-key.sh` against the key exported from KMS.
-8. **A stable version that is not dispatched on its own tag.**
+8. **A stable version that is not built from its own tag**, and a ref that is not protected.
 
 ---
 
@@ -165,7 +228,7 @@ cosign verify-blob --key cosign.pub \
 Container image:
 
 ```bash
-cosign verify --key cosign.pub ghcr.io/sencai-space/sencai-agent:v0.1.0
+cosign verify --key cosign.pub registry.gitlab.livesystems.cz/sencai/sencai-agent:v0.1.0
 ```
 
 > **Signing mode is deliberate.** Artifacts are signed with `cosign sign-blob`
@@ -181,27 +244,27 @@ cosign verify --key cosign.pub ghcr.io/sencai-space/sencai-agent:v0.1.0
 
 ### The in-cluster Kubernetes agent image (VULN-13)
 
-Once the repository variable `K8S_IMAGE_RELEASE_ENABLED` is `true` (off until the GHCR package `sencai-k8s-agent` is connected to this repository with the Write role: owner step, see the comment in `release.yml`; the first attempt, v0.3.9-rc1, failed with `permission_denied: write_package`), every release also builds, pushes and signs `ghcr.io/sencai-space/sencai-k8s-agent:<version>` (`Dockerfile.k8sagent`, `cmd/k8sagent`), with the same KMS key and the same `cosign.pub` as
-the host agent. It is the image a pod with a ClusterRole runs, so a customer pins a **version and its digest**, never a moving tag: `dev-latest`, `prod-latest` and `prod-<sha>` (`ci.yml`)
-are development builds and nothing signs them. The Helm chart (`k8s-agent` repository) has no default `image.tag` any more and refuses to render without one.
+Every release also builds, pushes and signs `registry.gitlab.livesystems.cz/sencai/sencai-agent/sencai-k8s-agent:<version>` (`Dockerfile.k8sagent`, `cmd/k8sagent`), with the same KMS key and the same `cosign.pub` as
+the host agent (set the CI variable `K8S_IMAGE_RELEASE_ENABLED=false` to skip it; on GitHub it was off until the GHCR package was linked to the repository, which has no equivalent here). It is the image a pod with a ClusterRole runs, so a customer pins a **version and its digest**, never a moving tag: `dev-latest`, `prod-latest` and `prod-<sha>` (`.gitlab-ci.yml`)
+are development builds and nothing signs them. The Helm chart (`k8s-agent` repository) has no default `image.tag` any more and refuses to render without one. The registry of a private GitLab project needs credentials (a deploy token with `read_registry`, or `docker login`; cosign reads the same Docker credentials).
 
 ```bash
 # the key is the one of section 3 (cosign.pub of the release; the agent pins the same one)
-cosign verify --key cosign.pub ghcr.io/sencai-space/sencai-k8s-agent:v0.3.9
+cosign verify --key cosign.pub registry.gitlab.livesystems.cz/sencai/sencai-agent/sencai-k8s-agent:v0.3.9
 # pin by content: take the digest of the verified tag, give BOTH to the chart
-docker buildx imagetools inspect ghcr.io/sencai-space/sencai-k8s-agent:v0.3.9 | sed -n 's/^Digest: *//p'
+docker buildx imagetools inspect registry.gitlab.livesystems.cz/sencai/sencai-agent/sencai-k8s-agent:v0.3.9 | sed -n 's/^Digest: *//p'
 helm install sencai-agent <chart> --set image.tag=v0.3.9 --set image.digest=sha256:<digest> ...
 ```
 
-A version tag is published once and never moved (same rule as section 2). The chart itself is published by the `k8s-agent` repository (`release.yml` there, OCI in GHCR); it is NOT signed with the KMS
-key, because the trust in GCP that lets a workflow use that key is bound to this repository (an owner step in GCP IAM). The chart contains no binary; what it starts is the image above, verified by digest.
+A version tag is published once and never moved (same rule as section 2). The chart itself is published by the `k8s-agent` repository (its own release pipeline); it is NOT signed with the KMS
+key, because the trust in GCP that lets a pipeline use that key is bound to this project (the WIF attribute condition of section 1). The chart contains no binary; what it starts is the image above, verified by digest.
 
 ## 4. After the release — fleet rollout is a separate, manual act
 
 Publishing a release does **not** offer it to any running agent. To start a
 staged rollout, a platform admin signs in and creates an `agent-update-policy`
 (`POST /api/v1/agent-update-policies`) with the version, the binary URL and the
-SHA-256 that the workflow prints in its run summary.
+SHA-256 that the release prints in its job log and in `release-summary.md` (artifact of `release-publish`).
 
 The body uses the backend's camelCase field names (`version`, `binaryUrl`, `binarySha256`,
 `cosignSignature` = the text of `sencai-agent-linux-amd64.sig`, `sbomUrl`, `status`, `currentRing`);
@@ -223,7 +286,7 @@ This is deliberately manual. The endpoint is `accessAuthenticated` and
 platform-admin gated, so CI has no credential for it and should not have one —
 pushing a new root-privileged binary to every customer host deserves a human.
 
-> Historical note: the workflow used to end by POSTing this policy to Strapi with
+> Historical note: the release used to end by POSTing this policy to Strapi with
 > a Strapi API token. That step was dead twice over — Strapi was deleted on
 > 2026-07-30, and even before that the token authenticated as a service user with
 > no realm roles, so the controller's admin gate rejected it every time. It has
@@ -243,7 +306,7 @@ Now:
   binary needed and no key download. A missing `.sig`, a build without a usable
   key or a bad signature makes the update fail.
 - `install.sh` pins the same key (`write_pinned_pubkey`).
-- `scripts/check-pinned-key.sh` keeps the copies in step. `release.yml` runs it
+- `scripts/check-pinned-key.sh` keeps the copies in step. `release-sign` runs it
   with the key exported from KMS (`dist/cosign.pub`) before anything is signed or
   published, so **a release whose signing key is not the pinned one is refused**;
   CI runs it without an argument (agent key == installer key).
@@ -305,7 +368,7 @@ a new agent release that compiles its public half into `internal/fleetsig/comman
 2; the only way that needs no extra tooling), or a **trust update**: a frame signed by **both**
 trust roots that adds the key to every agent that trusts those roots. The tool for the second way is
 `cmd/fleet-trust` (see its `README.md` for every option). It is a separate binary: not in the agent
-image, not built by `release.yml`, not in sencai-backend.
+image, not built by `.gitlab/ci/release.yml`, not in sencai-backend.
 
 ### What you need
 
