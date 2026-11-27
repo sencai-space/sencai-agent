@@ -222,6 +222,9 @@ func TestColdStart_HeartbeatForeignAnswersKeepIdentityAndNeverReRegister(t *test
 			if got := b.registerCalls.Load(); got != 0 {
 				t.Errorf("register calls = %d after recovery, want 0", got)
 			}
+			// The backend counts the accepted heartbeat before the agent has read the answer and logged the recovery, so on a
+			// slow runner the log line trails okHeartbeats: wait for it instead of reading the log at once.
+			untilTrue(t, 3*time.Second, "the recovery line in the log", func() bool { return strings.Contains(buf.String(), "heartbeat recovered after") })
 			out := buf.String()
 			if got := strings.Count(out, "heartbeat failed (identity kept"); got != 1 {
 				t.Errorf("heartbeat failure logged %d times, want 1 (rate limited):\n%s", got, out)

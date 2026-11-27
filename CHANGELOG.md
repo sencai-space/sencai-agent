@@ -14,6 +14,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ### Fixed (2026-11-27, GitLab CI)
 - `internal/metrics/collector.go` gofmt-ed and the temporary `GOFMT_EXCLUDE` removed.
+- `TestColdStart_HeartbeatForeignAnswersKeepIdentityAndNeverReRegister` waits for the recovery log line instead of reading the log right after the backend counted the accepted heartbeat (flaked on a slow runner). Test-only change.
 
 ### Added (VULN-59, the agent renews its own client certificate before it expires)
 - **Renewal** (`internal/ws/certrenew.go`): the client certificate that the gateway issues at enrolment lived 365 days and the agent had no call to renew it, so a year after enrolment the agent could no longer connect. When 60-67 % of the certificate's life is over (spread per agent by its id, so a fleet does not call at once) the agent generates a NEW RSA 2048 key on the host and sends a CSR to `POST {gateway}/renew` over mTLS with its CURRENT certificate (no enrolment token; the same proxy and CA handling as the WebSocket link). It checks the answer (our new key, our agent id, chained to the CA we already trust, valid now), installs the new pair, reloads the TLS configuration and the host secret delivery proof signer, and ends the session without a backoff so the next connection presents the new certificate. The gateway activates the new certificate on that first connection and retires the old one at that moment.
