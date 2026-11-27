@@ -51,6 +51,14 @@ func (v *Verifier) processTrust(a *attempt, pm map[string]json.RawMessage, paylo
 	if !c1 || !c2 || !c3 || !c4 || pkid != kid || epoch < 1 || len(why) > 256 || !noCtl(why) {
 		return v.reject(a, BadPayload)
 	}
+	// SEC-89 N3: the issue time of the update is checked against the authenticated clock like the iat of a command. It is the
+	// anchor of the life of a short JIT key (naf <= iat + 1 h) that one root may add, so an iat far in the future made such a
+	// key last for as long as the signer liked. An update signed long ago is fine (an agent may have been offline); one signed in
+	// the future is not.
+	if tiat > nowEff+skewFuture {
+		a.skew = tiat - nowEff
+		return v.reject(a, NotYetValid)
+	}
 	am, err := parseObject(pm["args"])
 	if err != nil || !exactKeys(am, []string{"revoke_kids", "add_keys"}) {
 		return v.reject(a, BadPayload)
@@ -148,6 +156,12 @@ func (v *Verifier) processTrust(a *attempt, pm map[string]json.RawMessage, paylo
 			restrictive = false
 		}
 	}
+	// SEC-89 N3, decided NOT to change: one root may revoke a command key, including the last one. That is the pinned behaviour of
+	// the normative vector V33 (trust-restrictive-one-sig-n2, shared byte for byte with the backend and the gateway), and it is the
+	// point of the restrictive class: the answer to a stolen command key must not wait for a second signature. A single root that
+	// is itself compromised can therefore stop the commands of every agent that trusts it (not run anything: commands only ever
+	// need MORE trust, never less). The agents are brought back by a new two-root update that adds a command key; the roots are the
+	// recovery and stay out of reach of the revocation.
 	nBefore := 0
 	for kidR := range oldRoots {
 		if v.keys.Has(kidR) {

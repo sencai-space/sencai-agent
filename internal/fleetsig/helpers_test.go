@@ -239,6 +239,12 @@ func (e *testEnv) mustReject(s spec, want Reason) {
 // primary signature, the others cosigns).
 func (a *authority) trustFrame(t testing.TB, epoch int64, revoke []string, add []map[string]any, signers ...*ecdsa.PrivateKey) []byte {
 	t.Helper()
+	return a.trustFrameAt(t, tT0, epoch, revoke, add, signers...)
+}
+
+// trustFrameAt is trustFrame with the issue time of the update given.
+func (a *authority) trustFrameAt(t testing.TB, iat, epoch int64, revoke []string, add []map[string]any, signers ...*ecdsa.PrivateKey) []byte {
+	t.Helper()
 	kidOf := func(pk *ecdsa.PrivateKey) string {
 		switch pk {
 		case a.root:
@@ -256,7 +262,7 @@ func (a *authority) trustFrame(t testing.TB, epoch int64, revoke []string, add [
 		add = []map[string]any{}
 	}
 	pri := signers[0]
-	b := map[string]any{"v": 1, "kind": "trust_update", "kid": kidOf(pri), "epoch": epoch, "iat": tT0, "why": "",
+	b := map[string]any{"v": 1, "kind": "trust_update", "kid": kidOf(pri), "epoch": epoch, "iat": iat, "why": "",
 		"args": map[string]any{"revoke_kids": revoke, "add_keys": add}}
 	payload, _ := json.Marshal(b)
 	f := map[string]any{"type": "signed_command", "v": 1, "kid": kidOf(pri),
