@@ -24,7 +24,7 @@ type Sample struct {
 	MemoryTotalBytes uint64
 	DiskUsedBytes    uint64
 	DiskTotalBytes   uint64
-	UptimeSeconds   uint64
+	UptimeSeconds    uint64
 }
 
 // Collect gathers a snapshot of metrics.

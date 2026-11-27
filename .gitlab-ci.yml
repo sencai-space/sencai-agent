@@ -24,9 +24,6 @@ variables:
   # ~30 s i na volném stroji (naměřeno 29-31 s), takže 30 s je na hraně a flapuje;
   # release.yml používal 120 s, stejná hodnota platí i tady.
   GO_TEST_CMD: go test ./... -timeout 120s
-  # Dva soubory nejsou gofmt-čisté (původní CI gofmt nekontrolovalo). Výjimka je
-  # dočasná: po `gofmt -w` obou souborů ji smazat.
-  GOFMT_EXCLUDE: ^(internal/metrics/collector\.go|internal/ws/client\.go)$
   # Verze pro ruční job package-dev (bez úvodního v, jako v nfpm metadatech).
   PACKAGE_VERSION:
     value: 0.0.0-dev
