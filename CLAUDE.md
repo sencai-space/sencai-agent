@@ -1323,44 +1323,68 @@ The code had a code review on 2026-09-14, and its findings were fixed on
 design-review date as if it were a security review; it now says that no security
 review has happened.
 
-⚠️ **What the proof does not protect, stated here so nobody claims it
-later:** agent-gateway generates each agent's RSA key at enrolment and
-returns it in the `/enroll` response. The proof stops a gateway (or a leaked
-gateway service secret) compromised AFTER this agent enrolled from asking
-for material sealed to a key of its own; it does NOT stop a gateway that was
-compromised WHILE this agent enrolled, which can have kept the key.
+**What is signed, by whom, and what is not (rewritten 2026-11-27, DOC-35; the text it replaces described the state before
+signed commands and before CSR enrolment).** Two signatures travel in opposite directions and prove different things.
 
-⚠️ **Nor does the proof protect the commands the agent receives.** It signs what
-the agent sends: material requests, results and reports. Nothing proves that a
-`secret_delivery` frame came from sencai-backend.
+1. **Agent → gateway: the proof** (`proof.go`, RSA-PSS with the agent's mTLS key) on `secret_material_request`,
+   `secret_delivery_result` and `secret_delivery_report`. It proves that the sender holds this agent's private key and
+   that the message is fresh (`proof_ts`). It says nothing about commands the agent receives.
+2. **Backend → agent: the `signed_command` envelope** (`internal/fleetsig`, ECDSA P-256, see "Signed commands" below). Both
+   `secret_delivery` (`command_type` apply or delete plus a strict JSON payload of at most 2048 bytes) and `secret_material`
+   (the sealed value: `alg`, `epk`, `nonce`, `ct`, `value_version`, `rpk_sha256`, the hash of the key this agent asked with)
+   are envelope kinds, signed by sencai-backend through Vault Transit (`sencai-backend/internal/fleetsign`). The signature
+   covers the exact payload bytes; the envelope is bound to this agent (`aid`) and organisation (`oid`), lives 3600 s
+   (delivery) or 300 s (material), cannot be replayed (`jti`, and `cid` for one-shot commands) and the decision is written to
+   disk before the handler runs. A gateway, the network or a leaked `AGENT_GATEWAY_SERVICE_SECRET` can neither alter a
+   delivery or its sealed value nor invent one.
 
-agent-gateway checks only three things before it relays a command: its service
-secret, the organisation and the `secret:deliver` grant. It does not check the
-payload. A leaked `AGENT_GATEWAY_SERVICE_SECRET` can therefore push commands to
-any connected agent that has the grant. The 2026-09-14 code review showed this,
-and on 2026-09-15 a test reproduced it against the unchanged code.
+**What the proof covers since CSR enrolment (SEC-17, agent v0.3.7).** `sencai-agent enroll` makes the RSA key on the host
+(`newEnrollKey`) and sends a certificate signing request; the gateway signs the public key (subject and extensions of the
+request are ignored, the common name is the agent id the gateway chose) and the agent refuses a certificate that does not
+match its key. The key never leaves the host, so a gateway compromised after enrolment, or while the agent enrolled, cannot
+ask for material in this agent's name. This is no longer an open point for an agent enrolled this way. It still is for:
+(a) an agent enrolled before v0.3.7, whose key the gateway made and returned (re-enrol it); (b) a gateway that answers
+without CSR support: `enroll` then still uses the key it returns, with a warning on stderr. The production gateway refuses
+that path: `AGENT_ENROLL_LEGACY_KEYGEN=false` in `orchestration/kubernetes/base/agent/agent-gateway-deployment.yaml`
+answers `400 CSR_REQUIRED`; unset or any other value leaves the transitional path open.
 
-A forged apply cannot deliver a value, because the platform releases material only
-for its own current command. What the host does without material is narrowed:
+**What the envelope covers, and when.** Once the agent enforces signed commands, an unsigned `secret_delivery` or
+`secret_material` frame is refused (`Gate`, reason `unsigned_refused`) and the only way to reach the secret handlers is a
+verified envelope. That closes the forged-command points this section used to list as open (a forged delete in sequence, a
+forged apply that raises the recorded generation so the platform's next command ends as `superseded_noop`): both needed an
+unsigned frame. The agent enforces when `command_signing` is `required`, or the one-way latch exists (after the first
+committed signed non-trust envelope), or the mode is `auto` and the sunset compiled in by `release.yml` (build date plus
+30 days) has passed (`Verifier.enforceLocked`). `enroll` defaults to `required` for a build with production fleet keys and to
+`auto` only for a development build or when `config.yaml` already says `auto`.
 
-- a delete more than 1024 generations ahead of the recorded generation is refused
-  and changes nothing;
-- a tombstone is at most one generation above the recorded one, so an accepted
-  forged removal does not turn later deliveries into `superseded_noop`;
-- `already_current` needs the recorded restart policy and stays within the same
-  bound;
+**What is still open (re-assessed 2026-11-27).**
+
+- **An agent in `auto` that has not latched and has not reached its sunset still accepts unsigned frames**, including
+  `secret_delivery`. For such an agent the old statement holds: a compromised gateway can push a delivery or removal to any
+  connected agent that has the `secret:deliver` grant, bounded by the narrowing below. The platform counts these agents:
+  `sencai_fleet_agents_by_mode{mode=~"auto|none",ratchet="0"}` and the alert `FleetAgentsAcceptUnsignedCommands` (24 h).
+- **The platform is the trust anchor.** Whoever can make sencai-backend sign, or reaches the Vault Transit key
+  `fleet-command` or the fleet roots, can sign a delivery with a value of their choice. The value is sealed to the agent's
+  key, but it passes through sencai-backend in plaintext before it is sealed: Sencai Secret Injection is encrypted in
+  transit and at rest, not zero-knowledge. The signature proves the command came from the platform, not that the customer
+  wanted it; the customer's intent is checked by sencai-backend (permission, the `secret:deliver` grant), not by the agent.
+- **A build carrying the published TEST fleet keys** (`EmbeddedHasTestKeys()`) cannot verify real envelopes; the release
+  guard (`check-fleet-keys.sh --release`) refuses such a tag unless the repository variable `FLEET_ALLOW_TEST_KEYS` waives it
+  for a pre-production tag.
+- **Not examined here:** the behaviour of the signing state file after a restore of the host from a backup older than the
+  last decision (replay set and latch). Do not claim it either way.
+
+What a forged apply could do without material, narrowed on 2026-09-15 and still in force as a second layer (it matters for
+the unlatched `auto` case above):
+
+- a delete more than 1024 generations ahead of the recorded generation is refused and changes nothing;
+- a tombstone is at most one generation above the recorded one, so an accepted forged removal does not turn later
+  deliveries into `superseded_noop`;
+- `already_current` needs the recorded restart policy and stays within the same bound;
 - a removal restarts by the recorded policy, not the command's.
 
-What is still open:
-
-- a forged delete in sequence still removes a delivered value;
-- a forged apply in sequence can still raise the recorded generation, so that the
-  platform's next command for that injection ends as `superseded_noop`. For a
-  removal, that is a completed result while the value stays on the host.
-
-Closing this needs a contract change: the host confirms each command with the
-backend before acting on it, through a signed request like the material request.
-Until then, do not describe the proof as covering command integrity.
+A forged apply still cannot deliver a value: the platform releases material only for its own current command, and the
+material is itself an envelope kind.
 
 ---
 
