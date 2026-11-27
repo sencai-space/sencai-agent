@@ -1,0 +1,302 @@
+# CI sencai-agent (GitLab CE, gitlab.livesystems.cz). Nahrazuje GitHub Actions
+# ci.yml, gitleaks.yml, package.yml a promote-latest.yml; tagový release je v
+# .gitlab/ci/release.yml (viz RELEASE.md, sekce "GitLab").
+#
+# Sdílené šablony: sencai/ci-templates (base: pravidla a tag runneru `sencai`,
+# go: build/vet/gofmt/test + govulncheck, security: gitleaks + noční skeny).
+# Runner je docker executor bez privilegovaných služeb: žádné dind, build image jde
+# přes hostitelský Docker socket (image docker:27), joby běží jako root (žádné sudo).
+
+include:
+  - project: sencai/ci-templates
+    ref: main
+    file:
+      - templates/base.yml
+      - templates/go.yml
+      - templates/security.yml
+  - local: .gitlab/ci/release.yml
+
+# base.yml má [test, build, scan, schedule]; release přidává dvě fáze.
+stages: [test, build, scan, release, publish, schedule]
+
+variables:
+  # Původní GitHub ci.yml měl `go test ./... -timeout 30s`. internal/ws sama potřebuje
+  # ~30 s i na volném stroji (naměřeno 29-31 s), takže 30 s je na hraně a flapuje;
+  # release.yml používal 120 s, stejná hodnota platí i tady.
+  GO_TEST_CMD: go test ./... -timeout 120s
+  # Dva soubory nejsou gofmt-čisté (původní CI gofmt nekontrolovalo). Výjimka je
+  # dočasná: po `gofmt -w` obou souborů ji smazat.
+  GOFMT_EXCLUDE: ^(internal/metrics/collector\.go|internal/ws/client\.go)$
+  # Verze pro ruční job package-dev (bez úvodního v, jako v nfpm metadatech).
+  PACKAGE_VERSION:
+    value: 0.0.0-dev
+    description: "package-dev: verze v metadatech balíčku, bez úvodního v (např. 0.1.0)"
+  # Verze pro ruční job promote-latest (se úvodním v, jen stabilní vX.Y.Z).
+  # Záměrně NE `VERSION`: ta proměnná spouští release (viz release.yml).
+  PROMOTE_VERSION:
+    value: ""
+    description: "promote-latest: publikovaná stabilní verze včetně úvodního v (např. v0.3.6)"
+
+# Modulová cache Go nesmí ležet v adresáři projektu: internal/fleetsig má tripwire test,
+# který prochází celý strom repa (kromě .git, testdata, vendor) a v GOPATH uvnitř
+# projektu (.go/pkg/mod) najde cizí zdrojáky. GOPATH proto zůstává ve výchozím /go
+# a moduly se stahují při každém běhu.
+.go-base:
+  variables:
+    GOPATH: /go
+  cache: []
+
+.rules-main-only:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_COMMIT_BRANCH == "main"
+
+# --- test -------------------------------------------------------------------
+
+# go-test (z go.yml): go build, go vet, gofmt, ${GO_TEST_CMD}.
+
+# govulncheck: v1.7.0 je záměrně připnutá a zůstává připnutá. govulncheck sleduje nejnovější
+# Go, takže `@latest` si dřív nebo později vynutí toolchain novější než ten v go.mod a job
+# rozbije v den vydání. 1.1.4 -> 1.7.0 při přechodu Go 1.22 -> 1.25 (2026-09-10); v1.8.0 už
+# chce Go >= 1.26. Při další změně toolchainu přeměřit, ne přepínat na @latest.
+# Jako dřív smí zčervenat (continue-on-error v GitHub ci.yml), nálezy nezastaví publikaci.
+govulncheck:
+  allow_failure: true
+  script:
+    - go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
+    - $GOPATH/bin/govulncheck ./...
+
+repo-checks:
+  extends: [.go-base, .rules-push-or-mr]
+  stage: test
+  script:
+    # Veřejný podpisový klíč je na dvou místech (go:embed internal/update/cosign.pub
+    # a připnutý v install.sh); musí být shodné a skutečné. release ho navíc porovná s KMS.
+    - bash scripts/check-pinned-key.sh
+    # Klíče příkazů flotily (internal/fleetsig/*.pub): skutečné P-256, aspoň dva kořeny,
+    # nikdy klíč vydání, nikdy dvakrát. Zveřejněné TESTOVACÍ klíče tu projdou (jen se
+    # nahlásí), v release ne.
+    - bash scripts/check-fleet-keys.sh
+    # Testovací klíč z kteréhokoli vektorového souboru (v1 i patch v2) musí --release shodit.
+    - bash scripts/test-check-fleet-keys.sh
+    - bash scripts/test-install-verify.sh
+    # Upgrade balíčku nesmí zastavit službu.
+    - bash scripts/test-package-scripts.sh
+
+shellcheck:
+  extends: [.rules-push-or-mr]
+  stage: test
+  image:
+    name: koalaman/shellcheck-alpine:v0.11.0
+    entrypoint: [""]
+  script:
+    - >
+      shellcheck install.sh
+      scripts/preremove.sh scripts/postinstall.sh scripts/test-package-scripts.sh
+      scripts/check-pinned-key.sh scripts/check-fleet-keys.sh scripts/test-check-fleet-keys.sh
+      scripts/test-install-verify.sh scripts/check-no-dev-reference.sh scripts/build-dev-reference.sh
+
+# internal/secretdelivery a internal/fleetsig mají negativní testy, které potřebují root
+# (soubory jiného uživatele, odmítnutí symlinků a oprávnění, `signing reset`) a pro
+# neprivilegovaného uživatele se přeskočí, takže by "prošly" bez důkazu. GitLab docker
+# executor běží jako root; SENCAI_REQUIRE_ROOT_TESTS=1 navíc způsobí, že requireRoot
+# test shodí, kdyby se oprávnění někdy ztratilo, místo aby ho přeskočil.
+go-test-root:
+  extends: [.go-base, .rules-push-or-mr]
+  stage: test
+  variables:
+    SENCAI_REQUIRE_ROOT_TESTS: "1"
+  script:
+    - test "$(id -u)" = "0" || { echo "go-test-root musí běžet jako root (uid $(id -u))"; exit 1; }
+    - go test ./internal/secretdelivery/... ./internal/fleetsig/... ./cmd/... -count=1 -timeout 120s
+
+# --- publish dev/prod image (jen push na main) --------------------------------
+
+# Větev je `main`, ale TAG OBRAZU zůstává `dev-latest`: tag je nasazovací kontrakt
+# (k8s-agent Helm chart, flat manifest a Kubernetes manifesty orchestrace ho tahají
+# přesným řetězcem), ne jméno větve. Přejmenování by je rozbilo pro kosmetický zisk.
+# prod-latest / prod-<celé sha> jsou oddělená tagová řada: produkce nesmí tiše sledovat
+# to, co se naposledy pushlo do dev-latest. Stejný commit, stejný Dockerfile, jen přetagováno.
+# Tagy se pushují výslovně jeden po jednom (ne `push --all-tags`): sdílený Docker daemon
+# může držet lokální tagy z jiného běhu (např. nedokončený release) a ty se nesmí dostat do registry.
+.publish-image:
+  extends: [.rules-main-only]
+  stage: build
+  needs: [go-test, repo-checks, shellcheck, go-test-root]
+  interruptible: false
+  image: docker:27
+  variables:
+    DOCKER_CONFIG: $CI_PROJECT_DIR/.docker
+  script:
+    - SHORT=$(echo "$CI_COMMIT_SHA" | cut -c1-7)
+    - TAGS="dev-latest $CI_COMMIT_BRANCH-$SHORT prod-latest prod-$CI_COMMIT_SHA"
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - |
+      TAGARGS=""
+      for t in $TAGS; do TAGARGS="$TAGARGS -t $IMAGE_REF:$t"; done
+      # shellcheck disable=SC2086
+      docker build --pull \
+        --label "org.opencontainers.image.source=$CI_PROJECT_URL" \
+        --label "org.opencontainers.image.revision=$CI_COMMIT_SHA" \
+        $TAGARGS -f "$DOCKERFILE" .
+      for t in $TAGS; do docker push "$IMAGE_REF:$t"; done
+    - docker image inspect "$IMAGE_REF:prod-$CI_COMMIT_SHA" --format 'image id {{.Id}}'
+  after_script:
+    - docker logout "$CI_REGISTRY" || true
+
+# host-fleet agent: Dockerfile -> $CI_REGISTRY_IMAGE
+publish-host-agent:
+  extends: [.publish-image]
+  variables:
+    IMAGE_REF: $CI_REGISTRY_IMAGE
+    DOCKERFILE: Dockerfile
+
+# in-cluster Kubernetes agent (cmd/k8sagent): Dockerfile.k8sagent -> $CI_REGISTRY_IMAGE/sencai-k8s-agent
+publish-k8s-agent:
+  extends: [.publish-image]
+  variables:
+    IMAGE_REF: $CI_REGISTRY_IMAGE/sencai-k8s-agent
+    DOCKERFILE: Dockerfile.k8sagent
+
+# --- ruční joby ---------------------------------------------------------------
+
+# Dřívější package.yml (jen ruční spuštění; žádný tagový spouštěč záměrně: dřív tag spouštěl
+# dva workflow, které oba stavěly balíčky a nahrávaly je do téhož release). Výstup je
+# NEPODEPSANÝ a zůstává v artefaktech jobu, nikdy v release ani v distribučním bucketu.
+# Vydání staví a podepisuje release.yml proti KMS klíči; tohle je jen zkouška balení.
+# Spuštění: pipeline na větvi -> job package-dev (play), případně s proměnnou PACKAGE_VERSION.
+package-dev:
+  extends: [.go-base]
+  stage: build
+  needs: []
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_COMMIT_BRANCH
+      when: manual
+      allow_failure: true
+  parallel:
+    matrix:
+      - ARCH: [amd64, arm64]
+  script:
+    - VERSION="${PACKAGE_VERSION:-0.0.0-dev}"
+    - export VERSION
+    - echo "package-dev ${VERSION} ${ARCH}"
+    # Symbol verze je cmd.AgentVersion, ne main.Version (-X na neexistující symbol linker
+    # mlčky ignoruje a binárka by hlásila "0.1.0-dev" bez ohledu na verzi balíčku).
+    - |
+      CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build \
+        -ldflags="-s -w -X github.com/sencai/sencai-agent/cmd.AgentVersion=v${VERSION}" \
+        -o sencai-agent .
+    - ./sencai-agent --version || true
+    - bash scripts/check-no-dev-reference.sh --tree ./sencai-agent
+    # Připnutý tarball s připnutým SHA-256 (stejné jako release), ne `curl | sh`.
+    - |
+      NFPM_VERSION=2.37.1
+      NFPM_SHA256=3e1fe85c9a224a221c64cf72fc19e7cd6a0a51a5c4f4b336e3b8eccd417116a3
+      curl -fsSL -o /tmp/nfpm.tar.gz \
+        "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+      echo "${NFPM_SHA256}  /tmp/nfpm.tar.gz" | sha256sum -c -
+      tar -xzf /tmp/nfpm.tar.gz -C /usr/local/bin nfpm
+      nfpm --version
+    - chmod +x scripts/postinstall.sh scripts/preremove.sh
+    - NFPM_ARCH="${ARCH}" nfpm package --packager deb --target "sencai-agent_${VERSION}_${ARCH}.deb"
+    - NFPM_ARCH="${ARCH}" nfpm package --packager rpm --target "sencai-agent_${VERSION}_${ARCH}.rpm"
+  artifacts:
+    name: sencai-agent-packages-unsigned-$ARCH
+    expire_in: 14 days
+    paths:
+      - sencai-agent_*.deb
+      - sencai-agent_*.rpm
+
+# Dřívější promote-latest.yml. RUČNĚ. Opraví vydání, jehož poslední krok ("Promote to /latest/")
+# neproběhl, protože dřívější krok po podpisu a publikaci selhal (v0.3.6, 2026-11-17: přechodná
+# chyba propustnosti u posledního .sig). Nic nestaví, nic nepodepisuje, nic nepublikuje nově:
+# zkopíruje přesné soubory už publikované verze ze zrcadla Hetzner do latest/ a teprve po kontrole:
+#   1. verze je stabilní vX.Y.Z (prerelease se do latest/ nikdy nepromuje),
+#   2. každý soubor GitLab Release (referenční sada) je na zrcadle pod <verze>/ se stejným sha256,
+#   3. checksums.txt odpovídá binárkám, balíčkům a instalátorům, které uvádí.
+# Nic, co už v latest/ je, se nemaže; přepíšou se jen soubory toho vydání. Nepoužívat jako druhé
+# spuštění release: druhý běh téže verze dá jiné binárky (RELEASE.md).
+# Spuštění: pipeline na větvi main -> job promote-latest (play) s proměnnou PROMOTE_VERSION=vX.Y.Z.
+# Proměnné HETZNER_S3_ACCESS_KEY / HETZNER_S3_SECRET_KEY jsou chráněné (viz RELEASE.md), main musí být chráněná větev.
+promote-latest:
+  extends: [.go-base]
+  stage: publish
+  needs: []
+  interruptible: false
+  resource_group: sencai-agent-release
+  timeout: 15m
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_COMMIT_BRANCH == "main"
+      when: manual
+      allow_failure: true
+  variables:
+    S3_BUCKET: sencai-agent-downloads
+    S3_ENDPOINT: https://hel1.your-objectstorage.com
+    AWS_DEFAULT_REGION: hel1
+    AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+    AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+  script:
+    - |
+      if ! printf '%s' "${PROMOTE_VERSION:-}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+        echo "ERROR: '${PROMOTE_VERSION:-}' is not a stable vX.Y.Z version; a prerelease is never promoted to latest/ (set PROMOTE_VERSION when playing the job)"
+        exit 1
+      fi
+      [ -n "${HETZNER_S3_ACCESS_KEY:-}" ] || { echo "ERROR: HETZNER_S3_ACCESS_KEY is not set (protected variable: run on the protected branch main)"; exit 1; }
+      [ -n "${HETZNER_S3_SECRET_KEY:-}" ] || { echo "ERROR: HETZNER_S3_SECRET_KEY is not set"; exit 1; }
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends awscli jq
+    - export AWS_ACCESS_KEY_ID="$HETZNER_S3_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$HETZNER_S3_SECRET_KEY"
+    # Reference: soubory GitLab Release (generic package registry projektu).
+    - |
+      set -eu
+      mkdir -p ref mirror check
+      API="$CI_API_V4_URL/projects/$CI_PROJECT_ID"
+      curl -fsS --retry 3 --header "JOB-TOKEN: $CI_JOB_TOKEN" "$API/releases/$PROMOTE_VERSION" > release.json
+      jq -r '.assets.links[].name' release.json > ref.list
+      while read -r n; do
+        curl -fsS --retry 3 --header "JOB-TOKEN: $CI_JOB_TOKEN" -o "ref/$n" "$API/packages/generic/sencai-agent/$PROMOTE_VERSION/$n"
+      done < ref.list
+      test "$(ls ref | wc -l)" -ge 20
+      test -s ref/checksums.txt
+    # Stejná verze ze zrcadla Hetzner.
+    - |
+      set -eu
+      for attempt in 1 2 3; do
+        aws --endpoint-url "$S3_ENDPOINT" s3 cp "s3://${S3_BUCKET}/${PROMOTE_VERSION}/" mirror/ --recursive --only-show-errors && break
+        if [ "$attempt" = 3 ]; then echo "ERROR: download from the mirror failed 3 times"; exit 1; fi
+        sleep 5
+      done
+    # Zrcadlo musí být shodné s referenční sadou a s checksums.txt.
+    - |
+      set -eu
+      for f in ref/*; do
+        n=$(basename "$f")
+        test -f "mirror/$n" || { echo "ERROR: $n is missing on the mirror"; exit 1; }
+        [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$(sha256sum "mirror/$n" | cut -d' ' -f1)" ] || { echo "ERROR: $n differs between the GitLab Release and the mirror"; exit 1; }
+      done
+      [ "$(ls mirror | wc -l)" = "$(ls ref | wc -l)" ] || { echo "ERROR: the mirror has a different number of files than the GitLab Release"; exit 1; }
+      (cd mirror && sha256sum -c checksums.txt)
+      for f in mirror/*.sig; do test -s "$f"; done
+      echo "all $(ls ref | wc -l) files identical, checksums.txt matches"
+    # Nahrává se zkontrolovaná lokální kopie, ne server-side kopie toho, co je na zrcadle teď.
+    - |
+      set -eu
+      for attempt in 1 2 3; do
+        aws --endpoint-url "$S3_ENDPOINT" s3 cp mirror/ "s3://${S3_BUCKET}/latest/" --recursive --only-show-errors --cache-control "no-cache" && break
+        if [ "$attempt" = 3 ]; then echo "ERROR: upload to latest/ failed 3 times; play this job again"; exit 1; fi
+        sleep 5
+      done
+    # latest/ tak, jak ho vidí zákazník (anonymně přes HTTPS).
+    - |
+      set -eu
+      BASE="https://${S3_BUCKET}.hel1.your-objectstorage.com/latest"
+      for f in mirror/*; do
+        n=$(basename "$f")
+        curl -fsS --retry 3 -o "check/$n" "$BASE/$n"
+        [ "$(sha256sum "check/$n" | cut -d' ' -f1)" = "$(sha256sum "mirror/$n" | cut -d' ' -f1)" ] || { echo "ERROR: latest/$n does not match $PROMOTE_VERSION"; exit 1; }
+      done
+      echo "latest/ now serves $PROMOTE_VERSION ($(ls check | wc -l) files identical)"

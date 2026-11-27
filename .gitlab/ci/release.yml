@@ -1,0 +1,490 @@
+# Tagový release sencai-agent (dřívější GitHub Actions release.yml). Přehled postupu, požadované
+# CI proměnné a jednorázové nastavení GCP: RELEASE.md, sekce "GitLab".
+#
+# TRIGGER: tag `vX.Y.Z[-pre]` NEBO ruční pipeline s proměnnou VERSION (UI "Run pipeline" nebo
+# API). Žádný trigger z pushe do větve ani z merge requestu: vydání je vědomý akt.
+#
+# POZOR NA [skip ci]: každý commit v tomto repu ho nese (commit-msg hook ho přidává) a GitLab
+# nespustí pipeline pro commit, jehož zpráva ho obsahuje (celá zpráva, ne jen první řádek),
+# a to ani při pushi tagu na takový commit. Proto je spolehlivá cesta RUČNÍ pipeline NA TAGU:
+#
+#   curl --request POST --header "PRIVATE-TOKEN: <token>" \
+#        "https://gitlab.livesystems.cz/api/v4/projects/sencai%2Fsencai-agent/pipeline?ref=v0.3.0&variables[][key]=VERSION&variables[][value]=v0.3.0"
+#
+# (nebo UI: CI/CD > Pipelines > Run pipeline > ref v0.3.0 > proměnná VERSION=v0.3.0).
+# `ref` rozhoduje, který commit se staví; VERSION, jak se artefakty jmenují a jak se jmenuje
+# release. Stabilní verze musí běžet na vlastním tagu (kontrola v release-build); prerelease smí
+# z kterékoli CHRÁNĚNÉ reference.
+#
+# Řetěz: release-build (kontroly, build, balíčky, SBOM, checksums) -> release-sign (KMS podpis,
+# ověření zákaznickým příkazem, kontrola úplnosti) -> release-images (image + podpis podle digestu)
+# -> release-publish (GitLab Release, zrcadlo Hetzner, /latest/ jen u stabilní verze).
+#
+# NEEXISTUJE nepodepsaná cesta. Když se nedá podepsat, release SELŽE a nepublikuje nic: binárka
+# běží jako root na zákaznických strojích a nepodepsané stažení je supply-chain kompromitace.
+
+.rules-release:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/
+    - if: $VERSION && ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "trigger")
+
+# Připnutý cosign v2 (stejná řada jako dřív sigstore/cosign-installer@v3). Verifikátory
+# (install.sh, internal/update/updater.go) volají holý `cosign verify-blob --key ... --signature ...`;
+# v2 podpis do tlogu, který takový příkaz vyžaduje. Při změně verze přeměřit proti install.sh a updateru
+# (cosign v3 má jiný výchozí formát podpisu), ne přepínat na nejnovější.
+.cosign-setup:
+  script:
+    - command -v curl >/dev/null 2>&1 || apk add --no-cache curl ca-certificates
+    - |
+      set -eu
+      COSIGN_VERSION=v2.6.5
+      COSIGN_SHA256=c3b4f5410e608af03a5eb0aaac84a4313d8da131248e08ff1759ac70c79d1644
+      curl -fsSL -o /usr/local/bin/cosign "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+      echo "${COSIGN_SHA256}  /usr/local/bin/cosign" | sha256sum -c -
+      chmod +x /usr/local/bin/cosign
+      cosign version
+
+# Přihlášení ke GCP bez uloženého klíče: GitLab vydá OIDC token (id_tokens), Workload Identity
+# Federation ho vymění za krátkodobý přístup k servisnímu účtu. ADC soubor typu external_account
+# je to, co `google-github-actions/auth` dělal na GitHubu; čte ho cosign (gcpkms://).
+# Audience tokenu je pevný řetězec, který musí být v WIF provideru v --allowed-audiences.
+.gcp-adc:
+  script:
+    - |
+      set -eu
+      umask 077
+      printf '%s' "$GCP_ID_TOKEN" > /tmp/gcp-oidc-token
+      cat > /tmp/gcp-adc.json <<EOF
+      {
+        "type": "external_account",
+        "audience": "//iam.googleapis.com/${GCP_WORKLOAD_IDENTITY_PROVIDER}",
+        "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+        "token_url": "https://sts.googleapis.com/v1/token",
+        "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${GCP_SERVICE_ACCOUNT_EMAIL}:generateAccessToken",
+        "credential_source": { "file": "/tmp/gcp-oidc-token", "format": { "type": "text" } }
+      }
+      EOF
+      export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp-adc.json
+
+.release-base:
+  extends: [.go-base, .rules-release]
+  interruptible: false
+  resource_group: sencai-agent-release
+  variables:
+    # Podpis klíčem v GCP KMS, NE keyless/OIDC cosign. Keyless by publikoval identitu repa a workflow
+    # do veřejného Rekor logu a vyžadoval online Rekor + ověření řetězu certifikátů při každé kontrole;
+    # cosign.pub je naopak stabilní kotva, kterou si zákazník stáhne jednou a připne. Podpis klíčem
+    # zveřejní jen digest artefaktu, podpis a veřejný klíč.
+    KMS_KEY_URI: gcpkms://projects/sencaispace/locations/europe-west3/keyRings/sencai-release/cryptoKeys/agent-signing/cryptoKeyVersions/1
+    # Veřejné zrcadlo: Hetzner Object Storage (z GCS přesunuto 2026-11-05). Podpisový klíč zůstává v GCP KMS.
+    S3_BUCKET: sencai-agent-downloads
+    S3_ENDPOINT: https://hel1.your-objectstorage.com
+    # Image jdou do registry tohoto GitLab projektu (dřív ghcr.io/sencai-space/...).
+    IMAGE: $CI_REGISTRY_IMAGE
+    K8S_IMAGE: $CI_REGISTRY_IMAGE/sencai-k8s-agent
+
+# --- 1. kontroly, build, balíčky, SBOM, checksums --------------------------------
+
+release-build:
+  extends: [.release-base]
+  stage: release
+  timeout: 30m
+  script:
+    # Brána 1: bez podpisových a publikačních přístupů se nezačne nic stavět. Čtení přes
+    # printenv, ne přes `rules: if:`, aby chyběl-li secret, bylo to vidět jako chyba, ne jako job, který tiše zmizel.
+    # Proměnné musí být CHRÁNĚNÉ (jen chráněné větve a tagy): na nechráněné referenci tu nebudou.
+    - |
+      set -eu
+      missing=0
+      for v in GCP_WORKLOAD_IDENTITY_PROVIDER GCP_SERVICE_ACCOUNT_EMAIL HETZNER_S3_ACCESS_KEY HETZNER_S3_SECRET_KEY; do
+        [ -n "$(printenv "$v" || true)" ] || { echo "ERROR: CI variable $v is not set (it is Protected: the pipeline must run on a protected tag or branch)"; missing=1; }
+      done
+      if [ "$missing" -ne 0 ]; then
+        echo "ERROR: Release aborted BEFORE building anything. The agent binary runs as root on customer hosts and is never published unsigned. See RELEASE.md, section GitLab."
+        exit 1
+      fi
+      [ "${CI_COMMIT_REF_PROTECTED:-}" = "true" ] || { echo "ERROR: a release runs only on a protected tag or branch (ref ${CI_COMMIT_REF_NAME} is not protected; protect the v* tags)"; exit 1; }
+      echo "Signing credentials present."
+    # Verzi se určí jednou. VERSION (ruční pipeline) má přednost před jménem tagu.
+    - |
+      set -eu
+      V="${VERSION:-${CI_COMMIT_TAG:-}}"
+      if ! printf '%s' "$V" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+        echo "ERROR: Version '$V' is not a valid release version (expected vMAJOR.MINOR.PATCH[-prerelease])."
+        exit 1
+      fi
+      # Stabilní verze se promuje do /latest/ a dostane ji každá nová instalace, takže kód za ní
+      # musí být kód jejího tagu. Ruční pipeline na větvi s VERSION=v1.2.3 by jinak vydala špičku větve jako v1.2.3.
+      if ! printf '%s' "$V" | grep -q -- '-'; then
+        if [ "${CI_COMMIT_TAG:-}" != "$V" ]; then
+          echo "ERROR: Stable release $V must be built from its own tag (run the pipeline on ref $V); this run is on '${CI_COMMIT_REF_NAME}'."
+          exit 1
+        fi
+        STABLE=true
+      else
+        # Prerelease nikdy nepřepíše /latest/, kam míří výchozí install.sh.
+        STABLE=false
+        echo "Prerelease $V: /latest/ will NOT be updated."
+      fi
+      # Debian/RPM verze nesmí mít úvodní "v".
+      printf 'REL_VERSION=%s\nREL_NUMERIC=%s\nREL_STABLE=%s\n' "$V" "${V#v}" "$STABLE" > release.env
+      cat release.env
+    # Brána 2: vet a testy PŘED buildem a podpisem (stejné kroky jako CI, včetně root-only testů).
+    # Klíče příkazů flotily musí být produkční; FLEET_ALLOW_TEST_KEYS=true (CI proměnná) to
+    # povolí jen pro pre-produkční tag.
+    - bash scripts/check-fleet-keys.sh --release
+    - go vet ./...
+    - go test ./... -timeout 120s
+    - test "$(id -u)" = "0"
+    - SENCAI_REQUIRE_ROOT_TESTS=1 go test ./internal/secretdelivery/... ./internal/fleetsig/... ./cmd/... -count=1 -timeout 120s
+    # Build: jen linux/amd64 + arm64 (systemd démon; install.sh mapuje jen x86_64/aarch64).
+    - |
+      set -eu
+      . ./release.env
+      mkdir -p dist
+      # Agent v command_signing "auto" se od tohoto okamžiku (čas buildu + 30 dní) chová jako "required":
+      # okno, ve kterém by brána mohla podávat nezamčenému agentovi nepodepsané příkazy, má pevný konec.
+      AUTO_SUNSET="$(( $(date +%s) + 30 * 86400 ))"
+      for arch in amd64 arm64; do
+        CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build \
+          -ldflags="-s -w -X github.com/sencai/sencai-agent/cmd.AgentVersion=${REL_VERSION} -X github.com/sencai/sencai-agent/internal/fleetsig.autoSunsetUnixStr=${AUTO_SUNSET}" \
+          -o "dist/sencai-agent-linux-${arch}" .
+      done
+      ls -l dist/
+    # DEV REFERENCE BUILD (scripts/build-dev-reference.sh, Go tag devtrust) nese vývojový klíč flotily.
+    # Nic tady ten tag nenastavuje; tento krok zaručí, že zatoulané GOFLAGS, vývojový klíč ve stromu
+    # nebo vývojová verze se do podepsaného vydání nikdy nedostanou.
+    - bash scripts/check-no-dev-reference.sh --tree dist/sencai-agent-linux-amd64 dist/sencai-agent-linux-arm64
+    # Distro balíčky: připnutý tarball s připnutým SHA-256, ne `curl | sh`.
+    - |
+      set -eu
+      NFPM_VERSION=2.37.1
+      NFPM_SHA256=3e1fe85c9a224a221c64cf72fc19e7cd6a0a51a5c4f4b336e3b8eccd417116a3
+      curl -fsSL -o /tmp/nfpm.tar.gz \
+        "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+      echo "${NFPM_SHA256}  /tmp/nfpm.tar.gz" | sha256sum -c -
+      tar -xzf /tmp/nfpm.tar.gz -C /usr/local/bin nfpm
+      nfpm --version
+    - |
+      set -eu
+      . ./release.env
+      chmod +x scripts/postinstall.sh scripts/preremove.sh
+      for arch in amd64 arm64; do
+        # nfpm.yaml balí ./sencai-agent a čte ${NFPM_ARCH} a ${VERSION} z prostředí; VERSION musí být
+        # číselná (proměnná VERSION z ruční pipeline nese úvodní "v", proto se tu přepisuje).
+        cp "dist/sencai-agent-linux-${arch}" ./sencai-agent
+        VERSION="${REL_NUMERIC}" NFPM_ARCH="${arch}" nfpm package --packager deb --target "dist/sencai-agent_${REL_NUMERIC}_${arch}.deb"
+        VERSION="${REL_NUMERIC}" NFPM_ARCH="${arch}" nfpm package --packager rpm --target "dist/sencai-agent_${REL_NUMERIC}_${arch}.rpm"
+      done
+      rm -f ./sencai-agent
+      ls -l dist/
+    # SBOM vzniká PŘED checksums, takže ho checksums.txt pokrývá a podepíše se jako vše ostatní
+    # (dřív vznikal po podpisu a vycházel nepodepsaný a bez checksumu). Syft je připnutý SHA-256.
+    - |
+      set -eu
+      SYFT_VERSION=1.57.2
+      SYFT_SHA256=ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
+      curl -fsSL -o /tmp/syft.tar.gz \
+        "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+      echo "${SYFT_SHA256}  /tmp/syft.tar.gz" | sha256sum -c -
+      tar -xzf /tmp/syft.tar.gz -C /usr/local/bin syft
+      SYFT_CHECK_FOR_APP_UPDATE=false syft scan "file:dist/sencai-agent-linux-amd64" -o "spdx-json=dist/sbom.spdx.json"
+      [ -s dist/sbom.spdx.json ] || { echo "ERROR: empty SBOM"; exit 1; }
+    - |
+      set -eu
+      # install.sh se zrcadlí do bucketu; zákazníci ho odtamtud stahují přes curl.
+      cp install.sh dist/install.sh
+      # Kontrola před instalací pro on-premise hosty (jen čtení), zrcadlená vedle install.sh.
+      cp scripts/onprem-preflight.sh dist/onprem-preflight.sh
+      cd dist
+      # Holá jména souborů, bez prefixu ./: install.sh greppuje manifest podle jména binárky a bere pole 1.
+      sha256sum sencai-agent-linux-* sencai-agent_*.deb sencai-agent_*.rpm \
+                sbom.spdx.json install.sh onprem-preflight.sh > checksums.txt
+      cat checksums.txt
+  artifacts:
+    expire_in: 14 days
+    paths:
+      - dist/
+      - release.env
+    reports:
+      dotenv: release.env
+
+# --- 2. podpis KMS, ověření, kontrola úplnosti ---------------------------------------
+
+release-sign:
+  extends: [.release-base]
+  stage: release
+  needs: [release-build]
+  timeout: 20m
+  id_tokens:
+    GCP_ID_TOKEN:
+      aud: https://gitlab.livesystems.cz/sencai/sencai-agent-release
+  before_script:
+    - !reference [.cosign-setup, script]
+    - !reference [.gcp-adc, script]
+  script:
+    - |
+      set -eu
+      export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp-adc.json
+      cosign public-key --key "${KMS_KEY_URI}" > dist/cosign.pub
+      echo "--- cosign.pub ---"; cat dist/cosign.pub
+      # Prázdný nebo krátký soubor by udělal každé další ověření triviální, takže se kontroluje, že jde o PEM.
+      grep -q "BEGIN PUBLIC KEY" dist/cosign.pub \
+        || { echo "ERROR: cosign.pub is not a PEM public key -- KMS export failed"; exit 1; }
+    # Brána: dodávaní agenti musí připínat klíč, kterým se tohle vydání podepisuje. Self-updater
+    # a install.sh ověřují proti klíči zkompilovanému/připnutému v nich (internal/update/cosign.pub,
+    # install.sh), ne proti klíči staženému z bucketu. Liší-li se klíč v KMS od připnutého (rotace bez
+    # mezivydání popsaného v RELEASE.md, zástupný klíč, překlep), každý agent ve flotě by toto vydání
+    # odmítl, takže se zastavíme dřív, než se cokoli podepíše nebo publikuje.
+    - bash scripts/check-pinned-key.sh dist/cosign.pub
+    # Podpis. Výchozí --tlog-upload (true) je ZÁMĚRNÝ, nepřidávat --tlog-upload=false. Oba verifikátory
+    # (install.sh, internal/update/updater.go) běží holé `cosign verify-blob --key ... --signature ...`
+    # bez --insecure-ignore-tlog a cosign v2 v tomto režimu vyžaduje záznam v transparency logu.
+    # Podpis bez tlogu by v CI vypadal v pořádku a na každém zákaznickém stroji selhal.
+    - |
+      set -eu
+      export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp-adc.json
+      cd dist
+      # Explicitní jména binárek, NE `sencai-agent-linux-*`: jakmile existuje první .sig, ten glob chytí
+      # i `sencai-agent-linux-amd64.sig` a ověření by hledalo `...sig.sig`.
+      for f in sencai-agent-linux-amd64 sencai-agent-linux-arm64 \
+               sencai-agent_*.deb sencai-agent_*.rpm \
+               sbom.spdx.json install.sh onprem-preflight.sh checksums.txt; do
+        echo "signing ${f}"
+        cosign sign-blob --yes --key "${KMS_KEY_URI}" \
+          --output-signature "${f}.sig" "${f}"
+        # Nulový podpis by prošel pozdějším ověřením proti rozbitému buildu cosign; tady se odmítne.
+        [ -s "${f}.sig" ] || { echo "ERROR: empty signature for ${f}"; exit 1; }
+      done
+    # Brána: ověření přesně tak, jak ho udělá zákazník. Ověřuje se EXPORTOVANÝM VEŘEJNÝM KLÍČEM (soubor)
+    # a stejnou příkazovou řádkou jako install.sh a self-updater, ne URI klíče v KMS (to by se znovu
+    # přihlašovalo ke GCP a nedokázalo by nic o tom, co si zákazník může ověřit).
+    - |
+      set -eu
+      cd dist
+      failed=0
+      for f in sencai-agent-linux-amd64 sencai-agent-linux-arm64 \
+               sencai-agent_*.deb sencai-agent_*.rpm \
+               sbom.spdx.json install.sh onprem-preflight.sh checksums.txt; do
+        if cosign verify-blob --key cosign.pub --signature "${f}.sig" "${f}"; then
+          echo "OK  ${f}"
+        else
+          echo "ERROR: signature verification FAILED for ${f}"
+          failed=1
+        fi
+      done
+      [ "$failed" -eq 0 ] || { echo "ERROR: Refusing to publish: at least one artifact does not verify against the published public key."; exit 1; }
+    - |
+      set -eu
+      . ./release.env
+      cd dist
+      expected="sencai-agent-linux-amd64 sencai-agent-linux-arm64
+                sencai-agent_${REL_NUMERIC}_amd64.deb sencai-agent_${REL_NUMERIC}_arm64.deb
+                sencai-agent_${REL_NUMERIC}_amd64.rpm sencai-agent_${REL_NUMERIC}_arm64.rpm
+                checksums.txt cosign.pub sbom.spdx.json install.sh onprem-preflight.sh"
+      missing=0
+      for f in $expected; do
+        [ -s "$f" ] || { echo "ERROR: missing or empty artifact: $f"; missing=1; }
+        case "$f" in
+          cosign.pub) ;;   # klíč se sám sebou nepodepisuje
+          *) [ -s "${f}.sig" ] || { echo "ERROR: missing signature: ${f}.sig"; missing=1; } ;;
+        esac
+      done
+      [ "$missing" -eq 0 ] || exit 1
+      echo "All expected artifacts present and signed."
+  after_script:
+    - rm -f /tmp/gcp-oidc-token /tmp/gcp-adc.json
+  artifacts:
+    expire_in: 30 days
+    paths:
+      - dist/
+      - release.env
+    reports:
+      dotenv: release.env
+
+# --- 3. kontejnerové image (před jakýmkoli zákaznickým stažením) ----------------------
+# Image se pushne a podepíše dřív, než se cokoli zákaznického zveřejní, aby chyba registry nebo
+# podpisu nenechala viditelné půl vydání.
+#
+# In-cluster Kubernetes agent (cmd/k8sagent) je druhý image téhož repa a téhož vydání (VULN-13). Běží
+# v podu s ClusterRole, takže to, co pod tahá, musí být verze, kterou někdo vydal, podepsaná stejným KMS
+# klíčem a ověřitelná stejným cosign.pub. Tag verze je neměnný konvencí (verze se publikuje jednou, viz RELEASE.md).
+# Dřívější GHCR proměnná K8S_IMAGE_RELEASE_ENABLED hlídala problém s právem zápisu do GHCR balíčku, který v GitLab
+# registry neexistuje; k8s image se tu proto vydává vždy, vypnout ho jde jen K8S_IMAGE_RELEASE_ENABLED=false.
+
+release-images:
+  extends: [.release-base]
+  stage: release
+  needs: [release-sign]
+  timeout: 30m
+  image: docker:27
+  id_tokens:
+    GCP_ID_TOKEN:
+      aud: https://gitlab.livesystems.cz/sencai/sencai-agent-release
+  variables:
+    DOCKER_CONFIG: $CI_PROJECT_DIR/.docker
+  before_script:
+    - !reference [.cosign-setup, script]
+    - !reference [.gcp-adc, script]
+  script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - |
+      set -eu
+      . ./release.env
+      export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp-adc.json
+      # Stejný sunset jako binárky vydání (viz release-build): čas buildu + 30 dní.
+      AUTO_SUNSET="$(( $(date +%s) + 30 * 86400 ))"
+      docker build --build-arg AGENT_VERSION="${REL_VERSION}" --build-arg AUTO_SUNSET="${AUTO_SUNSET}" \
+        --label "org.opencontainers.image.source=${CI_PROJECT_URL}" --label "org.opencontainers.image.revision=${CI_COMMIT_SHA}" \
+        -t "${IMAGE}:${REL_VERSION}" -f Dockerfile .
+      docker push "${IMAGE}:${REL_VERSION}"
+      DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}:${REL_VERSION}")
+      echo "Signing ${DIGEST}"
+      cosign sign --yes --key "${KMS_KEY_URI}" "${DIGEST}"
+      cosign verify --key dist/cosign.pub "${DIGEST}"
+      echo "IMAGE_DIGEST=${DIGEST}" > images.env
+    - |
+      set -eu
+      . ./release.env
+      export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp-adc.json
+      if [ "${K8S_IMAGE_RELEASE_ENABLED:-true}" = "false" ]; then
+        echo "Kubernetes agent image NOT released (K8S_IMAGE_RELEASE_ENABLED=false)."
+        exit 0
+      fi
+      docker build --build-arg AGENT_VERSION="${REL_VERSION}" \
+        --label "org.opencontainers.image.source=${CI_PROJECT_URL}" --label "org.opencontainers.image.revision=${CI_COMMIT_SHA}" \
+        -t "${K8S_IMAGE}:${REL_VERSION}" -f Dockerfile.k8sagent .
+      docker push "${K8S_IMAGE}:${REL_VERSION}"
+      DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${K8S_IMAGE}:${REL_VERSION}")
+      echo "Signing ${DIGEST}"
+      cosign sign --yes --key "${KMS_KEY_URI}" "${DIGEST}"
+      cosign verify --key dist/cosign.pub "${DIGEST}"
+      echo "K8S_DIGEST=${DIGEST}" >> images.env
+  after_script:
+    - docker logout "$CI_REGISTRY" || true
+    - rm -f /tmp/gcp-oidc-token /tmp/gcp-adc.json
+    - docker rmi "${IMAGE}:${REL_VERSION}" "${K8S_IMAGE}:${REL_VERSION}" 2>/dev/null || true
+  artifacts:
+    expire_in: 30 days
+    paths:
+      - images.env
+    reports:
+      dotenv: images.env
+
+# --- 4. publikace: GitLab Release, zrcadlo Hetzner, /latest/ ---------------------------------
+# GitLab repo je soukromé, takže soubory GitLab Release (generic package registry) vidí jen členové
+# a zrcadlo Hetzner je JEDINÁ anonymní distribuční cesta: na ni míří install.sh, self-updater i web,
+# a je to jediné místo, kde spolu leží binárka, checksums.txt, .sig soubory a cosign.pub pro jedno ověření.
+#
+# Fleet rollout NENÍ automatický. Starý workflow končil POSTem agent-update-policy do Strapi s
+# API tokenem; Strapi je od 2026-07-30 pryč a Go náhrada (POST /api/v1/agent-update-policies) vyžaduje
+# skutečné Keycloak JWT platformního admina, které CI nemá a mít nemá. Rozeslat update na všechny zákaznické
+# hosty je privilegovaný akt člověka, ne něco, co spustí tag. Návod je v release-summary.md.
+
+release-publish:
+  extends: [.release-base]
+  stage: publish
+  needs: [release-sign, release-images]
+  timeout: 30m
+  variables:
+    AWS_DEFAULT_REGION: hel1
+    AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+    AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends awscli jq
+  script:
+    # GitLab Release. Soubory se nahrají do generic package registry projektu (stejné jméno souboru,
+    # verze = verze vydání) a připojí se k Release jako odkazy. Tag, který ještě neexistuje (prerelease z větve),
+    # GitLab vytvoří na commitu pipeline. Existující Release téže verze = chyba (verze se nepublikuje dvakrát).
+    - |
+      set -eu
+      . ./release.env
+      API="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}"
+      PKG="${API}/packages/generic/sencai-agent/${REL_VERSION}"
+      for f in dist/*; do
+        n=$(basename "$f")
+        curl -fsS --retry 3 --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "$f" "${PKG}/${n}" > /dev/null
+        echo "uploaded ${n}"
+      done
+      { for f in dist/*; do
+          n=$(basename "$f")
+          jq -n --arg n "$n" --arg u "${PKG}/${n}" '{name:$n, url:$u, direct_asset_path:("/"+$n), link_type:"package"}'
+        done
+        jq -n --arg u "https://${S3_BUCKET}.hel1.your-objectstorage.com/${REL_VERSION}/" '{name:"Public download mirror (anonymous)", url:$u, link_type:"other"}'
+      } | jq -s . > links.json
+      KIND="release"; [ "${REL_STABLE}" = "true" ] || KIND="prerelease, not promoted to /latest/"
+      DESC="sencai-agent ${REL_VERSION}: ${KIND}. All artifacts are signed with the GCP KMS key agent-signing; verify with cosign.pub as described in RELEASE.md, section 3. Changes: CHANGELOG.md."
+      jq -n --arg tag "${REL_VERSION}" --arg ref "${CI_COMMIT_SHA}" --arg name "sencai-agent ${REL_VERSION}" --arg desc "$DESC" --slurpfile links links.json \
+        '{name:$name, tag_name:$tag, ref:$ref, description:$desc, assets:{links:$links[0]}}' > release-request.json
+      curl -fsS --retry 3 --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --header "Content-Type: application/json" \
+        --data @release-request.json "${API}/releases" > /dev/null
+      echo "GitLab Release ${REL_VERSION} created."
+    # Veřejné zrcadlo. Pokaždé stejné soubory, takže opakování nemůže vyrobit jiný artefakt
+    # (v0.3.6 jednou selhalo na přechodné chybě propustnosti).
+    - |
+      set -eu
+      . ./release.env
+      export AWS_ACCESS_KEY_ID="${HETZNER_S3_ACCESS_KEY}" AWS_SECRET_ACCESS_KEY="${HETZNER_S3_SECRET_KEY}"
+      for attempt in 1 2 3; do
+        aws --endpoint-url "$S3_ENDPOINT" s3 cp dist/ "s3://${S3_BUCKET}/${REL_VERSION}/" --recursive --only-show-errors && break
+        if [ "$attempt" = 3 ]; then exit 1; fi
+        sleep 5
+      done
+    # /latest/ jen u stabilní verze. no-cache: /latest/ přepisuje každé stabilní vydání a install.sh si ho
+    # bere podle jména, takže cache, která přežije upload, by dál servírovala předchozí instalátor a binárku.
+    - |
+      set -eu
+      . ./release.env
+      export AWS_ACCESS_KEY_ID="${HETZNER_S3_ACCESS_KEY}" AWS_SECRET_ACCESS_KEY="${HETZNER_S3_SECRET_KEY}"
+      if [ "${REL_STABLE}" != "true" ]; then echo "Prerelease: /latest/ untouched."; exit 0; fi
+      for attempt in 1 2 3; do
+        aws --endpoint-url "$S3_ENDPOINT" s3 cp dist/ "s3://${S3_BUCKET}/latest/" --recursive --only-show-errors --cache-control "no-cache" && break
+        if [ "$attempt" = 3 ]; then exit 1; fi
+        sleep 5
+      done
+    # Shrnutí (dřívější $GITHUB_STEP_SUMMARY): do logu a do release-summary.md.
+    - |
+      set -eu
+      . ./release.env
+      AMD64_SHA=$(grep ' sencai-agent-linux-amd64$' dist/checksums.txt | cut -d' ' -f1)
+      ARM64_SHA=$(grep ' sencai-agent-linux-arm64$' dist/checksums.txt | cut -d' ' -f1)
+      {
+        echo "## sencai-agent ${REL_VERSION} published"
+        echo
+        echo "All artifacts signed with GCP KMS \`agent-signing\` and verified against the published public key."
+        echo
+        echo "| Artifact | SHA-256 |"
+        echo "|---|---|"
+        echo "| sencai-agent-linux-amd64 | \`${AMD64_SHA}\` |"
+        echo "| sencai-agent-linux-arm64 | \`${ARM64_SHA}\` |"
+        echo
+        echo "Image: \`${IMAGE_DIGEST:-}\`"
+        if [ -n "${K8S_DIGEST:-}" ]; then
+          echo "Kubernetes agent image (signed with the same key): \`${K8S_DIGEST}\`"
+        else
+          echo "Kubernetes agent image: NOT published by this release (K8S_IMAGE_RELEASE_ENABLED=false)"
+        fi
+        echo "Stable (promoted to /latest/): \`${REL_STABLE}\`"
+        echo
+        echo "### Remaining manual step"
+        echo
+        echo "Fleet rollout is NOT automatic. To offer this version to agents, sign in as a platform admin and create an agent-update-policy (\`POST /api/v1/agent-update-policies\`) with:"
+        echo
+        echo '```json'
+        echo "{"
+        echo "  \"version\": \"${REL_VERSION}\","
+        echo "  \"binaryUrl\": \"https://sencai-agent-downloads.hel1.your-objectstorage.com/${REL_VERSION}/sencai-agent-linux-amd64\","
+        echo "  \"binarySha256\": \"${AMD64_SHA}\","
+        echo "  \"cosignSignature\": \"<contents of sencai-agent-linux-amd64.sig>\","
+        echo "  \"sbomUrl\": \"https://sencai-agent-downloads.hel1.your-objectstorage.com/${REL_VERSION}/sbom.spdx.json\","
+        echo "  \"status\": \"staged\","
+        echo "  \"currentRing\": \"ring1\""
+        echo "}"
+        echo '```'
+      } | tee release-summary.md
+  artifacts:
+    expire_in: 90 days
+    paths:
+      - release-summary.md
