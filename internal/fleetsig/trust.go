@@ -35,6 +35,24 @@ func (v *Verifier) rootsOf(extra []ExtraKey, revoked []string) map[string]bool {
 	return m
 }
 
+// generalCommandKeys counts the command keys that can sign the general kinds (exec, runbook, patch, ...): the compiled-in command
+// keys and the added unscoped ones, none of them revoked. A scoped key (the short JIT quarantine key, a dedicated key of the fix
+// kinds) is not one of them: it signs only the kinds its scope names.
+func (v *Verifier) generalCommandKeys(extra []ExtraKey, revoked []string) int {
+	n := 0
+	for _, k := range v.keys.CommandKeys() {
+		if !contains(revoked, k.KID) {
+			n++
+		}
+	}
+	for _, e := range extra {
+		if e.Role == string(RoleCommand) && len(e.Scope) == 0 && !contains(revoked, e.Kid) {
+			n++
+		}
+	}
+	return n
+}
+
 // processTrust applies a verified trust_update body. The signature(s) have been
 // verified by the caller; nsig is the number of distinct root signatures.
 func (v *Verifier) processTrust(a *attempt, pm map[string]json.RawMessage, payload []byte, kid string, k *Key, nsig int, nowEff int64) Result {
@@ -156,12 +174,15 @@ func (v *Verifier) processTrust(a *attempt, pm map[string]json.RawMessage, paylo
 			restrictive = false
 		}
 	}
-	// SEC-89 N3, decided NOT to change: one root may revoke a command key, including the last one. That is the pinned behaviour of
-	// the normative vector V33 (trust-restrictive-one-sig-n2, shared byte for byte with the backend and the gateway), and it is the
-	// point of the restrictive class: the answer to a stolen command key must not wait for a second signature. A single root that
-	// is itself compromised can therefore stop the commands of every agent that trusts it (not run anything: commands only ever
-	// need MORE trust, never less). The agents are brought back by a new two-root update that adds a command key; the roots are the
-	// recovery and stay out of reach of the revocation.
+	// SEC-93 (owner decision 2026-11-27, replaces the SEC-89 N3 decision "one root may revoke the last command key"): an update that
+	// leaves the agent with NO general command key where it had one is not restrictive, whoever it names. One root signature would
+	// let a single compromised root take every command away from the agents that trust it; it now takes min(2, n) different roots,
+	// like any change that widens power. A stolen command key is still answered by one signature while another command key remains
+	// (V33: revoking `old`), and a stolen ONLY key by a two-root update that adds its successor (that update is not restrictive
+	// either way, and the revocation rides with it). The roots stay out of reach of the revocation.
+	if restrictive && v.generalCommandKeys(st.Trust.Extra, st.Trust.Revoked) > 0 && v.generalCommandKeys(adds, newRevoked) == 0 {
+		restrictive = false
+	}
 	nBefore := 0
 	for kidR := range oldRoots {
 		if v.keys.Has(kidR) {

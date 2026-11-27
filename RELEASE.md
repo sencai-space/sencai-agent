@@ -396,7 +396,7 @@ image, not built by `.gitlab/ci/release.yml`, not in sencai-backend.
    Check that the printed `add` kid is the kid of the key's owner, and note the printed payload sha256.
    For a later update use `--epoch N --carry-keys-from <previous trust-update.json>`; without it `build`
    refuses, because an update replaces the keys added by earlier ones. To retire a key add `--revoke <kid>`
-   (a revocation-only update needs one root, but keep both signatures for the record). If the update would leave
+   (a revocation-only update needs one root, unless it would leave the agent with no general command key: then two roots sign, SEC-93; keep both signatures for the record in any case). If the update would leave
    fewer than two roots (retiring a lost root without a replacement), `build` refuses unless you add a replacement
    root (`--add-key file=NEW-ROOT.pub,role=root`) or say `--i-understand-single-root`: with one root left the agent
    takes the next change of trust, even a new command key, on ONE signature.

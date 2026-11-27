@@ -27,7 +27,8 @@ the fleet runs, or pass `--roots` with the PEM file of the roots the agents real
 - A `signed_command` frame whose payload has `kind: trust_update`, an `epoch`, a list of key ids
   to **revoke** and a list of keys to **add** (`add_keys`).
 - Signed by **two different roots** (the first one is the *primary* signature, the others are
-  *cosignatures*). Exceptions that need only one root: an update that only revokes keys, and one that only
+  *cosignatures*). Exceptions that need only one root: an update that only revokes keys (but not one that would leave
+  the agent with NO general command key: revoking the last one takes two roots, SEC-93), and one that only
   adds command keys limited to `quarantine`/`quarantine_release` and valid for at most one hour.
 - **The epoch only goes up.** An agent refuses an epoch not greater than the one it applied
   (`stale_epoch`), and the same epoch with different content too. Repeating the very same update is

@@ -300,8 +300,8 @@ func TestRevokingTheKeyThatSetTheStateDropsTheState(t *testing.T) {
 		t.Fatal("setup: exec expected")
 	}
 	// Revoke the command key: a caps lease it set is no longer trusted, and a
-	// poisoned hw it left behind goes with it.
-	if r := e.v.Process(e.auth.trustFrame(t, 1, []string{e.auth.cmdKID}, nil, e.auth.root)); !r.Accepted {
+	// poisoned hw it left behind goes with it. It is the ONLY command key, so two roots sign (SEC-93).
+	if r := e.v.Process(e.auth.trustFrame(t, 1, []string{e.auth.cmdKID}, nil, e.auth.root, e.auth.root2)); !r.Accepted {
 		t.Fatalf("revocation refused: %v", r)
 	}
 	if got := e.v.EffectiveCaps(); len(got) != 1 || got[0] != "monitor" {
