@@ -781,19 +781,19 @@ so a test can assert that no full Secret read happened. The production
 
 ## Supply-chain security
 
-### Distribution: private repo + public GCS mirror
+### Distribution: private repo + public download mirror
 
 **The `sencai-agent` source repository is private.** What ships to
 customers is the **build**, not the source: signed binaries,
 `checksums.txt`, `.sig` signature files, `cosign.pub`, and `install.sh`
-are mirrored to a public GCS bucket on every tagged release. That mirror
+are mirrored to a public Hetzner Object Storage bucket on every tagged release. That mirror
 is the only way a customer actually obtains this agent — GitLab Releases
 of a private project aren't anonymously downloadable, which is the reason
 this mirror exists at all.
 
-`install.sh` and this document both point at the public GCS bucket
-`gs://sencai-agent-downloads`
-(`https://storage.googleapis.com/sencai-agent-downloads`), which
+`install.sh` and this document both point at the public bucket
+`sencai-agent-downloads` on Hetzner Object Storage
+(`https://sencai-agent-downloads.hel1.your-objectstorage.com`, moved from GCS on 2026-11-05), which
 `.gitlab/ci/release.yml` mirrors on every tagged release — it's where the binaries,
 `checksums.txt`, `.sig` files, and `cosign.pub` all live together for a
 single place to verify from. Layout: `/v<version>/<artifact>` plus a
@@ -801,13 +801,14 @@ copy in `/latest/` (binaries, `checksums.txt`, `.sig` files,
 `cosign.pub`, `install.sh`).
 
 ⚠️ **A handful of infrastructure identifiers are named outright in this
-document, in `install.sh`, and in the repo's own history** — the GCS
+document, in `install.sh`, and in the repo's own history** — the
 bucket name above, the KMS key path and the release signer's
 service-account email below. That's deliberate: they're the trust
 anchors a customer verifies a downloaded binary against, not leaked
 secrets. Both the Workload Identity Federation binding and the
 `principalSet` on the signing service account are pinned to
-`assertion.repository == 'sencai-space/sencai-agent'`, and no actual
+`assertion.project_path == 'sencai/sencai-agent'` on protected refs
+(GitLab; the one-time setup is an owner step, see `RELEASE.md`, section 1), and no actual
 secret (a key, a token) lives in this repo or its history — only a
 bucket name, a key path, and a service-account email with no key
 attached.
@@ -849,8 +850,8 @@ Steps:
 5. `syft` (pinned, SHA-256 checked) generates `sbom.spdx.json` (SPDX format).
 6. The Docker image is pushed to `registry.gitlab.livesystems.cz/sencai/sencai-agent:<tag>` (and the Kubernetes agent to `.../sencai-agent/sencai-k8s-agent:<tag>`).
 7. Artifacts (binaries, `checksums.txt`, `.sig`, `cosign.pub`,
-   `install.sh`) are uploaded to `gs://sencai-agent-downloads/<version>/`
-   and `/latest/`.
+   `install.sh`) are uploaded to the Hetzner mirror
+   (`https://sencai-agent-downloads.hel1.your-objectstorage.com`) under `/<version>/` and `/latest/`.
 
 Verifying a downloaded binary (key-based — needs `cosign.pub`, not
 `--certificate`):
@@ -893,7 +894,7 @@ the version/ring and always returned `(false, currentVersion, nil)`):
   fails.
 - **`CheckAndApply(ctx, targetVersion, ring)`** — the actual
   implementation: downloads `sencai-agent-linux-<arch>` +
-  `checksums.txt` from the same public GCS mirror `install.sh` uses
+  `checksums.txt` from the same public mirror `install.sh` uses
   (`update.DownloadBaseURL`, a `var`, not a `const`, so tests can
   redirect it), verifies SHA-256 (fail-closed — a missing/mismatched
   checksum means no swap), then verifies the release signature

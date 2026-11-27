@@ -37,7 +37,6 @@ and an alert-triggered runbook executor in the background — all behind a deny-
 - [License](#license)
 - [Publishing a release (RELEASE.md)](RELEASE.md)
 - [Related components](#related-components)
-- [GitHub Overview](#github-overview)
 
 ---
 
@@ -107,12 +106,12 @@ built and cosign/KMS-signed by `.gitlab/ci/release.yml` (via `nfpm`)
 are attached to the GitLab Release, which is **not** anonymously downloadable
 (the repository is private), and there is still no `signed-by`/`gpg --dearmor` package
 repository to point `apt`/`dnf`/`yum`/`zypper` at. The binary install below
-(via `install.sh` or the public GCS mirror) is the supported path for now.
+(via `install.sh` or the public download mirror on Hetzner Object Storage) is the supported path for now.
 
 The packages install with `dpkg -i` / `rpm -i`; postinstall
 (`scripts/postinstall.sh`) runs `systemctl daemon-reload` + `enable`, and
 `scripts/preremove.sh` stops the service before removal. They are also
-mirrored, with their `.sig` files, to `gs://sencai-agent-downloads/<version>/`
+mirrored, with their `.sig` files, to `https://sencai-agent-downloads.hel1.your-objectstorage.com/<version>/`
 — the same bucket `install.sh` and the self-updater use, and the recommended
 download path even though the GitLab Release has them too. Verify before
 installing:
@@ -128,7 +127,7 @@ cosign verify-blob --key cosign.pub \
 curl -fsSL https://sencai-agent-downloads.hel1.your-objectstorage.com/latest/install.sh | SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 SENCAI_TOKEN=<token> bash
 ```
 
-`install.sh` itself is mirrored to the same public GCS bucket as the
+`install.sh` itself is mirrored to the same public bucket as the
 binaries — that remains the primary distribution path even after the repo went public (it's
 what `install.sh`, the self-updater, and `.gitlab/ci/release.yml` actually point at, and where
 the binary, `checksums.txt`, `.sig` files, and `cosign.pub` all live together as
@@ -187,7 +186,7 @@ Environment variables:
 | `SENCAI_ENROLL_TOKEN` | yes (one of three) | one-time enrollment token (aliases `SENCAI_TOKEN`, `SENCAI_ENROLLMENT_TOKEN`); alternatively `--token-file FILE`; `--token VALUE` also works but warns (visible in the process list) |
 | `SENCAI_GATEWAY_FINGERPRINT` | yes, unless `--insecure-tofu` | SHA-256 fingerprint of the gateway's TLS cert — pins TOFU enrollment against MITM. If omitted the installer exits before downloading anything, unless `--insecure-tofu` / `SENCAI_INSECURE_TOFU=true` is given |
 | `SENCAI_INSECURE_TOFU` | no | `true` = same as `--insecure-tofu`: enroll WITHOUT verifying the gateway certificate (MITM risk) |
-| `BINARY_URL` | no | override the release binary URL (defaults to the public GCS mirror, `.../latest/sencai-agent-linux-<arch>`) |
+| `BINARY_URL` | no | override the release binary URL (defaults to the public download mirror, `.../latest/sencai-agent-linux-<arch>`) |
 | `CHECKSUMS_URL` | no | override the `checksums.txt` URL (defaults alongside `BINARY_URL`) |
 | `SIG_URL` | no | override the `.sig` URL (defaults to `${BINARY_URL}.sig`) |
 | `SENCAI_COSIGN_PUBKEY_FILE` | no | path to a PEM public key to verify the signature against INSTEAD of the key pinned in `install.sh` (key rotation only). The key is never downloaded — the former `COSIGN_PUBKEY_URL` is gone |
@@ -801,7 +800,7 @@ including the separate `cmd/k8sagent` contract.
   pins, whereas keyless requires an online Rekor and verification via a
   certificate chain on every single verification. It publishes a GitLab
   Release + a signed image `registry.gitlab.livesystems.cz/sencai/sencai-agent`, and mirrors
-  artifacts to the public GCS bucket `gs://sencai-agent-downloads` under
+  artifacts to the public Hetzner Object Storage bucket `sencai-agent-downloads` (`https://sencai-agent-downloads.hel1.your-objectstorage.com`) under
   `/<version>/` and `/latest/` (stable versions only — a prerelease does not
   overwrite `/latest/`).
 
@@ -893,7 +892,7 @@ build: signed releases and a published SBOM (see
 ⚠️ **The source is not published today.** The repository was briefly made
 public on 2026-09-09 and reverted the same day. What is published is the
 **build**: signed binaries, `checksums.txt`, `.sig` files, `cosign.pub` and
-`install.sh` on the public mirror `gs://sencai-agent-downloads`. That mirror is
+`install.sh` on the public mirror `https://sencai-agent-downloads.hel1.your-objectstorage.com`. That mirror is
 the only way a user obtains this agent, and it needs no account.
 
 So the gap this section describes is **open**: a customer can verify that the

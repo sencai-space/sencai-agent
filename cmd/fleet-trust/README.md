@@ -5,7 +5,7 @@ shows `trust-update.json`: the one frame, signed by the two offline trust roots,
 command keys the agents obey are added or revoked **without a new agent release** (for example
 the production Vault Transit key, or a lost key being retired).
 
-It is a separate binary on purpose. It is not part of the agent image, not built by `release.yml`
+It is a separate binary on purpose. It is not part of the agent image, not built by `.gitlab/ci/release.yml`
 and not part of sencai-backend. It runs on the machines that hold the root keys and on the
 machine of whoever prepares the update. It contains no key, generates no key and prints no key.
 

@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Changed (documentation after the GitLab migration, 2026-11-27)
+- Documentation: the public download mirror is described as the Hetzner Object Storage bucket (it moved from GCS on 2026-11-05), the Workload Identity condition names the GitLab project path instead of the GitHub repository, and a dangling GitHub Overview link was removed.
+
 ### Added (VULN-61, 2026-11-27: the agent can take a second gateway CA)
 - `internal/fleetsig/gatewayca.go`: the root-signed `gateway_ca` frame, the COMPLETE set of certificate authorities the agent trusts for the gateway's TLS certificate (`args.ca_set`, 1-4 PEM CA certificates). Same envelope as `trust_update` (offline roots, epoch only goes up, the same update again is accepted and changes nothing). A set with a CA the agent does not trust yet needs min(2, n) different roots, a set that only removes CAs needs one, an empty set is never valid. NO-BRICK rule: the set must contain the CA that verified the agent's last successful handshake with the gateway (`would_lose_gateway`; before the first connection it has to share a CA with `ca.pem`), so the frame that drops the old CA is accepted only by an agent that has already met the gateway through the new one. Entries must be self-signed CA certificates valid now, RSA >= 2048 or ECDSA P-256/P-384, no duplicates (`bad_ca_set`). New reasons `bad_ca_set`, `would_lose_gateway`; `command_status` carries `ca_epoch` and `ca_fps`; `ProtoVersion` is 4.
 - `internal/ws/gatewayca.go`: an accepted frame makes `ca.pem` hold exactly the set (tmp file + fsync + rename, the old file stays as `ca.pem.prev`) and rebuilds the TLS configuration; after every successful handshake the CA that verified it is recorded (`NoteGatewayRoot`); at start a decision whose file write was interrupted is finished (`reconcileGatewayCA`, never over a `ca.pem` that holds a CA outside the set).
