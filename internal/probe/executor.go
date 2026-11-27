@@ -7,7 +7,13 @@ import (
 	"os/exec"
 	"sync"
 	"time"
+
+	"github.com/sencai/sencai-agent/internal/trustedbin"
 )
+
+// trustedDirs are the only places a probe binary is looked for (SEC-89 N4). /usr/local and /snap/bin carry kubectl and docker on
+// many hosts; a file there counts only when root owns it and nobody else can write to it or its directory.
+var trustedDirs = []string{"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/snap/bin"}
 
 const (
 	// maxOutputBytes caps the combined stdout+stderr captured per probe run.
@@ -125,7 +131,14 @@ func Execute(ctx context.Context, def ProbeDefinition) (Result, error) {
 	// #nosec G204 -- def.Binary/def.Args are validated above against the
 	// hardcoded AllowedBinaries/AllowedCatPaths allowlist; never shell-
 	// interpreted (exec.CommandContext, not "sh -c").
-	cmd := exec.CommandContext(execCtx, def.Binary, def.Args...)
+	// SEC-89 N4: the binary is the root-owned file found in the fixed directories, not what the PATH of the agent's own process
+	// happens to name first.
+	path, lerr := trustedbin.Lookup(def.Binary, trustedDirs)
+	if lerr != nil {
+		return Result{}, fmt.Errorf("probe: binary %q not found in the fixed directories", def.Binary)
+	}
+	cmd := exec.CommandContext(execCtx, path, def.Args...)
+	cmd.Args[0] = def.Binary
 	cw := &cappingWriter{limit: maxOutputBytes}
 	cmd.Stdout = cw
 	cmd.Stderr = cw

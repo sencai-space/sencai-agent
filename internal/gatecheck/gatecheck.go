@@ -39,6 +39,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/sencai/sencai-agent/internal/probe"
+	"github.com/sencai/sencai-agent/internal/trustedbin"
 )
 
 // Check types and statuses (the wire vocabulary of fix-design 7.2 and 7.5).
@@ -287,7 +288,18 @@ func run(ctx context.Context, exe *os.File, name string, args, env []string) cmd
 		cmd.Args[0] = name
 		cmd.ExtraFiles = []*os.File{exe}
 	} else {
-		cmd = exec.CommandContext(ctx, name, args...)
+		// SEC-89 N4: a bare name is resolved in the fixed directories of safePath, to a file only root can change, never through
+		// the PATH of the agent's own process (which is what os/exec would use whatever cmd.Env says).
+		path := name
+		if !strings.ContainsRune(name, '/') {
+			p, err := trustedbin.Lookup(name, strings.Split(safePath, ":"))
+			if err != nil {
+				return cmdResult{Exit: -1, StartErr: err}
+			}
+			path = p
+		}
+		cmd = exec.CommandContext(ctx, path, args...)
+		cmd.Args[0] = name
 	}
 	cmd.Env = env
 	// own process group: on timeout the whole group is killed, not just the shell a script started

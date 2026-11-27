@@ -599,3 +599,20 @@ func TestAScriptSwappedAfterItWasOpenedIsRefused(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 }
+
+// SEC-89 N4: a bare command name is resolved in the fixed directories, never through the PATH of the agent's own process.
+func TestABareCommandNameIgnoresThePathOfTheAgent(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "systemctl")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\necho HIJACKED\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	res := run(context.Background(), nil, "systemctl", []string{"is-active", "--", "ssh"}, safeEnv)
+	if strings.Contains(res.Out, "HIJACKED") {
+		t.Fatalf("a file found through the agent's PATH was executed: %q", res.Out)
+	}
+	if res := run(context.Background(), nil, "no-such-command-sec89", nil, safeEnv); res.StartErr == nil || res.Exit != -1 {
+		t.Fatalf("an unknown command must fail to start, got %+v", res)
+	}
+}
