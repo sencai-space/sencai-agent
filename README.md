@@ -49,7 +49,7 @@ They share `go.mod`/`go.sum` and nothing else — at runtime they never talk to 
 |---|---|---|
 | Package | `main` at the repo root + `cmd/{enroll,start,status,update}.go` | `cmd/k8sagent/` |
 | Dockerfile | `Dockerfile` | `Dockerfile.k8sagent` |
-| Image | `registry.gitlab.livesystems.cz/sencai/sencai-agent` | `registry.gitlab.livesystems.cz/sencai/sencai-agent/sencai-k8s-agent` |
+| Image | `sencai-agent` (private container registry of the project) | `sencai-agent/sencai-k8s-agent` (same registry) |
 | Where it runs | on the host (VM/server), systemd | as a pod in the customer's cluster |
 | Counterpart | `agent-gateway` (WSS + mTLS, port 4400) | `sencai-backend`'s `/api/v1/k8s-agents/*` (HTTP) |
 | State / identity | `/etc/sencai-agent/` (certs + `config.yaml`) | Kubernetes Secret in its own namespace |
@@ -92,8 +92,8 @@ duplication is a live observation from GKE (2 nodes) recorded in the commit mess
 not verifiable from this repo.
 
 Both images are published by the jobs `publish-host-agent` and `publish-k8s-agent` in `.gitlab-ci.yml`
-(push to `main` → `dev-latest`, `prod-latest`, `prod-<sha>`; the repository moved from GitHub
-to GitLab, the image tags kept their names because deployments reference them by that exact string).
+(push to `main` → `dev-latest`, `prod-latest`, `prod-<sha>`; the image tags kept their names
+because deployments reference them by that exact string).
 
 ---
 
@@ -103,8 +103,7 @@ to GitLab, the image tags kept their names because deployments reference them by
 
 **No public apt/yum repository is published yet.** The `.deb`/`.rpm` packages
 built and cosign/KMS-signed by `.gitlab/ci/release.yml` (via `nfpm`)
-are attached to the GitLab Release, which is **not** anonymously downloadable
-(the repository is private), and there is still no `signed-by`/`gpg --dearmor` package
+are attached to the release of the CI project, which is **not** anonymously downloadable, and there is still no `signed-by`/`gpg --dearmor` package
 repository to point `apt`/`dnf`/`yum`/`zypper` at. The binary install below
 (via `install.sh` or the public download mirror on Hetzner Object Storage) is the supported path for now.
 
@@ -113,7 +112,7 @@ The packages install with `dpkg -i` / `rpm -i`; postinstall
 `scripts/preremove.sh` stops the service before removal. They are also
 mirrored, with their `.sig` files, to `https://sencai-agent-downloads.hel1.your-objectstorage.com/<version>/`
 — the same bucket `install.sh` and the self-updater use, and the recommended
-download path even though the GitLab Release has them too. Verify before
+download path even though the CI project's release has them too. Verify before
 installing:
 
 ```bash
@@ -798,8 +797,8 @@ including the separate `cmd/k8sagent` contract.
   to the public Rekor transparency log; and, regardless of visibility,
   `cosign.pub` is a stable trust anchor that a customer downloads once and
   pins, whereas keyless requires an online Rekor and verification via a
-  certificate chain on every single verification. It publishes a GitLab
-  Release + a signed image `registry.gitlab.livesystems.cz/sencai/sencai-agent`, and mirrors
+  certificate chain on every single verification. It publishes a release of the CI project
+  + a signed image in the project's private container registry, and mirrors
   artifacts to the public Hetzner Object Storage bucket `sencai-agent-downloads` (`https://sencai-agent-downloads.hel1.your-objectstorage.com`) under
   `/<version>/` and `/latest/` (stable versions only — a prerelease does not
   overwrite `/latest/`).
@@ -809,8 +808,7 @@ including the separate `cmd/k8sagent` contract.
   a customer would run. It is triggered **only by a tag or by a manual pipeline with `VERSION`**,
   never by a push to a branch. How a release
   is built and how to verify a downloaded release is in **[RELEASE.md](RELEASE.md)**,
-  which also lists the CI variables and the one-time GCP setup (Workload Identity Federation for GitLab)
-  that the project owner must run.
+  which also lists the CI variables and the one-time signing-trust setup that the project owner must run (documented internally).
 - **Dev packages** — the `package-dev` job in `.gitlab-ci.yml` is only a manual
   `.deb`/`.rpm` build for testing the packaging. Its output is
   **unsigned** and goes only into job artifacts, never into a Release or the

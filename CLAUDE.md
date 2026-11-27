@@ -135,9 +135,9 @@ manifest) as a `Deployment` with `replicas: 1` — an earlier version
 deployed it as a `DaemonSet`, which produced one independent cluster
 registration per node instead of one per cluster, which is why the
 workload type matters here — as the image
-`registry.gitlab.livesystems.cz/sencai/sencai-agent/sencai-k8s-agent:dev-latest`, published from this
+`sencai-agent/sencai-k8s-agent:dev-latest` in the project's private container registry, published from this
 repo alongside the host-fleet `sencai-agent` image (the `publish-k8s-agent` and `publish-host-agent`
-jobs of `.gitlab-ci.yml`; the repository moved from GitHub to GitLab and the image names changed with it).
+jobs of `.gitlab-ci.yml`).
 
 **It exists because that DaemonSet used to deploy the `sencai-agent`
 image and set four env vars that binary never read** (verified via
@@ -787,9 +787,9 @@ so a test can assert that no full Secret read happened. The production
 customers is the **build**, not the source: signed binaries,
 `checksums.txt`, `.sig` signature files, `cosign.pub`, and `install.sh`
 are mirrored to a public Hetzner Object Storage bucket on every tagged release. That mirror
-is the only way a customer actually obtains this agent — GitLab Releases
-of a private project aren't anonymously downloadable, which is the reason
-this mirror exists at all.
+is the only way a customer actually obtains this agent — the release of the
+CI project is not anonymously downloadable, which is the reason this mirror
+exists at all.
 
 `install.sh` and this document both point at the public bucket
 `sencai-agent-downloads` on Hetzner Object Storage
@@ -807,15 +807,15 @@ service-account email below. That's deliberate: they're the trust
 anchors a customer verifies a downloaded binary against, not leaked
 secrets. Both the Workload Identity Federation binding and the
 `principalSet` on the signing service account are pinned to
-`assertion.project_path == 'sencai/sencai-agent'` on protected refs
-(GitLab; the one-time setup is an owner step, see `RELEASE.md`, section 1), and no actual
+the CI project path on protected refs
+(the one-time setup is an owner step, see `RELEASE.md`, section 1), and no actual
 secret (a key, a token) lives in this repo or its history — only a
 bucket name, a key path, and a service-account email with no key
 attached.
 
 The one-time GCP setup needed for the release to be able to sign at
-all (a Workload Identity Federation pool/provider for gitlab.livesystems.cz, a service account,
-IAM grants) and the CI variables are in `RELEASE.md`, section 1.
+all (a Workload Identity Federation pool/provider, a service account,
+IAM grants; internal documentation) and the CI variables are in `RELEASE.md`, section 1.
 
 ### CI/CD — cosign (KMS key-based) + SBOM
 
@@ -848,7 +848,7 @@ Steps:
    check on every single verification — a worse property for a binary
    that gets verified repeatedly on production hosts.
 5. `syft` (pinned, SHA-256 checked) generates `sbom.spdx.json` (SPDX format).
-6. The Docker image is pushed to `registry.gitlab.livesystems.cz/sencai/sencai-agent:<tag>` (and the Kubernetes agent to `.../sencai-agent/sencai-k8s-agent:<tag>`).
+6. The Docker image is pushed to the project's private container registry as `sencai-agent:<tag>` (and the Kubernetes agent as `sencai-agent/sencai-k8s-agent:<tag>`).
 7. Artifacts (binaries, `checksums.txt`, `.sig`, `cosign.pub`,
    `install.sh`) are uploaded to the Hetzner mirror
    (`https://sencai-agent-downloads.hel1.your-objectstorage.com`) under `/<version>/` and `/latest/`.

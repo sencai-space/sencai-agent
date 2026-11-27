@@ -1,4 +1,4 @@
-# CI sencai-agent (GitLab CE, gitlab.livesystems.cz). Nahrazuje GitHub Actions
+# CI sencai-agent (self-hosted GitLab CE). Nahrazuje GitHub Actions
 # ci.yml, gitleaks.yml, package.yml a promote-latest.yml; tagový release je v
 # .gitlab/ci/release.yml (viz RELEASE.md, sekce "GitLab").
 #

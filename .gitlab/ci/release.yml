@@ -9,7 +9,7 @@
 # a to ani při pushi tagu na takový commit. Proto je spolehlivá cesta RUČNÍ pipeline NA TAGU:
 #
 #   curl --request POST --header "PRIVATE-TOKEN: <token>" \
-#        "https://gitlab.livesystems.cz/api/v4/projects/sencai%2Fsencai-agent/pipeline?ref=v0.3.0&variables[][key]=VERSION&variables[][value]=v0.3.0"
+#        "<gitlab-host>/api/v4/projects/<project-id>/pipeline?ref=v0.3.0&variables[][key]=VERSION&variables[][value]=v0.3.0"
 #
 # (nebo UI: CI/CD > Pipelines > Run pipeline > ref v0.3.0 > proměnná VERSION=v0.3.0).
 # `ref` rozhoduje, který commit se staví; VERSION, jak se artefakty jmenují a jak se jmenuje
@@ -220,7 +220,7 @@ release-sign:
   timeout: 20m
   id_tokens:
     GCP_ID_TOKEN:
-      aud: https://gitlab.livesystems.cz/sencai/sencai-agent-release
+      aud: sencai-agent-release
   before_script:
     - !reference [.cosign-setup, script]
     - !reference [.gcp-adc, script]
@@ -322,7 +322,7 @@ release-images:
   image: docker:27
   id_tokens:
     GCP_ID_TOKEN:
-      aud: https://gitlab.livesystems.cz/sencai/sencai-agent-release
+      aud: sencai-agent-release
   variables:
     DOCKER_CONFIG: $CI_PROJECT_DIR/.docker
   before_script:

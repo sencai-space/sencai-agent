@@ -10,78 +10,37 @@ no unsigned fallback path and none should be added.
 
 ---
 
-## 1. GitLab — CI variables and one-time GCP setup
+## 1. CI variables and one-time setup (internal)
 
-> **Moved to GitLab (gitlab.livesystems.cz, project `sencai/sencai-agent`).** The GitHub Actions
-> workflows (`release.yml`, `ci.yml`, `package.yml`, `promote-latest.yml`, `gitleaks.yml`) are gone.
-> CI is `.gitlab-ci.yml` (tests, dev/prod images, manual `package-dev` and `promote-latest` jobs, gitleaks
-> from the shared `sencai/ci-templates`) and the release is `.gitlab/ci/release.yml`. The runner is a docker
-> executor without privileged services: no dind, images are built through the host Docker socket, jobs run as root.
+> The release runs in the project's CI (`.gitlab-ci.yml`, `.gitlab/ci/release.yml`; tests, dev/prod images, manual `package-dev` and
+> `promote-latest` jobs). The runner is a docker executor without privileged services: no dind, images are built through the
+> host Docker socket, jobs run as root. The source is mirrored to https://github.com/sencai-space/sencai-agent.
 
 ### CI/CD variables (Settings, CI/CD, Variables)
 
-Nothing in this repository can produce a release until these exist. All four are **Masked** and
-**Protected** (available only on protected refs; `release-build` also refuses to run on an unprotected ref).
-Protect the `v*` tags (Settings, Repository, Protected tags: create allowed for Maintainers) and the `main` branch.
+Nothing in this repository can produce a release until these exist. All four are **Masked** (the two non-secret ones may be plain)
+and **Protected** (available only on protected refs; `release-build` also refuses to run on an unprotected ref).
+Protect the `v*` tags (create allowed for Maintainers) and the `main` branch.
 
 | Variable | Purpose |
 |---|---|
-| `GCP_WORKLOAD_IDENTITY_PROVIDER` | full WIF provider resource name `projects/<NUMBER>/locations/global/workloadIdentityPools/<POOL>/providers/<PROVIDER>` (no leading `//iam.googleapis.com/`) |
-| `GCP_SERVICE_ACCOUNT_EMAIL` | service account the release impersonates; needs `roles/cloudkms.signerVerifier` on the `agent-signing` key (the key itself already exists, these commands do not create it) |
-| `HETZNER_S3_ACCESS_KEY` | access key of the Hetzner Object Storage project that holds the `sencai-agent-downloads` bucket (write) |
+| `GCP_WORKLOAD_IDENTITY_PROVIDER` | full Workload Identity Federation provider resource name `projects/<NUMBER>/locations/global/workloadIdentityPools/<POOL>/providers/<PROVIDER>` (no leading `//iam.googleapis.com/`) |
+| `GCP_SERVICE_ACCOUNT_EMAIL` | service account the release impersonates; it may sign with the `agent-signing` KMS key and nothing else |
+| `HETZNER_S3_ACCESS_KEY` | access key of the object storage project that holds the `sencai-agent-downloads` bucket (write) |
 | `HETZNER_S3_SECRET_KEY` | its secret |
 
 Optional: `FLEET_ALLOW_TEST_KEYS=true` (see "Fleet keys" in section 2; leave unset), `K8S_IMAGE_RELEASE_ENABLED=false`
 (disables the in-cluster agent image in a release; by default it is built, pushed and signed).
 
-The service account does **not** need write access to a bucket any more: the mirror is Hetzner, GCP is used only for the KMS key.
+### One-time setup of the signing trust
 
-### One-time GCP setup (run by the project owner)
+The job receives an OIDC token from the CI system (`id_tokens`, audience `sencai-agent-release`); Workload Identity Federation
+exchanges it for the service account, and only for this project on a protected ref. The service account needs no bucket
+access: the mirror is object storage, GCP is used only for the KMS key.
 
-GitLab issues an OIDC token to the job (`id_tokens`, audience `https://gitlab.livesystems.cz/sencai/sencai-agent-release`);
-Workload Identity Federation exchanges it for the service account. The token is accepted only for **this project**
-on a **protected** ref. Replace the placeholders.
-
-```bash
-PROJECT=sencaispace
-POOL=gitlab-livesystems
-PROVIDER=sencai-agent-release
-SA=sencai-agent-release@${PROJECT}.iam.gserviceaccount.com   # existing release service account, or create it:
-# gcloud iam service-accounts create sencai-agent-release --project ${PROJECT}
-
-gcloud iam workload-identity-pools create ${POOL} --project ${PROJECT} --location global \
-  --display-name "gitlab.livesystems.cz"
-
-gcloud iam workload-identity-pools providers create-oidc ${PROVIDER} \
-  --project ${PROJECT} --location global --workload-identity-pool ${POOL} \
-  --issuer-uri "https://gitlab.livesystems.cz" \
-  --allowed-audiences "https://gitlab.livesystems.cz/sencai/sencai-agent-release" \
-  --attribute-mapping "google.subject=assertion.sub,attribute.project_path=assertion.project_path,attribute.ref=assertion.ref,attribute.ref_type=assertion.ref_type,attribute.ref_protected=assertion.ref_protected" \
-  --attribute-condition "assertion.project_path == 'sencai/sencai-agent' && assertion.ref_protected == 'true'"
-# Stricter (tags only, if prereleases are also always cut from tags):
-#   --attribute-condition "assertion.project_path == 'sencai/sencai-agent' && assertion.ref_type == 'tag' && assertion.ref_protected == 'true'"
-
-PROJECT_NUMBER=$(gcloud projects describe ${PROJECT} --format='value(projectNumber)')
-gcloud iam service-accounts add-iam-policy-binding ${SA} --project ${PROJECT} \
-  --role roles/iam.workloadIdentityUser \
-  --member "principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/attribute.project_path/sencai/sencai-agent"
-
-gcloud kms keys add-iam-policy-binding agent-signing --project ${PROJECT} \
-  --location europe-west3 --keyring sencai-release \
-  --member "serviceAccount:${SA}" --role roles/cloudkms.signerVerifier
-
-# Value of the CI variable GCP_WORKLOAD_IDENTITY_PROVIDER:
-echo "projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/providers/${PROVIDER}"
-```
-
-Two things to check before the first release:
-
-- **GCP must be able to reach the GitLab instance.** WIF fetches `https://gitlab.livesystems.cz/.well-known/openid-configuration`
-  and the JWKS from the public internet. If the instance is reachable only from a private network, create the provider with
-  `--jwk-json-path` (a JWKS file taken from `https://gitlab.livesystems.cz/oauth/discovery/keys`) instead; the file has to be
-  uploaded again whenever GitLab rotates its signing key.
-- **The audience is a fixed string** that appears in `.gitlab/ci/release.yml` (`id_tokens.GCP_ID_TOKEN.aud`) and in
-  `--allowed-audiences` above. The two must match.
+The exact commands (pool, provider, service account, IAM bindings) are a map of internal infrastructure, not customer-facing
+content, so they live in Sencai's internal operations documentation, not in this repository. The audience is a fixed string that
+appears in `.gitlab/ci/release.yml` (`id_tokens.GCP_ID_TOKEN.aud`) and in the provider's allowed audiences; the two must match.
 
 What matters as a contributor: without these variables `release-build` refuses to start (see "Where the pipeline
 refuses to continue" below) — there is no path that falls back to publishing something unsigned.
@@ -104,9 +63,8 @@ starts nothing. A manually created pipeline is not subject to the directive:
 git tag -a v0.3.0 -m "sencai-agent v0.3.0"
 git push origin v0.3.0
 # 3. Create the pipeline ON THE TAG with VERSION (UI: CI/CD, Pipelines, Run pipeline, ref v0.3.0, variable VERSION=v0.3.0)
-#    or through the API (token with the api scope, read from a file, not typed into a shell history):
-curl --request POST --header "PRIVATE-TOKEN: $(cat <token-file>)" \
-  "https://gitlab.livesystems.cz/api/v4/projects/sencai%2Fsencai-agent/pipeline?ref=v0.3.0&variables[][key]=VERSION&variables[][value]=v0.3.0"
+#    or through the CI server's pipeline API (POST /projects/<id>/pipeline?ref=v0.3.0 with the variable VERSION=v0.3.0;
+#    use a token with the api scope, read from a file, never typed into a shell history)
 ```
 
 `ref` decides which commit is built, `VERSION` decides what the artifacts and the GitLab Release are called. For a stable
@@ -129,11 +87,7 @@ missing, and the manual job `promote-latest` repairs exactly that without buildi
 Create a pipeline on `main`, play `promote-latest` and give it the variable `PROMOTE_VERSION=v0.3.6`
 (not `VERSION`: that one starts a release):
 
-```bash
-curl --request POST --header "PRIVATE-TOKEN: $(cat <token-file>)" \
-  "https://gitlab.livesystems.cz/api/v4/projects/sencai%2Fsencai-agent/pipeline?ref=main"
-# then play the job promote-latest in the UI and set PROMOTE_VERSION
-```
+Run the pipeline on `main` (UI: CI/CD, Pipelines, Run pipeline), then play the job `promote-latest` and set `PROMOTE_VERSION`.
 
 It refuses a prerelease, requires every GitLab Release file on the mirror with an identical
 sha256 and `checksums.txt` to match, uploads those verified files to `latest/` with
@@ -189,7 +143,7 @@ claimed anywhere. This is a systemd daemon; there is no macOS or Windows build.
 
 Published to the GitLab Release (files in the project's generic package registry), to the
 Hetzner mirror `sencai-agent-downloads/<version>/` and (stable only) to `sencai-agent-downloads/latest/`.
-The container image `registry.gitlab.livesystems.cz/sencai/sencai-agent:<version>` is pushed and signed by digest.
+The container image `sencai-agent:<version>` is pushed to the project's private container registry and signed by digest.
 
 ### Where the pipeline refuses to continue
 
@@ -225,10 +179,10 @@ cosign verify-blob --key cosign.pub \
   --signature sencai-agent-linux-amd64.sig sencai-agent-linux-amd64
 ```
 
-Container image:
+Container image (private registry; the digest is in the release summary):
 
 ```bash
-cosign verify --key cosign.pub registry.gitlab.livesystems.cz/sencai/sencai-agent:v0.1.0
+cosign verify --key cosign.pub <registry>/sencai-agent@sha256:<digest>
 ```
 
 > **Signing mode is deliberate.** Artifacts are signed with `cosign sign-blob`
@@ -244,15 +198,15 @@ cosign verify --key cosign.pub registry.gitlab.livesystems.cz/sencai/sencai-agen
 
 ### The in-cluster Kubernetes agent image (VULN-13)
 
-Every release also builds, pushes and signs `registry.gitlab.livesystems.cz/sencai/sencai-agent/sencai-k8s-agent:<version>` (`Dockerfile.k8sagent`, `cmd/k8sagent`), with the same KMS key and the same `cosign.pub` as
+Every release also builds, pushes and signs `<registry>/sencai-agent/sencai-k8s-agent:<version>` (`Dockerfile.k8sagent`, `cmd/k8sagent`), with the same KMS key and the same `cosign.pub` as
 the host agent (set the CI variable `K8S_IMAGE_RELEASE_ENABLED=false` to skip it; on GitHub it was off until the GHCR package was linked to the repository, which has no equivalent here). It is the image a pod with a ClusterRole runs, so a customer pins a **version and its digest**, never a moving tag: `dev-latest`, `prod-latest` and `prod-<sha>` (`.gitlab-ci.yml`)
-are development builds and nothing signs them. The Helm chart (`k8s-agent` repository) has no default `image.tag` any more and refuses to render without one. The registry of a private GitLab project needs credentials (a deploy token with `read_registry`, or `docker login`; cosign reads the same Docker credentials).
+are development builds and nothing signs them. The Helm chart (`k8s-agent` repository) has no default `image.tag` any more and refuses to render without one. The registry of a private project needs credentials (a deploy token with `read_registry`, or `docker login`; cosign reads the same Docker credentials).
 
 ```bash
 # the key is the one of section 3 (cosign.pub of the release; the agent pins the same one)
-cosign verify --key cosign.pub registry.gitlab.livesystems.cz/sencai/sencai-agent/sencai-k8s-agent:v0.3.9
+cosign verify --key cosign.pub <registry>/sencai-agent/sencai-k8s-agent:v0.3.9
 # pin by content: take the digest of the verified tag, give BOTH to the chart
-docker buildx imagetools inspect registry.gitlab.livesystems.cz/sencai/sencai-agent/sencai-k8s-agent:v0.3.9 | sed -n 's/^Digest: *//p'
+docker buildx imagetools inspect <registry>/sencai-agent/sencai-k8s-agent:v0.3.9 | sed -n 's/^Digest: *//p'
 helm install sencai-agent <chart> --set image.tag=v0.3.9 --set image.digest=sha256:<digest> ...
 ```
 
