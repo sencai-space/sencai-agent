@@ -1,5 +1,7 @@
 # Sencai Agent
 
+> **Read-only mirror.** This repository is a read-only mirror published for transparency; development happens elsewhere, so issues and pull requests opened here are not processed.
+
 Lightweight host agent for the Sencai platform. It enrolls with the
 **agent-gateway**, sends periodic heartbeats with host telemetry, and receives
 capability updates and revocation commands over a WebSocket-over-TLS connection

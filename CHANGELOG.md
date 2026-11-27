@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Changed (read-only mirror note, 2026-11-27)
+- `README.md`: states that the repository is a read-only mirror (public text).
+
 ### Changed (public test data, 2026-11-27)
 - `internal/k8s/testdata/image-ref-vectors.json`: the nested-path private registry vector uses a neutral example registry (`registry.example.com/acme/platform/core`) instead of an internal host and a customer project path; the pinned sha256 in `inventory_wire_test.go` is updated and the file stays byte-identical to the `sencai-backend` copy.
 
