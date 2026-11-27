@@ -250,6 +250,26 @@ func TestVerifyChecksTheKeyTheNameTheChainAndTheUse(t *testing.T) {
 	}
 }
 
+func TestVerifyToleratesASmallClockSkewButNotALargeOne(t *testing.T) {
+	ca := newTestCA(t)
+	key, _ := NewKey()
+	now := time.Now()
+	// The gateway's clock is 3 minutes ahead of this host's: NotBefore is "in the future" for us.
+	skewed := ca.issue(t, "agent-1", key, now.Add(3*time.Minute), now.Add(time.Hour))
+	if _, err := Verify(skewed, key, "agent-1", ca.pool, now); err != nil {
+		t.Fatalf("a certificate that is 3 minutes ahead of this clock was refused: %v", err)
+	}
+	far := ca.issue(t, "agent-1", key, now.Add(2*time.Hour), now.Add(3*time.Hour))
+	if _, err := Verify(far, key, "agent-1", ca.pool, now); err == nil {
+		t.Fatal("a certificate that starts in two hours was accepted")
+	}
+	// Expiry is not relaxed.
+	expired := ca.issue(t, "agent-1", key, now.Add(-2*time.Hour), now.Add(-time.Minute))
+	if _, err := Verify(expired, key, "agent-1", ca.pool, now); err == nil {
+		t.Fatal("an expired certificate was accepted")
+	}
+}
+
 func TestNewCSRCarriesTheKeyAndOnlyAHostname(t *testing.T) {
 	key, err := NewKey()
 	if err != nil {

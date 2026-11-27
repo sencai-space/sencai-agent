@@ -28,6 +28,9 @@ import (
 	"time"
 )
 
+// ClockSkewTolerance is how far behind the gateway's clock this host's clock may be when a freshly issued certificate is checked.
+const ClockSkewTolerance = 10 * time.Minute
+
 // KeyBits is the size of the agent key. The host secret delivery proof is signed with it and the platform accepts RSA of at least
 // 2048 bits only.
 const KeyBits = 2048
@@ -104,7 +107,14 @@ func Verify(certPEM string, key *rsa.PrivateKey, agentID string, roots *x509.Cer
 	if leaf.Subject.CommonName != agentID {
 		return nil, errors.New("the issued certificate names another agent")
 	}
-	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+	// The gateway stamps NotBefore with ITS clock. A host whose clock is a few seconds behind would see a certificate it was just
+	// handed as "not yet valid" and refuse it on every retry. Skew up to ClockSkewTolerance is allowed here (the connection itself is
+	// checked by the gateway, with its own clock); anything else about the validity is checked as it is.
+	at := now
+	if at.Before(leaf.NotBefore) && leaf.NotBefore.Sub(at) <= ClockSkewTolerance {
+		at = leaf.NotBefore
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, CurrentTime: at, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
 		return nil, fmt.Errorf("the issued certificate does not verify against the trusted CA: %w", err)
 	}
 	return leaf, nil
