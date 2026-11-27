@@ -13,8 +13,9 @@ import (
 // the backend sends a scan command only to an agent that reports 2 or more. 3 = also the
 // patch v2 kinds patch_preview, patch_apply and gate_check (VM-A02, fleet-vectors-patch-v1.json);
 // the backend sends them only to an agent that reports 3 or more, an older agent would
-// reject them as bad_payload.
-const ProtoVersion = 3
+// reject them as bad_payload. 4 = also the root-signed gateway_ca frame (VULN-61); the gateway sends it
+// only to an agent that reports 4 or more.
+const ProtoVersion = 4
 
 // StatusFrameType is the type of the agent-to-gateway report.
 const StatusFrameType = "command_status"
@@ -30,6 +31,8 @@ type Status struct {
 	Mode          string            `json:"mode"`
 	Ratchet       bool              `json:"ratchet"`
 	TrustEpoch    int64             `json:"trust_epoch"`
+	CAEpoch       int64             `json:"ca_epoch"`
+	CAFps         []string          `json:"ca_fps"`
 	Kids          []string          `json:"kids"`
 	CapsVer       int64             `json:"caps_ver"`
 	CapsExp       int64             `json:"caps_exp"`
@@ -49,7 +52,7 @@ func (v *Verifier) Status(agentVersion string) Status {
 	defer v.mu.Unlock()
 	st := Status{
 		Type: StatusFrameType, V: 1, Proto: ProtoVersion, AgentVersion: agentVersion, Mode: v.mode,
-		Ratchet: v.latched, TrustEpoch: v.st.Trust.Epoch, Fence: v.st.Fence,
+		Ratchet: v.latched, TrustEpoch: v.st.Trust.Epoch, CAEpoch: v.st.GatewayCA.Epoch, CAFps: v.gatewayCAFingerprints(), Fence: v.st.Fence,
 		StateReset: v.stateReset, StateDegraded: v.degraded,
 		Rej: map[Reason]uint64{}, LastRej: append([]RejRecord(nil), v.lastRej...),
 		CapsVer: v.st.HW[KindCaps],

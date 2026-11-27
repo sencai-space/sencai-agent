@@ -47,6 +47,8 @@ type Result struct {
 	Applied bool
 	// Trust is true for an accepted trust_update (Cmd is nil).
 	Trust bool
+	// GatewayCA is set for an accepted gateway_ca frame (Cmd is nil): the caller makes ca.pem hold exactly its set.
+	GatewayCA *GatewayCAResult
 	// Cmd is the verified command (not for trust_update).
 	Cmd *Command
 	// Kind and KID are for logging only; Kind is set only once the signature verified.
@@ -85,6 +87,9 @@ type Options struct {
 	// Profile selects the command kinds this verifier accepts: ProfileHost (default) every host
 	// kind, ProfileK8s only the k8s traffic kinds. The two sets never overlap.
 	Profile string
+	// CurrentGatewayCAs returns the SHA-256 fingerprints (hex) of the CA certificates the agent trusts for the gateway now, i.e. what ca.pem
+	// holds. gateway_ca needs it to tell a widening set from a narrowing one and to keep the agent connected. nil = none known.
+	CurrentGatewayCAs func() []string
 	// Logf receives diagnostics; it never gets a value taken from an envelope
 	// unquoted. nil = silent.
 	Logf func(format string, args ...any)
@@ -108,6 +113,7 @@ type Verifier struct {
 	vcmp    func(a, b string) (int, bool)
 	logf    func(format string, args ...any)
 	profile string
+	curCAs  func() []string
 
 	st         *State
 	latched    bool
@@ -127,7 +133,7 @@ type Verifier struct {
 func New(o Options) *Verifier {
 	v := &Verifier{
 		agentID: o.AgentID, keys: o.Keys, store: o.Store, now: o.Now, sunset: o.AutoSunsetUnix,
-		gate: o.KindGate, profile: o.Profile, version: o.RunningVersion, vcmp: o.VersionCmp, logf: o.Logf,
+		gate: o.KindGate, profile: o.Profile, curCAs: o.CurrentGatewayCAs, version: o.RunningVersion, vcmp: o.VersionCmp, logf: o.Logf,
 		rej: map[Reason]uint64{},
 	}
 	if v.now == nil {
@@ -514,6 +520,10 @@ func (v *Verifier) process(raw []byte, a *attempt) Result {
 	if kind == KindTrustUpdate {
 		a.kind, a.stateKind = kind, true
 		return v.processTrust(a, pm, payload, fkid, k, 1+len(cosigs), nowEff)
+	}
+	if kind == KindGatewayCA {
+		a.kind, a.stateKind = kind, true
+		return v.processGatewayCA(a, pm, payload, fkid, k, 1+len(cosigs), nowEff)
 	}
 	if !commandKinds[kind] || k8sKinds[kind] != (v.profile == ProfileK8s) {
 		return v.reject(a, BadPayload)

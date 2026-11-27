@@ -425,6 +425,7 @@ func (c *Client) Run(ctx context.Context) error {
 
 	// VULN-59: finish a renewal that was interrupted by a restart, before the pair is read.
 	c.prepareCredentials()
+	c.reconcileGatewayCA() // VULN-61: finish a gateway CA set that was decided but not yet written
 	tlsCfg, err := c.buildTLSConfig()
 	if err != nil {
 		return fmt.Errorf("build TLS config: %w", err)
@@ -513,7 +514,8 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer, wsURL st
 	}
 	log.Println("ws: connected")
 	c.markConnected()
-	c.confirmRenewedCert() // VULN-59: a renewed certificate that has connected replaces the old one for good
+	c.noteGatewayRoot(conn) // VULN-61: which CA verified this handshake
+	c.confirmRenewedCert()  // VULN-59: a renewed certificate that has connected replaces the old one for good
 
 	c.mu.Lock()
 	c.conn = conn

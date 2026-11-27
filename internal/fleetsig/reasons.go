@@ -44,6 +44,10 @@ const (
 	DowngradeRefused     Reason = "downgrade_refused"
 	UpdateHashMismatch   Reason = "update_hash_mismatch"
 	RecipientKeyMismatch Reason = "rpk_mismatch"
+
+	// gateway_ca (VULN-61): the set is not a valid set of CA certificates, or it would leave the agent without a CA that verifies the gateway.
+	BadCASet         Reason = "bad_ca_set"
+	WouldLoseGateway Reason = "would_lose_gateway"
 )
 
 // AllReasons lists every reason, for tests and metric pre-registration.
@@ -53,4 +57,5 @@ var AllReasons = []Reason{
 	NotYetValid, Expired, TTLTooLong, VerInFuture, BeforeReset, Replay, ReplayStoreFull, StaleVersion,
 	VersionConflict, StaleOrder, StaleEpoch, WouldOrphanRoots, InsufficientSignatures, UnsignedRefused,
 	StateUnavailable, AgentUpdating, DowngradeRefused, UpdateHashMismatch, RecipientKeyMismatch,
+	BadCASet, WouldLoseGateway,
 }

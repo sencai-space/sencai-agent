@@ -72,15 +72,16 @@ func (c *Client) initFleet() {
 		mode = c.cfg.CommandSigning
 	}
 	c.fleet = fleetsig.New(fleetsig.Options{
-		AgentID:        c.cfg.AgentID,
-		Mode:           mode,
-		Keys:           keys,
-		Store:          c.fleetStore,
-		AutoSunsetUnix: fleetsig.AutoSunsetUnix(),
-		KindGate:       c.drainGate,
-		RunningVersion: c.agentVersion,
-		VersionCmp:     update.CompareVersions,
-		Logf:           log.Printf,
+		AgentID:           c.cfg.AgentID,
+		Mode:              mode,
+		Keys:              keys,
+		Store:             c.fleetStore,
+		AutoSunsetUnix:    fleetsig.AutoSunsetUnix(),
+		KindGate:          c.drainGate,
+		RunningVersion:    c.agentVersion,
+		VersionCmp:        update.CompareVersions,
+		CurrentGatewayCAs: c.currentGatewayCAs,
+		Logf:              log.Printf,
 	})
 	log.Printf("fleetsig: command_signing=%s enforce=%v latched=%v", c.fleet.Mode(), c.fleet.Enforce(), c.fleet.Latched())
 }
@@ -259,6 +260,12 @@ func (c *Client) handleSignedFrame(ctx context.Context, data []byte) error {
 	}
 	if res.Trust {
 		log.Printf("fleetsig accepted kind=trust_update applied=%v kid=%q", res.Applied, trimLog(res.KID))
+		c.kickStatus()
+		return nil
+	}
+	if res.GatewayCA != nil {
+		log.Printf("fleetsig accepted kind=gateway_ca applied=%v epoch=%d kid=%q", res.GatewayCA.Applied, res.GatewayCA.Epoch, trimLog(res.KID))
+		c.applyGatewayCA(res.GatewayCA)
 		c.kickStatus()
 		return nil
 	}

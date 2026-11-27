@@ -72,6 +72,7 @@ type State struct {
 	Caps       *Lease            `json:"caps"`
 	Probes     *ProbeLease       `json:"probes"`
 	Trust      Trust             `json:"trust"`
+	GatewayCA  GatewayCAState    `json:"gateway_ca"`
 	MinVersion string            `json:"min_version"`
 }
 
@@ -130,6 +131,7 @@ func (s *State) clone() *State {
 		e.Scope = append([]string(nil), e.Scope...)
 		c.Trust.Extra[i] = e
 	}
+	c.GatewayCA = s.GatewayCA.clone()
 	return &c
 }
 
