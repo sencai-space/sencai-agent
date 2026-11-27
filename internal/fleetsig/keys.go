@@ -147,7 +147,15 @@ func EmbeddedKeySet() (*KeySet, error) {
 	if len(dev) > 0 {
 		cmd = append(append(append([]byte{}, cmd...), '\n'), dev...)
 	}
-	return ParseKeySet(embeddedRootsPEM, cmd)
+	roots := embeddedRootsPEM
+	devRoots, err := devRootPEM()
+	if err != nil {
+		return nil, err
+	}
+	if len(devRoots) > 0 {
+		roots = append(append(append([]byte{}, roots...), '\n'), devRoots...)
+	}
+	return ParseKeySet(roots, cmd)
 }
 
 // WithExtra adds keys from files on the host (rotation, development) to a

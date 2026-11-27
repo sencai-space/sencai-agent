@@ -45,13 +45,15 @@ fail() { echo "check-fleet-keys: $*" >&2; exit 1; }
 # to the fleet key files. That file is git-ignored; if it exists in the tree being checked, a
 # --release must not be cut from it (a release is built without the devtrust tag, but a tree
 # that holds the dev key is not a clean checkout of a tag, which is what a release requires).
-devkey=internal/fleetsig/dev-command-keys.pub
-if [ -e "${devkey}" ]; then
-  if [ "${release}" = "true" ]; then
-    fail "${devkey} exists: this tree was used for a DEV REFERENCE BUILD and is not a release candidate (remove it, or use a clean checkout)"
+# The same holds for the DEV ROOTS file (VULN-61): two extra trust roots, compiled into a dev reference build only.
+for devkey in internal/fleetsig/dev-command-keys.pub internal/fleetsig/dev-root-keys.pub; do
+  if [ -e "${devkey}" ]; then
+    if [ "${release}" = "true" ]; then
+      fail "${devkey} exists: this tree was used for a DEV REFERENCE BUILD and is not a release candidate (remove it, or use a clean checkout)"
+    fi
+    echo "check-fleet-keys: NOTE ${devkey} exists (dev reference build material; not a release candidate)"
   fi
-  echo "check-fleet-keys: NOTE ${devkey} exists (dev reference build material; not a release candidate)"
-fi
+done
 
 r="$(bodies "${roots}")"
 c="$(bodies "${cmds}")"

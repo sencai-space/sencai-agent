@@ -12,6 +12,9 @@ func TestDevReferenceOffByDefault(t *testing.T) {
 	if err != nil || len(dev) != 0 {
 		t.Fatalf("devCommandPEM() = %q, %v; want nothing in a normal build", dev, err)
 	}
+	if roots, err := devRootPEM(); err != nil || len(roots) != 0 || len(DevRootKIDs()) != 0 {
+		t.Fatalf("devRootPEM() = %q, %v, %v; want no dev roots in a normal build", roots, err, DevRootKIDs())
+	}
 	ks, err := EmbeddedKeySet()
 	if err != nil {
 		t.Fatal(err)

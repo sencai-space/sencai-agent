@@ -10,5 +10,12 @@ const DevReference = false
 // keys. A normal build has none.
 func devCommandPEM() ([]byte, error) { return nil, nil }
 
+// devRootPEM are the DEV ROOT public keys a DEV REFERENCE BUILD adds to the compiled-in roots (VULN-61: a test machine can then take a
+// root-signed gateway_ca frame signed with dev roots). A normal build has none.
+func devRootPEM() ([]byte, error) { return nil, nil }
+
+// DevRootKIDs are the pinned kids of the dev roots, nil outside a dev reference build.
+func DevRootKIDs() []string { return nil }
+
 // DevReferenceKID is the pinned kid of the dev key, "" outside a dev reference build.
 func DevReferenceKID() string { return "" }

@@ -84,7 +84,7 @@ func runSigningStatus(cmd *cobra.Command, args []string) error {
 	if in.KeysError != nil {
 		fmt.Printf("compiled-in keys:  UNUSABLE (%v)\n", in.KeysError)
 	} else if in.DevReference {
-		fmt.Printf("compiled-in keys:  DEV REFERENCE BUILD — production roots + bootstrap key + dev key %.16s… — dev machines only\n", fleetsig.DevReferenceKID())
+		fmt.Printf("compiled-in keys:  DEV REFERENCE BUILD — production roots + bootstrap key + dev key %.16s… + %d DEV TRUST ROOTS — dev machines only\n", fleetsig.DevReferenceKID(), len(fleetsig.DevRootKIDs()))
 	} else if in.TestKeys {
 		fmt.Printf("compiled-in keys:  TEST KEYS — not a production build\n")
 	} else {

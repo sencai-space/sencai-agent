@@ -80,6 +80,8 @@ repo-checks:
     - bash scripts/check-fleet-keys.sh
     # Testovací klíč z kteréhokoli vektorového souboru (v1 i patch v2) musí --release shodit.
     - bash scripts/test-check-fleet-keys.sh
+    # Soubor se dvěma dev kořeny (VULN-61) a jejich značka v binárce musí release guard odmítnout.
+    - bash scripts/test-check-no-dev-reference.sh
     - bash scripts/test-install-verify.sh
     # Upgrade balíčku nesmí zastavit službu.
     - bash scripts/test-package-scripts.sh
@@ -95,7 +97,7 @@ shellcheck:
       shellcheck install.sh
       scripts/preremove.sh scripts/postinstall.sh scripts/test-package-scripts.sh
       scripts/check-pinned-key.sh scripts/check-fleet-keys.sh scripts/test-check-fleet-keys.sh
-      scripts/test-install-verify.sh scripts/check-no-dev-reference.sh scripts/build-dev-reference.sh
+      scripts/test-install-verify.sh scripts/check-no-dev-reference.sh scripts/build-dev-reference.sh scripts/test-check-no-dev-reference.sh scripts/gen-dev-fleet-roots.sh
 
 # internal/secretdelivery a internal/fleetsig mají negativní testy, které potřebují root
 # (soubory jiného uživatele, odmítnutí symlinků a oprávnění, `signing reset`) a pro

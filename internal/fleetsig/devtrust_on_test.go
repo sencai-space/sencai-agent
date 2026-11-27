@@ -19,9 +19,15 @@ func TestDevReferenceBuildTrustsPinnedDevKey(t *testing.T) {
 		t.Fatalf("pinned dev kid %q is not a compiled-in command key (%v)", DevReferenceKID(), k)
 	}
 	base, _ := ParseKeySet(embeddedRootsPEM, embeddedCommandPEM)
-	if len(ks.keys) != len(base.keys)+1 || len(ks.Roots()) != len(base.Roots()) {
-		t.Fatalf("expected exactly one extra command key, got %d keys vs %d, roots %d vs %d",
+	// one extra command key and the two dev roots (VULN-61)
+	if len(ks.keys) != len(base.keys)+3 || len(ks.Roots()) != len(base.Roots())+2 {
+		t.Fatalf("expected one extra command key and two dev roots, got %d keys vs %d, roots %d vs %d",
 			len(ks.keys), len(base.keys), len(ks.Roots()), len(base.Roots()))
+	}
+	for _, kid := range DevRootKIDs() {
+		if k := ks.Get(kid); k == nil || k.Role != RoleRoot {
+			t.Fatalf("pinned dev root %q is not a compiled-in root", kid)
+		}
 	}
 	if EmbeddedHasTestKeys() {
 		t.Fatal("a dev reference build must not be a test-key build")
@@ -39,5 +45,20 @@ func TestDevReferenceBuildRejectsWrongPin(t *testing.T) {
 	devTrustKID = ""
 	if _, err := EmbeddedKeySet(); err == nil {
 		t.Fatal("a build without a pinned kid must make the key set unusable")
+	}
+}
+
+// A mismatching dev root pin fails closed.
+func TestDevReferenceBuildRejectsWrongDevRootPin(t *testing.T) {
+	old := devRootKIDs
+	defer func() { devRootKIDs = old }()
+	kids := DevRootKIDs()
+	devRootKIDs = "00" + kids[0][2:] + "," + kids[1]
+	if _, err := EmbeddedKeySet(); err == nil {
+		t.Fatal("a dev root that does not hash to a pinned kid must make the key set unusable")
+	}
+	devRootKIDs = ""
+	if _, err := EmbeddedKeySet(); err == nil {
+		t.Fatal("a build without pinned dev root kids must make the key set unusable")
 	}
 }

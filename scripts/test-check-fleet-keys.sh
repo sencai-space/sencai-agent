@@ -66,4 +66,11 @@ if run env FLEET_ALLOW_TEST_KEYS=true; then fail "a tree holding dev-command-key
 grep -q "DEV REFERENCE BUILD" "${tmp}/out" || fail "dev key file: --release failed for another reason: $(cat "${tmp}/out")"
 (cd "${tmp}/w" && bash scripts/check-fleet-keys.sh >"${tmp}/out" 2>&1) || fail "dev key file: the CI run must only note it: $(cat "${tmp}/out")"
 
-echo "test-check-fleet-keys: OK (4 test keys from 2 vector files refused by --release, waiver and warning checked, dev reference tree refused)"
+# The DEV ROOTS file (VULN-61) is the same kind of material: a tree that holds it is not a release candidate.
+fresh
+echo "# dev roots" >"${tmp}/w/internal/fleetsig/dev-root-keys.pub"
+if run env FLEET_ALLOW_TEST_KEYS=true; then fail "a tree holding dev-root-keys.pub must fail --release"; fi
+grep -q "DEV REFERENCE BUILD" "${tmp}/out" || fail "dev roots file: --release failed for another reason: $(cat "${tmp}/out")"
+(cd "${tmp}/w" && bash scripts/check-fleet-keys.sh >"${tmp}/out" 2>&1) || fail "dev roots file: the CI run must only note it: $(cat "${tmp}/out")"
+
+echo "test-check-fleet-keys: OK (4 test keys from 2 vector files refused by --release, waiver and warning checked, dev reference tree and dev roots file refused)"
