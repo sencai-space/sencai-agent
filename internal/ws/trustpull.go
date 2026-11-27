@@ -20,18 +20,41 @@ func (c *Client) startTrustPull(ctx context.Context) {
 	if c.cfg != nil {
 		configured = c.cfg.TrustUpdateURL
 	}
-	u, reason := trustpull.URLFor(configured, update.DownloadBaseURL)
-	if u == "" {
+	if u, reason := trustpull.URLFor(configured, update.DownloadBaseURL); u == "" {
 		log.Printf("trustpull: not started: %s", reason)
+	} else {
+		p := &trustpull.Puller{
+			URL:     u,
+			Process: c.fleet.Process,
+			OnAccepted: func(fleetsig.Result) {
+				c.kickStatus()
+			},
+		}
+		log.Printf("trustpull: pulling the fleet trust update from %s every %s", u, trustpull.DefaultInterval)
+		go p.Run(ctx)
+	}
+
+	// VULN-61: the gateway CA set, from the same mirror and through the same verifier.
+	caConfigured := ""
+	if c.cfg != nil {
+		caConfigured = c.cfg.GatewayCAURL
+	}
+	cu, creason := trustpull.URLForPath(caConfigured, update.DownloadBaseURL, trustpull.DefaultGatewayCAPath)
+	if cu == "" {
+		log.Printf("trustpull: the gateway CA pull is not started: %s", creason)
 		return
 	}
-	p := &trustpull.Puller{
-		URL:     u,
+	cp := &trustpull.Puller{
+		Kind:    fleetsig.KindGatewayCA,
+		URL:     cu,
 		Process: c.fleet.Process,
-		OnAccepted: func(fleetsig.Result) {
+		OnAccepted: func(res fleetsig.Result) {
+			if res.GatewayCA != nil {
+				c.applyGatewayCA(res.GatewayCA)
+			}
 			c.kickStatus()
 		},
 	}
-	log.Printf("trustpull: pulling the fleet trust update from %s every %s", u, trustpull.DefaultInterval)
-	go p.Run(ctx)
+	log.Printf("trustpull: pulling the gateway CA set from %s every %s", cu, trustpull.DefaultInterval)
+	go cp.Run(ctx)
 }

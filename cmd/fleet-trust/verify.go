@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/pem"
 	"fmt"
 	"strings"
 	"time"
@@ -31,6 +32,10 @@ func explainReason(r fleetsig.Reason) string {
 		return "A signing key was revoked by an earlier update."
 	case fleetsig.KeyNotYetValid, fleetsig.KeyExpired:
 		return "A signing key is outside its validity at the checked time (see --at)."
+	case fleetsig.BadCASet:
+		return "The set is empty, has more than four entries, repeats a CA, or holds something that is not a valid self-signed CA certificate (RSA >= 2048 or ECDSA P-256/P-384, valid now)."
+	case fleetsig.WouldLoseGateway:
+		return "The set does not contain the CA through which the agent last reached the gateway (--last-root), or, before its first connection, shares no CA with what it trusts now (--current-ca). Add the new CA first, drop the old one only after the gateway serves the new one."
 	case fleetsig.StateUnavailable:
 		return "The verification state could not be kept."
 	}
@@ -40,13 +45,16 @@ func explainReason(r fleetsig.Reason) string {
 func cmdVerify(args []string, e *env) int {
 	fs := newFlags("verify", e)
 	var (
-		in, rootsPath, atS string
-		currentEpoch       int64
-		after              multiFlag
+		in, rootsPath, atS  string
+		currentEpoch        int64
+		currentCA, lastRoot string
+		after               multiFlag
 	)
 	fs.StringVar(&in, "in", "", "the finished frame (trust-update.json)")
 	fs.StringVar(&rootsPath, "roots", "", "PEM file with the root public keys the agent trusts (default: the roots compiled into this build)")
 	fs.Int64Var(&currentEpoch, "current-epoch", 0, "pretend the agent has already applied an update with this epoch (anti-rollback check)")
+	fs.StringVar(&currentCA, "current-ca", "", "gateway_ca: PEM file with the CA certificates the agent trusts now (its ca.pem); without it the agent is assumed to trust none")
+	fs.StringVar(&lastRoot, "last-root", "", "gateway_ca: SHA-256 (hex) of the CA through which the agent last reached the gateway")
 	fs.Var(&after, "after", "an earlier frame the agent has applied first; repeatable, applied in the order given")
 	fs.StringVar(&atS, "at", "", "check at this time (unix seconds or RFC 3339); default: now")
 	if code, stop := parseFlags(fs, args); stop {
@@ -83,14 +91,40 @@ func cmdVerify(args []string, e *env) int {
 		earlierNames = append(earlierNames, p)
 	}
 
+	var curFps []string
+	if currentCA != "" {
+		if err := checkPathArg("--current-ca", currentCA); err != nil {
+			return failErr(e, err)
+		}
+		data, err := readSmallFile(currentCA, maxCAFile*4)
+		if err != nil {
+			return failErr(e, err)
+		}
+		rest := data
+		for {
+			blk, r := pem.Decode(rest)
+			if blk == nil {
+				break
+			}
+			rest = r
+			if blk.Type == "CERTIFICATE" {
+				curFps = append(curFps, fleetsig.CAFingerprint(blk.Bytes))
+			}
+		}
+		if len(curFps) == 0 {
+			return failErr(e, fmt.Errorf("--current-ca %s holds no certificate", quoteArg(currentCA)))
+		}
+	}
 	store := &fleetsig.MemStore{}
-	if currentEpoch > 0 {
-		if err := store.Save(&fleetsig.State{V: 1, AgentID: "fleet-trust", Trust: fleetsig.Trust{Epoch: currentEpoch}}); err != nil {
+	if currentEpoch > 0 || lastRoot != "" {
+		st := &fleetsig.State{V: 1, AgentID: "fleet-trust", Trust: fleetsig.Trust{Epoch: currentEpoch}}
+		st.GatewayCA.LastRoot = strings.ToLower(strings.TrimSpace(lastRoot))
+		if err := store.Save(st); err != nil {
 			return failErr(e, err)
 		}
 	}
 	v := fleetsig.New(fleetsig.Options{AgentID: "fleet-trust", Mode: "required", Keys: ks, Store: store,
-		Now: func() time.Time { return now }})
+		Now: func() time.Time { return now }, CurrentGatewayCAs: func() []string { return curFps }})
 	for i, fb := range earlier {
 		if res := v.Process(fb); !res.Accepted {
 			return failErr(e, fmt.Errorf("the earlier update %s is not accepted by itself (reason %s); fix the --after chain first. %s",
@@ -108,14 +142,21 @@ func cmdVerify(args []string, e *env) int {
 		}
 		return exitFail
 	}
-	body, _ := d.body()
+	isCA := d.kindOf() == fleetsig.KindGatewayCA
 	if res.Applied {
 		fmt.Fprintf(w, "ACCEPTED: an agent that trusts %s would apply this update.\n", rootsLabel)
 	} else {
 		fmt.Fprintf(w, "ACCEPTED: an agent that trusts %s has already applied this update (idempotent, nothing new to apply).\n", rootsLabel)
 	}
-	fmt.Fprintf(w, "  epoch %d, signed by %d root(s): %s\n", body.Epoch, len(d.sigs), kidList(d.sigs))
-	fmt.Fprintf(w, "  revokes %d key(s), adds %d key(s)\n", len(body.Args.RevokeKids), len(body.Args.AddKeys))
+	if isCA {
+		cb, _ := d.caBody()
+		fmt.Fprintf(w, "  gateway_ca epoch %d, signed by %d root(s): %s\n", cb.Epoch, len(d.sigs), kidList(d.sigs))
+		fmt.Fprintf(w, "  the agent trusts exactly %d certificate authority(ies) for the gateway afterwards\n", len(cb.Args.CASet))
+	} else {
+		body, _ := d.body()
+		fmt.Fprintf(w, "  epoch %d, signed by %d root(s): %s\n", body.Epoch, len(d.sigs), kidList(d.sigs))
+		fmt.Fprintf(w, "  revokes %d key(s), adds %d key(s)\n", len(body.Args.RevokeKids), len(body.Args.AddKeys))
+	}
 	if currentEpoch > 0 || len(earlier) > 0 {
 		fmt.Fprintf(w, "  checked on top of: epoch %d%s\n", currentEpoch, afterNote(earlierNames))
 	}

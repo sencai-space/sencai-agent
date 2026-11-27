@@ -24,7 +24,13 @@ func cmdShow(args []string, e *env) int {
 	if err != nil {
 		return failErr(e, err)
 	}
-	body, err := d.body()
+	var body *trustBody
+	var caB *caBody
+	if d.kindOf() == fleetsig.KindGatewayCA {
+		caB, err = d.caBody()
+	} else {
+		body, err = d.body()
+	}
 	if err != nil {
 		return failErr(e, fmt.Errorf("--in %s: %v", quoteArg(in), err))
 	}
@@ -40,22 +46,28 @@ func cmdShow(args []string, e *env) int {
 	} else if d.primarySigned() {
 		kind = "partial document that already has the primary signature"
 	}
-	fmt.Fprintf(w, "trust_update, %s\n", kind)
-	fmt.Fprintf(w, "  payload sha256  %s\n", d.payloadSHA256())
-	fmt.Fprintf(w, "  epoch           %d\n  issued (iat)    %s\n  why             %q\n", body.Epoch, fmtUnix(body.Iat), body.Why)
-	fmt.Fprintf(w, "  primary root    %s\n", d.primaryKid)
-	fmt.Fprintf(w, "  revokes         %d key(s)\n", len(body.Args.RevokeKids))
-	for _, r := range body.Args.RevokeKids {
-		fmt.Fprintf(w, "    revoke %s\n", r)
-	}
-	fmt.Fprintf(w, "  adds            %d key(s)", len(body.Args.AddKeys))
-	if len(body.Args.AddKeys) > 0 {
-		fmt.Fprintf(w, " (the complete added set an agent holds after this update)")
-	}
-	fmt.Fprintln(w)
-	for _, a := range body.Args.AddKeys {
-		fmt.Fprintf(w, "    add %s\n        role %s, valid from %s, until %s, limited to %s\n", a.Kid, a.Role,
-			orDash(a.Nbf, "always"), orDash(a.Naf, "no end"), scopeText(a.Scope))
+	if caB != nil {
+		fmt.Fprintf(w, "gateway_ca, %s\n", kind)
+		fmt.Fprintf(w, "  payload sha256  %s\n", d.payloadSHA256())
+		showCA(w, d, caB, rootsLabel)
+	} else {
+		fmt.Fprintf(w, "trust_update, %s\n", kind)
+		fmt.Fprintf(w, "  payload sha256  %s\n", d.payloadSHA256())
+		fmt.Fprintf(w, "  epoch           %d\n  issued (iat)    %s\n  why             %q\n", body.Epoch, fmtUnix(body.Iat), body.Why)
+		fmt.Fprintf(w, "  primary root    %s\n", d.primaryKid)
+		fmt.Fprintf(w, "  revokes         %d key(s)\n", len(body.Args.RevokeKids))
+		for _, r := range body.Args.RevokeKids {
+			fmt.Fprintf(w, "    revoke %s\n", r)
+		}
+		fmt.Fprintf(w, "  adds            %d key(s)", len(body.Args.AddKeys))
+		if len(body.Args.AddKeys) > 0 {
+			fmt.Fprintf(w, " (the complete added set an agent holds after this update)")
+		}
+		fmt.Fprintln(w)
+		for _, a := range body.Args.AddKeys {
+			fmt.Fprintf(w, "    add %s\n        role %s, valid from %s, until %s, limited to %s\n", a.Kid, a.Role,
+				orDash(a.Nbf, "always"), orDash(a.Naf, "no end"), scopeText(a.Scope))
+		}
 	}
 	fmt.Fprintf(w, "  signatures      %d (checked against %s)\n", len(d.sigs), rootsLabel)
 	dg := signingDigest(d.payload)

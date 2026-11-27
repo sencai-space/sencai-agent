@@ -52,6 +52,10 @@ type Config struct {
 	// "off" switches the pull off; anything but an https URL is ignored with a log line.
 	TrustUpdateURL string `yaml:"trust_update_url,omitempty"`
 
+	// GatewayCAURL is where the agent pulls the gateway CA set (a gateway_ca frame signed by the offline roots, VULN-61) from, once an
+	// hour, independently of the gateway. Empty = <release mirror>/trust/gateway-ca.json; "off" switches the pull off.
+	GatewayCAURL string `yaml:"gateway_ca_url,omitempty"`
+
 	// Log shipping configuration (F2.AGT.03)
 	LogShippingEnabled bool     `yaml:"log_shipping_enabled"`
 	LokiURL            string   `yaml:"loki_url"`

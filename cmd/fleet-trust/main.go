@@ -46,6 +46,7 @@ const usageText = `fleet-trust - build, sign, verify and show a trust_update for
 
 Usage:
   fleet-trust build   --primary-root ROOT.pub --epoch N --out FILE [options]
+  fleet-trust ca-build --primary-root ROOT.pub --epoch N --ca CA.pem [--ca CA2.pem ...] --out FILE [options]   (gateway_ca, VULN-61)
   fleet-trust sign    --in FILE --key ROOT.key --expect-sha256 HASH [--out FILE] [options]
   fleet-trust verify  --in FILE [--roots ROOTS.pem] [options]
   fleet-trust show    --in FILE [--roots ROOTS.pem]
@@ -76,6 +77,8 @@ func runWith(args []string, e *env) int {
 	switch cmd {
 	case "build":
 		return cmdBuild(rest, e)
+	case "ca-build":
+		return cmdCABuild(rest, e)
 	case "sign":
 		return cmdSign(rest, e)
 	case "verify":

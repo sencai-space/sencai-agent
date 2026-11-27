@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	"github.com/sencai/sencai-agent/internal/fleetsig"
 )
 
 // confirmChars is how much of the payload hash a person types to confirm a signature at a terminal.
@@ -37,7 +39,13 @@ func cmdSign(args []string, e *env) int {
 	if err != nil {
 		return failErr(e, err)
 	}
-	body, err := d.body()
+	var body *trustBody
+	var caB *caBody
+	if d.kindOf() == fleetsig.KindGatewayCA {
+		caB, err = d.caBody()
+	} else {
+		body, err = d.body()
+	}
 	if err != nil {
 		return failErr(e, fmt.Errorf("--in %s: %v", quoteArg(in), err))
 	}
@@ -65,8 +73,13 @@ func cmdSign(args []string, e *env) int {
 	// what is being signed, printed BEFORE the signature is made so that it is on the screen of
 	// the person who decides
 	w := e.stdout
-	fmt.Fprintf(w, "Signing a trust_update:\n  epoch          %d\n  issued         %s\n  why            %q\n", body.Epoch, fmtUnix(body.Iat), body.Why)
-	printKeys(w, *body)
+	if caB != nil {
+		fmt.Fprintf(w, "Signing a gateway_ca frame:\n  epoch          %d\n  issued         %s\n  why            %q\n", caB.Epoch, fmtUnix(caB.Iat), caB.Why)
+		printCASet(w, *caB)
+	} else {
+		fmt.Fprintf(w, "Signing a trust_update:\n  epoch          %d\n  issued         %s\n  why            %q\n", body.Epoch, fmtUnix(body.Iat), body.Why)
+		printKeys(w, *body)
+	}
 	fmt.Fprintf(w, "  payload sha256 %s\n  signing as     kid %s", d.payloadSHA256(), k.KID)
 	if k.KID == d.primaryKid {
 		fmt.Fprintf(w, " (the primary root)")

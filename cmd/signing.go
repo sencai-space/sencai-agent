@@ -99,6 +99,7 @@ func runSigningStatus(cmd *cobra.Command, args []string) error {
 		st := in.State
 		fmt.Printf("state:             epoch=%d min_version=%q fence=%d revoked=%d added_keys=%d seen=%d\n",
 			st.Trust.Epoch, st.MinVersion, st.Fence, len(st.Trust.Revoked), len(st.Trust.Extra), len(st.Seen))
+		fmt.Printf("gateway CA set:    epoch=%d certificates=%d last_root=%.16s\n", st.GatewayCA.Epoch, len(st.GatewayCA.Set), st.GatewayCA.LastRoot)
 		for _, k := range []string{fleetsig.KindCaps, fleetsig.KindProbes} {
 			if hw, ok := st.HW[k]; ok {
 				fmt.Printf("  %-6s ver=%d signed by %.16s…\n", k, hw, st.HWKid[k])

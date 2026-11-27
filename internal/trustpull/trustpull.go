@@ -39,6 +39,8 @@ const (
 	MaxBody = 192 * 1024
 	// DefaultPath is where the frame lives under the release mirror.
 	DefaultPath = "/trust/trust-update.json"
+	// DefaultGatewayCAPath is where the gateway_ca frame (VULN-61) lives under the release mirror.
+	DefaultGatewayCAPath = "/trust/gateway-ca.json"
 	// Off in the configuration switches the pull off.
 	Off = "off"
 )
@@ -46,6 +48,10 @@ const (
 // Puller fetches and applies. Process is the verifier (fleetsig.Verifier.Process); OnAccepted is called after a
 // frame was accepted and committed (to report the new state).
 type Puller struct {
+	// Kind is the payload kind this puller accepts (default trust_update); a frame of another kind found at the address is never
+	// handed to the verifier. Name is how the log lines call it.
+	Kind       string
+	Name       string
 	URL        string
 	Interval   time.Duration
 	Client     *http.Client
@@ -61,12 +67,17 @@ type Puller struct {
 // URLFor returns the URL to pull from: the configured one, the default under mirrorBase when none is configured,
 // or "" when the pull is switched off or the address is not an https URL (reason says why).
 func URLFor(configured, mirrorBase string) (u, reason string) {
+	return URLForPath(configured, mirrorBase, DefaultPath)
+}
+
+// URLForPath is URLFor for a frame that lives at path under the release mirror.
+func URLForPath(configured, mirrorBase, path string) (u, reason string) {
 	c := strings.TrimSpace(configured)
 	if strings.EqualFold(c, Off) {
 		return "", "switched off in the configuration"
 	}
 	if c == "" {
-		c = strings.TrimRight(mirrorBase, "/") + DefaultPath
+		c = strings.TrimRight(mirrorBase, "/") + path
 	}
 	p, err := url.Parse(c)
 	if err != nil || p.Scheme != "https" || p.Host == "" || p.User != nil {
@@ -140,14 +151,14 @@ func (p *Puller) Once(ctx context.Context) {
 	if p.haveLast && sum == p.lastSum {
 		return // the very frame we already looked at
 	}
-	if err := requireTrustUpdate(body); err != nil {
-		p.fail("the file is not a trust update: %v", err)
+	if err := requireKind(body, p.kind()); err != nil {
+		p.fail("the file is not a %s: %v", p.kind(), err)
 		return
 	}
 	res := p.Process(body)
 	p.lastSum, p.haveLast = sum, true
 	if res.Accepted {
-		p.logf("trustpull: accepted a trust update from the independent source (applied=%v)", res.Applied)
+		p.logf("trustpull: accepted a %s from the independent source (applied=%v)", p.kind(), res.Applied)
 		if p.OnAccepted != nil {
 			p.OnAccepted(res)
 		}
@@ -199,7 +210,17 @@ func (p *Puller) recovered() {
 
 // requireTrustUpdate checks, before the verifier sees the file, that the signed payload is a trust update. The
 // verifier would also accept a signed command; this channel must never carry one.
-func requireTrustUpdate(raw []byte) error {
+func requireTrustUpdate(raw []byte) error { return requireKind(raw, fleetsig.KindTrustUpdate) }
+
+func (p *Puller) kind() string {
+	if p.Kind != "" {
+		return p.Kind
+	}
+	return fleetsig.KindTrustUpdate
+}
+
+// requireKind is requireTrustUpdate for any single accepted kind.
+func requireKind(raw []byte, want string) error {
 	var frame struct {
 		Payload string `json:"payload"`
 	}
@@ -216,7 +237,7 @@ func requireTrustUpdate(raw []byte) error {
 	if err := json.Unmarshal(payload, &head); err != nil {
 		return errors.New("the payload is not JSON")
 	}
-	if head.Kind != fleetsig.KindTrustUpdate {
+	if head.Kind != want {
 		return fmt.Errorf("kind %q", head.Kind)
 	}
 	return nil

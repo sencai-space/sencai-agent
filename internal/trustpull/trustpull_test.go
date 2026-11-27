@@ -128,3 +128,44 @@ func TestURLFor(t *testing.T) {
 		}
 	}
 }
+
+func TestAGatewayCAFileIsAcceptedOnlyByAPullerOfThatKind(t *testing.T) {
+	serve := func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, frame("gateway_ca")) }
+	// the default puller (trust_update) refuses it
+	p, processed, _, done := newPuller(t, serve, true)
+	p.Once(context.Background())
+	done()
+	if *processed != 0 {
+		t.Fatal("a gateway_ca file reached the verifier of the trust_update puller")
+	}
+	// the gateway CA puller takes it, once
+	p, processed, accepted, done := newPuller(t, serve, true)
+	defer done()
+	p.Kind = fleetsig.KindGatewayCA
+	p.Once(context.Background())
+	p.Once(context.Background())
+	if *processed != 1 || *accepted != 1 {
+		t.Fatalf("processed=%d accepted=%d, want 1 and 1", *processed, *accepted)
+	}
+}
+
+func TestTheGatewayCAPullerNeverProcessesOtherKinds(t *testing.T) {
+	for _, kind := range []string{"trust_update", "exec", "update", ""} {
+		p, processed, _, done := newPuller(t, func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, frame(kind)) }, true)
+		p.Kind = fleetsig.KindGatewayCA
+		p.Once(context.Background())
+		done()
+		if *processed != 0 {
+			t.Fatalf("kind %q reached the verifier of the gateway CA puller", kind)
+		}
+	}
+}
+
+func TestURLForPathUsesTheGatewayCAPath(t *testing.T) {
+	if got, _ := URLForPath("", "https://m.example/", DefaultGatewayCAPath); got != "https://m.example/trust/gateway-ca.json" {
+		t.Fatalf("got %q", got)
+	}
+	if got, reason := URLForPath("off", "https://m.example", DefaultGatewayCAPath); got != "" || !strings.Contains(reason, "switched off") {
+		t.Fatalf("got %q, %q", got, reason)
+	}
+}
