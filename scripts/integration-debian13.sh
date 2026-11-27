@@ -5,7 +5,7 @@
 #   SENCAI_INTEGRATION_TESTS=patchv2 scripts/integration-debian13.sh
 #   SENCAI_INTEGRATION_RUN='Killed' scripts/integration-debian13.sh    # a -test.run pattern
 #
-# 1. builds a static sencai-agent and the integration test binaries in golang:1.25-alpine
+# 1. builds a static sencai-agent and the integration test binaries in golang:1.27-alpine
 #    (heavy: start it through the admission queue, tools/slot.sh go 2 -- ...)
 # 2. runs them in `docker run --rm debian:13`, against a local flat apt repository of test
 #    packages. The host's apt, dpkg and packages are never touched: everything that installs
@@ -23,7 +23,7 @@ docker volume create sencai-agent-go-build >/dev/null
 docker run --rm -e CGO_ENABLED=0 \
   -v "$repo":/app -v "$out":/out \
   -v sencai-agent-go-mod:/go/pkg/mod -v sencai-agent-go-build:/root/.cache/go-build \
-  -w /app golang:1.25-alpine sh -ec '
+  -w /app golang:1.27-alpine sh -ec '
     go build -o /out/sencai-agent .
     go test -c -tags=integration -o /out/patchv2.test ./internal/patchv2
     go test -c -tags=integration -o /out/ws.test ./internal/ws

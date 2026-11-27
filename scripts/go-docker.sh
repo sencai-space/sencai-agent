@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Runs `go` inside golang:1.25-alpine for machines without a host Go
+# Runs `go` inside golang:1.27-alpine for machines without a host Go
 # toolchain — the sibling of sencai-backend/scripts/go-docker.sh, pinned to
-# the toolchain this module declares (go.mod: go 1.25.0). Raised from 1.22
+# the toolchain the CI and both Dockerfiles use (go.mod declares `go 1.26.0` as the minimum, required by golang.org/x/net; the toolchain moved to 1.27
+# on 2026-11-27 because the 1.25 line has unfixed standard-library vulnerabilities). Raised from 1.22
 # on 2026-09-10 together with go.mod, both Dockerfiles and all three
 # workflows: golang.org/x/net v0.55.0 requires go >= 1.25, so the security
 # bump could not land without moving the whole set at once.
@@ -17,7 +18,7 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IMAGE="golang:1.25-alpine"
+IMAGE="golang:1.27-alpine"
 MODCACHE_VOLUME="sencai-agent-go-mod"
 BUILDCACHE_VOLUME="sencai-agent-go-build"
 

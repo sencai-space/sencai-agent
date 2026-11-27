@@ -8,6 +8,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Security (2026-11-27, GitLab CI govulncheck)
+- Go toolchain 1.25 -> 1.27 (both Dockerfiles, `scripts/go-docker.sh`, the integration and dev-reference scripts, `GO_VERSION` in `.gitlab-ci.yml`): govulncheck found standard-library vulnerabilities fixed only on the 1.26+ lines. `go.mod` now declares `go 1.26.0`.
+- `golang.org/x/net` v0.55.0 -> v0.63.0 (GO-2026-5026 and the HTTP/2 findings fixed in v0.60.0), with `x/sys`, `x/term`, `x/text`; `github.com/gorilla/websocket` v1.5.3 -> v1.5.4-0.20240701034025-d67f41855da4 (GO-2026-6278, weak PRNG for the WebSocket mask key; the fix has no tagged release yet). `govulncheck ./...` reports no vulnerabilities.
+
+### Fixed (2026-11-27, GitLab CI)
+- `internal/metrics/collector.go` gofmt-ed and the temporary `GOFMT_EXCLUDE` removed.
+
 ### Added (VULN-59, the agent renews its own client certificate before it expires)
 - **Renewal** (`internal/ws/certrenew.go`): the client certificate that the gateway issues at enrolment lived 365 days and the agent had no call to renew it, so a year after enrolment the agent could no longer connect. When 60-67 % of the certificate's life is over (spread per agent by its id, so a fleet does not call at once) the agent generates a NEW RSA 2048 key on the host and sends a CSR to `POST {gateway}/renew` over mTLS with its CURRENT certificate (no enrolment token; the same proxy and CA handling as the WebSocket link). It checks the answer (our new key, our agent id, chained to the CA we already trust, valid now), installs the new pair, reloads the TLS configuration and the host secret delivery proof signer, and ends the session without a backoff so the next connection presents the new certificate. The gateway activates the new certificate on that first connection and retires the old one at that moment.
 - **`internal/credstore`**: the pair of key and certificate is replaced without ever leaving the host without a usable one. `Install` writes the new pair, keeps the replaced pair as `.prev`, moves the new one in; `Load` tries every pair the files can form (so a crash at ANY step of the move leaves a usable pair, covered by a test per step) and `Recover` puts the winner under the normal names at start. After the first successful connection with the new certificate the old pair is deleted (`Confirm`), so the old private key does not linger. A re-enrolment also deletes any leftover `.prev` / `.new`.

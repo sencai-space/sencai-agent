@@ -31,7 +31,7 @@
 #   --out          output directory, OUTSIDE the repository (binaries + SHA256SUMS + BUILDINFO)
 #   --version-base base version, default: the next patch after the newest `v*` tag, else 0.1.0
 #
-# Needs docker (builds in golang:1.25-alpine like scripts/go-docker.sh) and openssl.
+# Needs docker (builds in golang:1.27-alpine like scripts/go-docker.sh) and openssl.
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -108,7 +108,7 @@ ld="-s -w -X github.com/sencai/sencai-agent/cmd.AgentVersion=${version} -X githu
 docker run --rm -e CGO_ENABLED=0 -e GOOS=linux \
   -v "$repo":/app -v "$out":/out \
   -v sencai-agent-go-mod:/go/pkg/mod -v sencai-agent-go-build:/root/.cache/go-build \
-  -w /app golang:1.25-alpine sh -ec "
+  -w /app golang:1.27-alpine sh -ec "
     for arch in amd64 arm64; do
       GOARCH=\$arch go build -tags devtrust -trimpath -ldflags '$ld' -o /out/sencai-agent-devref-linux-\$arch .
     done

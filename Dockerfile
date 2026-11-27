@@ -1,4 +1,4 @@
-FROM golang:1.25-alpine AS builder
+FROM golang:1.27-alpine AS builder
 WORKDIR /app
 # Version injected into the binary via -ldflags -X (see cmd/root.go —
 # AgentVersion is a `var`, not a `const`, specifically for this override).

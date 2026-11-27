@@ -402,7 +402,7 @@ disk — the pod runs with `readOnlyRootFilesystem: true` and `/tmp` is an
 ### Metrics collection (`internal/k8s/collector.go`)
 
 Node/pod/namespace counts via `k8s.io/client-go` (`v0.31.14`, the last
-version declaring `go 1.22.0` — well under this repo's `go 1.25.0`, so it
+version declaring `go 1.22.0` — well under this repo's `go 1.26.0`, so it
 builds with no change needed). `List` with `Limit: 1` plus reading
 `ListMeta.RemainingItemCount` is cheaper than pulling every object; if
 the server doesn't populate `RemainingItemCount`, it falls back to a
@@ -1628,13 +1628,13 @@ The mTLS client certificate the gateway issues at enrolment (365 days) is renewe
 
 | Layer | Technology |
 |-------|------------|
-| Language | Go 1.25.0 (`go.mod`: `go 1.25.0`, no separate `toolchain` directive; pinned via the `golang:1.25-alpine` image in `scripts/go-docker.sh`, both Dockerfiles and all three CI workflows — raised from 1.22 on 2026-09-10 to pick up a `golang.org/x/net` security bump) |
+| Language | Go 1.27 toolchain, `go.mod` minimum `go 1.26.0` (no separate `toolchain` directive; toolchain moved 1.25 -> 1.27 on 2026-11-27 for the standard-library fixes govulncheck reported; pinned via the `golang:1.27-alpine` image in `scripts/go-docker.sh`, both Dockerfiles and all three CI workflows — raised from 1.22 on 2026-09-10 to pick up a `golang.org/x/net` security bump) |
 | CLI | spf13/cobra (host-fleet binary only — `cmd/k8sagent` doesn't use cobra) |
 | WebSocket | gorilla/websocket (host-fleet only) |
 | Telemetry | shirou/gopsutil/v3 (cpu, mem, disk, host) — host-fleet only |
 | Configuration | gopkg.in/yaml.v3 (host-fleet); `cmd/k8sagent` reads only env vars, no config file |
 | TLS | stdlib `crypto/tls` (mTLS client cert) — host-fleet only |
-| Kubernetes | `k8s.io/client-go` `v0.31.14` (the last version declaring `go 1.22.0` — well under this repo's `go 1.25.0`, builds with no change needed) — `cmd/k8sagent` only |
+| Kubernetes | `k8s.io/client-go` `v0.31.14` (the last version declaring `go 1.22.0` — well under this repo's `go 1.26.0`, builds with no change needed) — `cmd/k8sagent` only |
 | Build targets | `Dockerfile` → `sencai-agent`; `Dockerfile.k8sagent` → `sencai-k8s-agent`; both `FROM scratch` |
 
 ---
@@ -2043,7 +2043,7 @@ Certs in `/etc/sencai-agent/certs/` (directory `0700`, `key.pem`
 ## Building and running
 
 There's no Go toolchain assumed on your machine — `scripts/go-docker.sh`
-runs `go` inside `golang:1.25-alpine` with cache volumes, pinned to the
+runs `go` inside `golang:1.27-alpine` with cache volumes, pinned to the
 toolchain declared in `go.mod`.
 
 ```bash

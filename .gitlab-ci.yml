@@ -20,6 +20,9 @@ include:
 stages: [test, build, scan, release, publish, schedule]
 
 variables:
+  # Go 1.25 má neopravené zranitelnosti standardní knihovny (govulncheck, opravy jen od 1.26); go.mod
+  # má `go 1.26.0` jako minimum jazyka (vyžaduje ho golang.org/x/net), toolchain je 1.27 (stejně jako Dockerfiles a go-docker.sh).
+  GO_VERSION: "1.27"
   # Původní GitHub ci.yml měl `go test ./... -timeout 30s`. internal/ws sama potřebuje
   # ~30 s i na volném stroji (naměřeno 29-31 s), takže 30 s je na hraně a flapuje;
   # release.yml používal 120 s, stejná hodnota platí i tady.
