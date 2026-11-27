@@ -33,6 +33,8 @@ var scopeKinds = []string{
 	fleetsig.KindExec, fleetsig.KindRunbook, fleetsig.KindPatches, fleetsig.KindQuarantine,
 	fleetsig.KindQuarantineRelease, fleetsig.KindUpdate, fleetsig.KindSecretDelivery,
 	fleetsig.KindSecretMaterial, fleetsig.KindRevoke, fleetsig.KindCaps, fleetsig.KindProbes, fleetsig.KindScan,
+	// the controlled-fix kinds (command_proto 3): a key scoped to them is a dedicated fix key, see fleetsig.dedicatedKeyFor
+	fleetsig.KindPatchPreview, fleetsig.KindPatchApply, fleetsig.KindGateCheck,
 }
 
 // multiFlag collects a repeatable flag.

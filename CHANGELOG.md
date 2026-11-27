@@ -8,6 +8,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added (SEC-83, a dedicated signing key for the controlled-fix kinds)
+- Once a command key that `trust_update` added (two roots, valid now, not revoked) names `patch_preview`, `patch_apply` or `gate_check` in its scope, a key **without** a scope (the compiled-in command key and any unscoped added key) no longer signs that kind: `scope_violation`. Only a scoped key that lists the kind does. The rule is derived from the trust state the agent already keeps, so the wire format of `trust_update` is unchanged, an agent that has not taken the update behaves as before and an older agent that cannot parse the three kinds still refuses them (`bad_payload`). It exists so the backend can sign the fix kinds, which install packages as root and run customer scripts, with a Vault Transit key of their own (design: sencai-backend `internal/fleetsign/KEY-SEPARATION.md`). Per kind: a dedicated key for `gate_check` alone leaves the other two to the general key. Ending it: revoking the dedicated key (one root) or letting it expire gives the kinds back to the general key; a not-yet-valid key does not take anything over. Not released: the release workflow cannot run at the moment, so this is on `main` and tested, not shipped; an agent in the field changes behaviour only after this release AND a two-root `trust_update` that adds such a key.
+- `fleet-trust`: `scope=` may now name `patch_preview`, `patch_apply` and `gate_check` (its list stopped at `scan`, so the tool could not have built that update).
+- Tests: `dedicated_test.go` (exclusive once trusted, one kind only, revocation gives it back, not-yet-valid and expired do not take over, survives a restart); the helper arguments of the three kinds are now valid (they were `{}`).
+
 ## [0.3.10] — 2026-11-26
 
 ### Fixed (VULN-57, quarantine behind an HTTP proxy, 2026-11-26)

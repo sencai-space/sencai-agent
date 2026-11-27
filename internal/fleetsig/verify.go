@@ -351,6 +351,33 @@ func (v *Verifier) lookup(kid string) *Key {
 	return nil
 }
 
+// fixKinds are the kinds of the controlled fix (patch_preview, patch_apply, gate_check): they install packages as root and run
+// customer scripts, so the key that signs them can be a key of its own (SEC-83, design: sencai-backend
+// internal/fleetsign/KEY-SEPARATION.md).
+var fixKinds = map[string]bool{KindPatchPreview: true, KindPatchApply: true, KindGateCheck: true}
+
+// dedicatedKeyFor reports whether a command key added by trust_update, valid now and not revoked, names kind in its scope. From
+// that moment a key WITHOUT a scope (the compiled-in command key and any unscoped added key) no longer signs that kind: only a
+// scoped key that lists it does. Nothing in the wire format changes: the rule is derived from the trust state the agent already
+// keeps, so an agent that has not taken the update behaves as before and the update itself is the ordinary two-root add_keys.
+//
+// What it does NOT do: it does not narrow a key that is itself scoped to more than the fix kinds (that scope is checked above), and it
+// does not outlive the dedicated key. When that key is revoked, expires (naf), or is replaced by an update that no longer lists it,
+// the unscoped keys sign the kind again; a dedicated key is therefore added with naf 0 and replaced by a new dedicated key in one
+// update, never removed on its own unless going back is the intent. Not-yet-valid (nbf in the future) counts as absent.
+func (v *Verifier) dedicatedKeyFor(kind string, nowEff int64) bool {
+	for _, e := range v.st.Trust.Extra {
+		if e.Role != string(RoleCommand) || !contains(e.Scope, kind) || v.revoked(e.Kid) {
+			continue
+		}
+		if nowEff+skewPast < e.Nbf || (e.Naf > 0 && nowEff > e.Naf+skewPast) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func (v *Verifier) revoked(kid string) bool { return contains(v.st.Trust.Revoked, kid) }
 
 // Process verifies one signed_command frame (the raw WebSocket text) and, if it
@@ -562,6 +589,10 @@ func (v *Verifier) process(raw []byte, a *attempt) Result {
 		return v.reject(a, KindNotAllowedForKey)
 	}
 	if len(k.Scope) > 0 && !contains(k.Scope, kind) {
+		return v.reject(a, ScopeViolation)
+	}
+	// A key without a scope signs every command kind, except one that a DEDICATED key has taken over (see dedicatedKeyFor).
+	if len(k.Scope) == 0 && fixKinds[kind] && v.dedicatedKeyFor(kind, nowEff) {
 		return v.reject(a, ScopeViolation)
 	}
 	// 9. target binding

@@ -1416,6 +1416,8 @@ update` on apt hosts (refreshes the package lists, takes the apt lock, up to 2 m
 embedded command keys carry no scope, so the production key can send `scan`; a scoped extra key
 delivered by a trust update (for example the short quarantine-only JIT keys) cannot (`scope_violation`).
 
+**Dedicated key for the fix kinds (SEC-83).** A command key added by `trust_update` whose scope names `patch_preview`, `patch_apply` or `gate_check` (valid now, not revoked) takes that kind away from every unscoped key (`dedicatedKeyFor` in `verify.go`, `scope_violation`); `fleet-trust --add-key scope=` accepts the three names. No wire change. Revoking or expiring the dedicated key gives the kind back to the unscoped keys, so add it with `naf` 0. Design and the backend half: sencai-backend `internal/fleetsign/KEY-SEPARATION.md`.
+
 **Command protocol levels (VM-A02, `command_proto` 3).** Levels are cumulative and monotone: level N
 verifies every kind introduced at levels <= N and none above. 1 = the kinds of `fleet-vectors-v1.json`,
 2 = also `scan` (VM-204), **3 = also `patch_preview`, `patch_apply`, `gate_check`** (VM-A02; `ProtoVersion = 3`).

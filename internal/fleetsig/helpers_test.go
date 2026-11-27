@@ -128,6 +128,12 @@ func defaultArgs(kind string) string {
 		return `{"version":"v1.2.3","ring":10,"sha256":{"linux-amd64":"` + z + `","linux-arm64":"` + z + `"}}`
 	case KindSecretDelivery:
 		return `{"command_type":"secret_delivery.apply","payload":{"a":1}}`
+	case KindPatchPreview:
+		return `{"pkg_mgr":"apt","items":[{"name":"openssl","arch":"","min_version":"3.5.1-1+deb13u2","pin_version":""}],"origin":"security_only","exclude":[],"refresh":true}`
+	case KindPatchApply:
+		return fmt.Sprintf(`{"pkg_mgr":"apt","items":[{"name":"openssl","arch":"","min_version":"3.5.1-1+deb13u2","pin_version":"3.5.1-1+deb13u2"}],"allow_deps":[],"origin":"security_only","exclude":[],"service_restarts":"defer","window_start":%d,"window_end":%d,"min_remaining_s":600,"max_run_s":3600,"restore_point":"","post_scan":true}`, tT0+60, tT0+7260)
+	case KindGateCheck:
+		return `{"phase":"post","total_timeout_s":300,"checks":[{"id":"c2","type":"service_active","timeout_s":10,"target":"nginx.service","args":[],"expect":"","contains":""}]}`
 	case KindSecretMaterial:
 		z := "0000000000000000000000000000000000000000000000000000000000000000"
 		return `{"alg":"x","epk":"y","nonce":"n","ct":"c","value_version":1,"rpk_sha256":"` + z + `"}`
