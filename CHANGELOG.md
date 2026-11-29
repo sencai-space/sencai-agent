@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Changed (2026-11-29)
+- `release-images` copies the signed Kubernetes agent image to the public `ghcr.io/sencai-space/sencai-k8s-agent` with the same digest and signature (`cosign copy`), then verifies it there against `cosign.pub`. Needs the protected CI variables `GHCR_USERNAME` and `GHCR_TOKEN`; without them the job logs a warning and the public copy is not made. `v0.3.13` was copied by hand with the same commands.
+
 ## [0.3.13] — 2026-11-29
 
 First release since 0.3.9. The tags `v0.3.10`, `v0.3.11` and `v0.3.12` were created but nothing was published under them: the release moved from GitHub Actions to GitLab CI, and the first runs stopped on CI script errors (a missing key permission, then relative paths that break because the steps of a job share one shell). Everything below ships as 0.3.13. The signing trust for the new CI (Workload Identity Federation, service account bound to the one KMS key) was set up on 2026-11-29.

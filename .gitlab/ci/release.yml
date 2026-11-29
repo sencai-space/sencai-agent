@@ -84,6 +84,8 @@
     # Image jdou do registry tohoto GitLab projektu (dřív ghcr.io/sencai-space/...).
     IMAGE: $CI_REGISTRY_IMAGE
     K8S_IMAGE: $CI_REGISTRY_IMAGE/sencai-k8s-agent
+    # Veřejná kopie k8s agenta (zákazníci ji tahají odtud, viz release-images).
+    GHCR_K8S_IMAGE: ghcr.io/sencai-space/sencai-k8s-agent
 
 # --- 1. kontroly, build, balíčky, SBOM, checksums --------------------------------
 
@@ -362,8 +364,20 @@ release-images:
       cosign sign --yes --key "${KMS_KEY_URI}" "${DIGEST}"
       cosign verify --key dist/cosign.pub "${DIGEST}"
       echo "K8S_DIGEST=${DIGEST}" >> images.env
+      # Veřejná kopie pro zákazníky na ghcr.io (soukromý GitLab registry si zákazník bez přihlášení nestáhne).
+      # `cosign copy` přenese image se stejným digestem i s podpisem; ověření proti cosign.pub pak proběhne na
+      # ghcr referenci, kterou zákazník skutečně použije. Bez GHCR_TOKEN se kopie nevytvoří a log to říká nahlas.
+      if [ -n "${GHCR_TOKEN:-}" ]; then
+        echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+        cosign copy "${DIGEST}" "${GHCR_K8S_IMAGE}:${REL_VERSION}"
+        cosign verify --key dist/cosign.pub "${GHCR_K8S_IMAGE}@${DIGEST#*@}"
+        echo "Public copy: ${GHCR_K8S_IMAGE}@${DIGEST#*@}"
+      else
+        echo "WARNING: GHCR_TOKEN is not set, the public copy on ghcr.io was NOT published."
+      fi
   after_script:
     - docker logout "$CI_REGISTRY" || true
+    - docker logout ghcr.io || true
     - rm -f /tmp/gcp-oidc-token /tmp/gcp-adc.json
     - docker rmi "${IMAGE}:${REL_VERSION}" "${K8S_IMAGE}:${REL_VERSION}" 2>/dev/null || true
   artifacts:
