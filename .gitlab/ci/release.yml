@@ -246,7 +246,7 @@ release-sign:
     - |
       set -eu
       export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp-adc.json
-      cd dist
+      cd "${CI_PROJECT_DIR}/dist"
       # Explicitní jména binárek, NE `sencai-agent-linux-*`: jakmile existuje první .sig, ten glob chytí
       # i `sencai-agent-linux-amd64.sig` a ověření by hledalo `...sig.sig`.
       for f in sencai-agent-linux-amd64 sencai-agent-linux-arm64 \
@@ -263,7 +263,7 @@ release-sign:
     # přihlašovalo ke GCP a nedokázalo by nic o tom, co si zákazník může ověřit).
     - |
       set -eu
-      cd dist
+      cd "${CI_PROJECT_DIR}/dist"
       failed=0
       for f in sencai-agent-linux-amd64 sencai-agent-linux-arm64 \
                sencai-agent_*.deb sencai-agent_*.rpm \
@@ -279,7 +279,7 @@ release-sign:
     - |
       set -eu
       . ./release.env
-      cd dist
+      cd "${CI_PROJECT_DIR}/dist"
       expected="sencai-agent-linux-amd64 sencai-agent-linux-arm64
                 sencai-agent_${REL_NUMERIC}_amd64.deb sencai-agent_${REL_NUMERIC}_arm64.deb
                 sencai-agent_${REL_NUMERIC}_amd64.rpm sencai-agent_${REL_NUMERIC}_arm64.rpm
