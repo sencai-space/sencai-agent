@@ -142,7 +142,7 @@ release-build:
     # Build: jen linux/amd64 + arm64 (systemd démon; install.sh mapuje jen x86_64/aarch64).
     - |
       set -eu
-      . ./release.env
+      . "${CI_PROJECT_DIR}/release.env"
       mkdir -p dist
       # Agent v command_signing "auto" se od tohoto okamžiku (čas buildu + 30 dní) chová jako "required":
       # okno, ve kterém by brána mohla podávat nezamčenému agentovi nepodepsané příkazy, má pevný konec.
@@ -169,7 +169,7 @@ release-build:
       nfpm --version
     - |
       set -eu
-      . ./release.env
+      . "${CI_PROJECT_DIR}/release.env"
       chmod +x scripts/postinstall.sh scripts/preremove.sh
       for arch in amd64 arm64; do
         # nfpm.yaml balí ./sencai-agent a čte ${NFPM_ARCH} a ${VERSION} z prostředí; VERSION musí být
@@ -278,7 +278,7 @@ release-sign:
       [ "$failed" -eq 0 ] || { echo "ERROR: Refusing to publish: at least one artifact does not verify against the published public key."; exit 1; }
     - |
       set -eu
-      . ./release.env
+      . "${CI_PROJECT_DIR}/release.env"
       cd "${CI_PROJECT_DIR}/dist"
       expected="sencai-agent-linux-amd64 sencai-agent-linux-arm64
                 sencai-agent_${REL_NUMERIC}_amd64.deb sencai-agent_${REL_NUMERIC}_arm64.deb
@@ -332,7 +332,7 @@ release-images:
     - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
     - |
       set -eu
-      . ./release.env
+      . "${CI_PROJECT_DIR}/release.env"
       export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp-adc.json
       # Stejný sunset jako binárky vydání (viz release-build): čas buildu + 30 dní.
       AUTO_SUNSET="$(( $(date +%s) + 30 * 86400 ))"
@@ -347,7 +347,7 @@ release-images:
       echo "IMAGE_DIGEST=${DIGEST}" > images.env
     - |
       set -eu
-      . ./release.env
+      . "${CI_PROJECT_DIR}/release.env"
       export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp-adc.json
       if [ "${K8S_IMAGE_RELEASE_ENABLED:-true}" = "false" ]; then
         echo "Kubernetes agent image NOT released (K8S_IMAGE_RELEASE_ENABLED=false)."
@@ -400,7 +400,7 @@ release-publish:
     # GitLab vytvoří na commitu pipeline. Existující Release téže verze = chyba (verze se nepublikuje dvakrát).
     - |
       set -eu
-      . ./release.env
+      . "${CI_PROJECT_DIR}/release.env"
       API="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}"
       PKG="${API}/packages/generic/sencai-agent/${REL_VERSION}"
       for f in dist/*; do
@@ -425,7 +425,7 @@ release-publish:
     # (v0.3.6 jednou selhalo na přechodné chybě propustnosti).
     - |
       set -eu
-      . ./release.env
+      . "${CI_PROJECT_DIR}/release.env"
       export AWS_ACCESS_KEY_ID="${HETZNER_S3_ACCESS_KEY}" AWS_SECRET_ACCESS_KEY="${HETZNER_S3_SECRET_KEY}"
       for attempt in 1 2 3; do
         aws --endpoint-url "$S3_ENDPOINT" s3 cp dist/ "s3://${S3_BUCKET}/${REL_VERSION}/" --recursive --only-show-errors && break
@@ -436,7 +436,7 @@ release-publish:
     # bere podle jména, takže cache, která přežije upload, by dál servírovala předchozí instalátor a binárku.
     - |
       set -eu
-      . ./release.env
+      . "${CI_PROJECT_DIR}/release.env"
       export AWS_ACCESS_KEY_ID="${HETZNER_S3_ACCESS_KEY}" AWS_SECRET_ACCESS_KEY="${HETZNER_S3_SECRET_KEY}"
       if [ "${REL_STABLE}" != "true" ]; then echo "Prerelease: /latest/ untouched."; exit 0; fi
       for attempt in 1 2 3; do
@@ -447,7 +447,7 @@ release-publish:
     # Shrnutí (dřívější $GITHUB_STEP_SUMMARY): do logu a do release-summary.md.
     - |
       set -eu
-      . ./release.env
+      . "${CI_PROJECT_DIR}/release.env"
       AMD64_SHA=$(grep ' sencai-agent-linux-amd64$' dist/checksums.txt | cut -d' ' -f1)
       ARM64_SHA=$(grep ' sencai-agent-linux-arm64$' dist/checksums.txt | cut -d' ' -f1)
       {
