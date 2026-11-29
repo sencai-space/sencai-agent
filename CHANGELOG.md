@@ -8,9 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
-## [0.3.12] — 2026-11-29
+## [0.3.13] — 2026-11-29
 
-First release since 0.3.9. The tags `v0.3.10` (2026-11-26) and `v0.3.11` (2026-11-29) were created but nothing was published under them: the release moved from GitHub Actions to GitLab CI, and the first runs stopped at signing and at a script step (`cd dist` run twice in one shell). Everything below ships as 0.3.12. The signing trust for the new CI (Workload Identity Federation, service account bound to the one KMS key) was set up on 2026-11-29.
+First release since 0.3.9. The tags `v0.3.10`, `v0.3.11` and `v0.3.12` were created but nothing was published under them: the release moved from GitHub Actions to GitLab CI, and the first runs stopped on CI script errors (a missing key permission, then relative paths that break because the steps of a job share one shell). Everything below ships as 0.3.13. The signing trust for the new CI (Workload Identity Federation, service account bound to the one KMS key) was set up on 2026-11-29.
 
 ### Changed (read-only mirror note, 2026-11-27)
 - `README.md`: states that the repository is a read-only mirror (public text).
