@@ -284,6 +284,10 @@ into the pod log. Both call sites therefore go through
 `sanitizeErrorBody` (strips the secret that request sent, then truncates
 to 512 bytes).
 
+**`SENCAI_API_URL` must be https (VULN-72).** `LoadConfig` refuses plain `http://` unless the host is loopback or an in-cluster
+`*.svc` / `*.svc.cluster.local` name (`materialTransportAllowed`, the rule `material.go` uses for secret material) and any other
+scheme; the registration and connection tokens travel to it. A bare Service name (`http://sencai-backend:8080`) is refused too.
+
 **`SENCAI_API_URL` is never printed raw — the only path is
 `internal/k8s/redact.go`'s `redactURL`.** That variable may legitimately
 carry basic-auth userinfo (`http://user:password@host`, a backend behind
@@ -2063,7 +2067,11 @@ Certs in `/etc/sencai-agent/certs/` (directory `0700`, `key.pem`
   `older_than_days` a whole number 1..3650); `kill_process` takes an exact
   process NAME (`pkill -x`; `sshd`, `sencai-agent`, `systemd`, `init` are
   protected), no longer a `pkill -f` pattern; `restart_service` rejects unit
-  names starting with `-` and runs `systemctl restart -- NAME`. Every action's
+  names starting with `-` and runs `systemctl restart -- NAME`.
+  `run_approved_script` (VULN-72) resolves symlinks (the RESOLVED path must be inside the resolved
+  `/etc/sencai-agent/scripts/`), requires a root-only directory chain and a regular, root-owned,
+  single-link, executable file not writable by group/others, and executes the open descriptor
+  (`$0` is `/dev/fd/3`); dry run applies the same checks (`internal/runbook/approved_script_linux.go`). Every action's
   output is capped at 64 KiB (`internal/outcap`) because a runbook result is one
   WS frame. Tests: `internal/runbook/executor_test.go`.
 
