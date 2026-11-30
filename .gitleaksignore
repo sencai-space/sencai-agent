@@ -1,0 +1,8 @@
+# Historical gitleaks findings in test fixtures, sample data and documentation (reviewed 2026-11-30, 'gitleaks-history' nightly job).
+97400e34a86f0229528588eac9377891f9f0af2f:internal/secretdelivery/testdata/pop_fixture_key.pem:private-key:1
+97400e34a86f0229528588eac9377891f9f0af2f:internal/secretdelivery/seal_test.go:generic-api-key:37
+97400e34a86f0229528588eac9377891f9f0af2f:internal/secretdelivery/seal_test.go:generic-api-key:46
+86de75aa07c417261ad854a56889fb1e38d28235:internal/k8s/seal_test.go:generic-api-key:62
+86de75aa07c417261ad854a56889fb1e38d28235:internal/k8s/capability_test.go:generic-api-key:31
+b3280cf1a58b3891164b05dfcf1d6af3750fb12d:internal/k8s/logleak_test.go:generic-api-key:44
+8e355a76daf622a368fe12ecf531a1b0aff4b747:internal/k8s/client_test.go:generic-api-key:571
