@@ -85,6 +85,8 @@ type spec struct {
 	args   string // raw JSON of args
 	signer *ecdsa.PrivateKey
 	kid    string
+	act    string // by.act, default "user"
+	sub    string // by.sub, default "u1"
 }
 
 type body struct {
@@ -170,8 +172,14 @@ func (a *authority) frame(t testing.TB, s spec) []byte {
 	if s.signer == nil {
 		s.signer, s.kid = a.cmd, a.cmdKID
 	}
+	if s.act == "" {
+		s.act = "user"
+	}
+	if s.sub == "" {
+		s.sub = "u1"
+	}
 	b := body{V: 1, Kind: s.kind, KID: s.kid, AID: s.aid, OID: s.oid, CID: s.cid, JTI: s.jti, IAT: s.iat, EXP: s.exp,
-		By: map[string]any{"act": "user", "sub": "u1", "req": "r1"}, Why: "test", Args: json.RawMessage(s.args)}
+		By: map[string]any{"act": s.act, "sub": s.sub, "req": "r1"}, Why: "test", Args: json.RawMessage(s.args)}
 	if stateKinds[s.kind] {
 		v := s.ver
 		if v == 0 {

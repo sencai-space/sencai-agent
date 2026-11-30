@@ -1463,6 +1463,14 @@ an update drain, `patch_preview` does not. Normative vectors: `testdata/fleet-ve
 of the v1 keys are held by nobody); the same bytes live in sencai-backend `internal/fleetsign/testdata/` and
 agent-gateway `internal/server/testdata/`. A `trust_update` that scopes a key to the new kinds is `bad_payload`
 for a build below 3, so scope a production key to them only once the fleet runs this release.
+**Interactive shell kinds (OPS-125 F0, `command_proto` 5 NOT reported yet).** `shell_open` (60 s, `cid == args.sid`,
+`by.act` user and `by.sub` a Keycloak UUID, args `sid`, `relay_pub`, `email`, `cols`, `rows`, `max_s`, `idle_s`, no
+`local_user`) and `shell_close` (300 s, `sid` or `*`, a closed `reason` vocabulary) are known to the verifier
+(`internal/fleetsig/args_shell.go`); `dispatchSigned` has no handler for them and `ProtoVersion` stays 4 (a test pins it)
+until F2. The stream cryptography is `internal/shell` (pure functions only); the whole contract is
+`docs/AGENT-SHELL-PROTOCOL.md`, the vectors are `testdata/fleet-vectors-shell-v1.json` (`shellVectorsSHA256`, copies in
+sencai-backend and agent-gateway) and `internal/shell/testdata/shell-stream-vectors-v1.json` (copy in
+ssh-proxy-service `src/tests/fixtures`), generated once by `scripts/gen-shell-vectors` and `scripts/gen-shell-stream-vectors`.
 `internal/ws/gatecheck_handler.go` still holds the refusal-only stub of `handleGateCheck` (VM-A07). The handlers
 belong on `Client.rootContext()` (the process context `Run` was started with), never on the connection
 context. `Verifier.AuthenticatedNow()` is the clock the apply window uses.

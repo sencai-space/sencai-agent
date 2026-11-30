@@ -15,6 +15,12 @@ import (
 // the backend sends them only to an agent that reports 3 or more, an older agent would
 // reject them as bad_payload. 4 = also the root-signed gateway_ca frame (VULN-61); the gateway sends it
 // only to an agent that reports 4 or more.
+//
+// Level 5 (OPS-125, the interactive shell kinds shell_open and shell_close, fleet-vectors-shell-v1.json)
+// is NOT reported yet. Since F0 the verifier already knows the two kinds so that the golden vectors can be
+// replayed, but nothing dispatches them and the capability "shell" does not exist: the build keeps
+// reporting 4, so no backend sends one, and a stray one is consumed and logged as "no handler". The level
+// is raised to 5 by the change that adds the handler (F2), together with the doc comment above.
 const ProtoVersion = 4
 
 // StatusFrameType is the type of the agent-to-gateway report.

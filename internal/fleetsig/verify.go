@@ -589,6 +589,10 @@ func (v *Verifier) process(raw []byte, a *attempt) Result {
 	if kind == KindPatchApply && info.windowEnd <= iat {
 		return v.reject(a, BadPayload)
 	}
+	// shell_open: the command id is the session id and the actor is a person (OPS-125)
+	if kind == KindShellOpen && !checkShellOpenEnvelope(info, cid, act, sub) {
+		return v.reject(a, BadPayload)
+	}
 
 	// 7. the body's kid must be the outer kid (a signature cannot be moved under another key record)
 	if pkid != fkid {
@@ -632,7 +636,7 @@ func (v *Verifier) process(raw []byte, a *attempt) Result {
 	}
 
 	// 11. replay and version
-	prio := kind == KindRevoke || kind == KindQuarantine || kind == KindQuarantineRelease
+	prio := kind == KindRevoke || kind == KindQuarantine || kind == KindQuarantineRelease || kind == KindShellClose
 	isQ := kind == KindQuarantine || kind == KindQuarantineRelease
 	cidKey := ""
 	if oneShotCID[kind] {
@@ -784,7 +788,7 @@ func (v *Verifier) process(raw []byte, a *attempt) Result {
 var gatedKinds = map[string]bool{
 	KindExec: true, KindRunbook: true, KindPatches: true,
 	KindSecretDelivery: true, KindSecretMaterial: true, KindUpdate: true,
-	KindScan: true, KindPatchApply: true, KindGateCheck: true,
+	KindScan: true, KindPatchApply: true, KindGateCheck: true, KindShellOpen: true,
 }
 
 // oneShotCID kinds have a single-use command id on top of the single-use jti: a lost
@@ -792,6 +796,7 @@ var gatedKinds = map[string]bool{
 var oneShotCID = map[string]bool{
 	KindExec: true, KindRunbook: true, KindPatches: true, KindScan: true,
 	KindPatchPreview: true, KindPatchApply: true, KindGateCheck: true,
+	KindShellOpen: true, KindShellClose: true,
 	KindK8sTrafficSwitch: true, KindK8sTrafficRollback: true,
 }
 

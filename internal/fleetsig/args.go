@@ -61,6 +61,7 @@ var commandKinds = map[string]bool{
 	KindQuarantineRelease: true, KindUpdate: true, KindSecretDelivery: true,
 	KindSecretMaterial: true, KindRevoke: true, KindCaps: true, KindProbes: true, KindScan: true,
 	KindPatchPreview: true, KindPatchApply: true, KindGateCheck: true,
+	KindShellOpen: true, KindShellClose: true,
 	KindK8sTrafficSwitch: true, KindK8sTrafficRollback: true,
 }
 
@@ -72,6 +73,8 @@ var ttlMax = map[string]int64{
 	KindScan: 300,
 	// patch v2: the envelope life is a ceiling; the backend uses 300 s (preview, gate) and 600 s (apply).
 	KindPatchPreview: 900, KindPatchApply: 900, KindGateCheck: 900,
+	// interactive shell (OPS-125): an open is for the person who is waiting for it, a close is a stop order
+	KindShellOpen: 60, KindShellClose: 300,
 	// k8s traffic: the agent sees the command on its next heartbeat, so five minutes is the ceiling.
 	KindK8sTrafficSwitch: 300, KindK8sTrafficRollback: 300,
 }
@@ -86,6 +89,8 @@ type argsInfo struct {
 	// windowEnd is the patch_apply window_end; verify checks it against the envelope iat
 	// (a window that is already over when it was signed is a bad payload).
 	windowEnd int64
+	// shellSID is the shell_open session id; verify requires the envelope's cid to equal it.
+	shellSID string
 }
 
 // validateArgs checks args against the exact shape of a kind. Unknown members
@@ -167,6 +172,10 @@ func validateArgs(kind string, a map[string]json.RawMessage) (argsInfo, bool) {
 		return validatePatchApply(a)
 	case KindGateCheck:
 		return validateGateCheck(a)
+	case KindShellOpen:
+		return validateShellOpen(a)
+	case KindShellClose:
+		return validateShellClose(a)
 	case KindQuarantine, KindQuarantineRelease, KindRevoke:
 		if !exactKeys(a, []string{"reason"}) {
 			return info, false
