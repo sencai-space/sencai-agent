@@ -282,6 +282,15 @@ pushing a new root-privileged binary to every customer host deserves a human.
 
 ---
 
+## 4b. A release that carries the interactive terminal (OPS-125, `command_proto` 5)
+
+The first release built from a tree with `internal/shell` reports `command_proto` 5 and knows the capability `shell`. What that changes for the person cutting it:
+
+- Nothing turns on by itself. The terminal needs the capability `shell` (granted by an org admin in the platform), a signed command per session, and the host's own `/etc/sencai-agent/shell.yaml`; `install.sh --enable-shell` writes only a skeleton without people. A host that is simply updated has no `shell.yaml`, so the terminal stays refused (`shell_disabled`).
+- The backend sends `shell_open` only to an agent that reports 5. Roll the release out before the platform offers the terminal (the order of the OPS-125 phases is in the task).
+- Before tagging, run `scripts/integration-shell-debian13.sh` (Docker, a throwaway Debian 13 container with systemd as PID 1). It is the proof that the shell is outside the agent unit's sandbox and that ending a session kills what the person left behind; unit tests cannot show either.
+- `check-fleet-keys.sh` and the golden vectors are unchanged: the shell kinds reuse the command keys, there is no new key.
+
 ## 5. The agent pins the signing key (closed 2026-10-25)
 
 Until 2026-10-25 the self-updater's signature check was best-effort and it

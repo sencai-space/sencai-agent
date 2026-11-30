@@ -72,6 +72,7 @@ cmd/
   start.go                    # signal handling + ws.Client.Run
   status.go                   # config + x509 expiry + TCP dial reachability
   update.go                   # sencai-agent update — ring-based signed self-update
+  shell.go                    # sencai-agent shell status|kill [sid|--all] — the host's policy and the running terminal sessions (OPS-125)
 internal/
   cis/                         # Lynis CIS hardening scan
   config/config.go            # Load/Save YAML, ConfigDir, DataDir
@@ -96,12 +97,14 @@ internal/
   secretdelivery/             # host secret delivery (file / env_var): §3.3 validation + list hashes, target hash,
                               # seal open, proof signing, result codes, payload decoding, read-only policy file,
                               # file + env writers, manifest, revoke cleanup, frame Handler (handler.go), report (report.go)
+  shell/                      # interactive terminal relayed by the agent (OPS-125, F2): shell.yaml policy, pty, systemd-run spawn, session state machine, data connection, flow control; shelltest/ = the relay side for tests; see "Interactive shell"
   update/updater.go           # self-update: CheckAndApply, VerifyChecksum, AtomicReplace, Rollback, RingAssignment
   update/version.go           # target-version validation (path-safe) + semver ordering (anti-downgrade)
   update/signature.go         # mandatory release-signature check against the key compiled in (go:embed cosign.pub)
   whitelist/whitelist.go      # deny-by-default capability whitelist
   ws/client.go                # WSS+mTLS client, heartbeat, reconnect, revoke, whitelist-gated capabilities
   ws/secretdelivery.go        # glue: routes secret_delivery / secret_material(_refused) to secretdelivery.Handler
+  ws/shell.go                 # glue: routes the verified shell_open / shell_close to shell.Manager, ends sessions on capability loss / revoke / update / exit, adds the `shell` member to command_status
 .gitlab-ci.yml                # GitLab CI: tests, checks, dev/prod image publish, manual package-dev + promote-latest (includes sencai/ci-templates)
 .gitlab/ci/release.yml        # release: cross-compile + cosign KMS (key-based) signing + SBOM + registry push + Hetzner mirror
 nfpm.yaml                     # nfpm configuration for .deb/.rpm packages
@@ -991,6 +994,7 @@ exec
 quarantine:isolate, quarantine:release
 probe
 secret:deliver
+shell
 ```
 
 Everything else is implicitly denied. Extending the whitelist requires a
@@ -1467,14 +1471,15 @@ an update drain, `patch_preview` does not. Normative vectors: `testdata/fleet-ve
 of the v1 keys are held by nobody); the same bytes live in sencai-backend `internal/fleetsign/testdata/` and
 agent-gateway `internal/server/testdata/`. A `trust_update` that scopes a key to the new kinds is `bad_payload`
 for a build below 3, so scope a production key to them only once the fleet runs this release.
-**Interactive shell kinds (OPS-125 F0, `command_proto` 5 NOT reported yet).** `shell_open` (60 s, `cid == args.sid`,
+**Interactive shell kinds (OPS-125, `command_proto` 5, reported since F2).** `shell_open` (60 s, `cid == args.sid`,
 `by.act` user and `by.sub` a Keycloak UUID, args `sid`, `relay_pub`, `email`, `cols`, `rows`, `max_s`, `idle_s`, no
-`local_user`) and `shell_close` (300 s, `sid` or `*`, a closed `reason` vocabulary) are known to the verifier
-(`internal/fleetsig/args_shell.go`); `dispatchSigned` has no handler for them and `ProtoVersion` stays 4 (a test pins it)
-until F2. The stream cryptography is `internal/shell` (pure functions only); the whole contract is
+`local_user`) and `shell_close` (300 s, `sid` or `*`, a closed `reason` vocabulary) are verified in
+`internal/fleetsig/args_shell.go`, dispatched in `internal/ws/shell.go` and `ProtoVersion` is 5 (a test pins it);
+the backend sends them only to an agent that reports 5. The stream cryptography is `internal/shell`; the whole contract is
 `docs/AGENT-SHELL-PROTOCOL.md`, the vectors are `testdata/fleet-vectors-shell-v1.json` (`shellVectorsSHA256`, copies in
 sencai-backend and agent-gateway) and `internal/shell/testdata/shell-stream-vectors-v1.json` (copy in
 ssh-proxy-service `src/tests/fixtures`), generated once by `scripts/gen-shell-vectors` and `scripts/gen-shell-stream-vectors`.
+See "Interactive shell" below for what the agent does with them.
 `internal/ws/gatecheck_handler.go` still holds the refusal-only stub of `handleGateCheck` (VM-A07). The handlers
 belong on `Client.rootContext()` (the process context `Run` was started with), never on the connection
 context. `Verifier.AuthenticatedNow()` is the clock the apply window uses.
@@ -1633,6 +1638,67 @@ touching it or `internal/fleetsig/trust.go`:
 - `sign` never signs unconfirmed (review debt 1, fixed): every signature needs `--expect-sha256 <hash>` or, at a terminal (`env.interactive`, `term.IsTerminal(stdin)`),
   typing the first 12 characters of the payload sha256; no flag and no terminal (or `--key -`, which uses stdin for the key) refuses. Tests use `runSign` (adds the flag) or `runTTY`.
 - The partial document (`sencai-fleet-trust-partial/1`) is the tool's own working format; only the finished frame is a wire format.
+
+## Interactive shell (OPS-125)
+
+A person with the permission `fleet.exec:shell` opens an interactive terminal on a host through the agent: the host dials
+OUT (`wss://<gateway>/shell/<sid>`), so no inbound port, VPN or sshd is needed. The contract is `docs/AGENT-SHELL-PROTOCOL.md`;
+this section is what the agent implements and the traps. **The shell runs as the person's OWN local account, mapped by the
+host's administrator; the agent never creates, changes or deletes an account and the platform never names one.**
+
+**Three gates, all must open.** (1) The capability `shell` (whitelisted, sensitive; checked in `Manager.admit` through
+`effectiveCaps()`, so it is the verified leased set once signing is enforced, and again every 60 s while a session runs).
+(2) A signed `shell_open` for one person (the verifier: signature, single-use `cid == sid`, 60 s, `by.act` user, drain gate).
+(3) The host's own `/etc/sencai-agent/shell.yaml` (root-owned, not writable by group or others, no symlink, at most 16 KiB; strict parser in
+`internal/shell/policy.go`: unknown key, duplicate key, `yes`/`on`, a quoted number, an anchor, an alias, a second document,
+an upper-case e-mail, a non-account value is "disabled", never "defaults"). `users` maps the person's e-mail (from the signed
+args) or Keycloak subject (`by.sub`) to an existing account; both keys present must agree; none is `user_not_mapped`. The account
+must exist (`getent passwd`, fallback `/etc/passwd`) with a login shell in `/etc/shells` (never `nologin`/`false`), root only with
+`allow_root: true`. Effective limits are the smaller of the signed `max_s`/`idle_s` and the file's. The file is read at every open
+and every 60 s; a change that forbids a running session ends it with `policy_disabled`. `install.sh --enable-shell` writes only a skeleton
+(`enabled: true`, `users: {}`, 0600) and never creates an account; nothing server-side can write the file (the secret delivery
+denylist covers `/etc/sencai-agent/`).
+
+**Order on the wire (the part that must not be reordered).** `Manager.Open` returns at once. A refusal (2001 to 2006) still dials,
+proves itself, waits for `HELLO_ACK` and sends a sealed `CLOSE` with the code instead of `READY` (the person learns why); no pty is
+opened. An accepted open reserves a slot under the manager lock (the limit holds under concurrent opens), dials (30 s), sends `HELLO_AGENT`
+with the RSA proof of the mTLS key (`SignProof`, salt 32), and **only after a `HELLO_ACK` whose transcript hash matches (constant time)** opens the pty and
+starts the shell, then sends `READY`. A forged ACK, an ACK of the wrong kind or no ACK in 15 s starts nothing. The data
+connection uses `Client.currentDialer()`, so it has the same client certificate, the same pinned gateway CA and the same proxy as `/ws`
+(`deriveGatewayURL`); the sub-protocol `sencai.agent-shell.v1` must be negotiated.
+
+**Spawn (`internal/shell/spawn_linux.go`).** With systemd (`/run/systemd/system` exists) the shell is a transient unit
+`sencai-shell-<sid>` started by `systemd-run` (argv pinned by `TestSystemdRunArgv`): `--uid=<account>`, `Type=exec`, `TTYPath=/dev/pts/N`
+(the agent opens the pty and gives the slave to the account), `KillMode=control-group`, `RuntimeMaxSec=max+60`, `PAMName=login`, login shell `-l`.
+The unit is a child of PID 1, so it has neither `NoNewPrivileges` nor `ProtectSystem` of the agent unit: `sudo` and writes to `/etc` work as on any login.
+**No fallback to a direct child when systemd runs** (a missing `systemd-run` is a refusal, `spawn_failed`); only a host without systemd gets the `setsid`
+child (own session, the pty as controlling terminal, `Credential` with the account's groups; `Stop` kills the session, not processes that left it with setsid).
+Two traps found on real systemd 257 (Debian 13, `scripts/integration-shell-debian13.sh`), both pinned:
+`--working-directory=~` is expanded by `systemd-run` itself to the agent's root home and the unit fails with `200/CHDIR` for everyone else, so it is
+`--property=WorkingDirectory=~`; and `pam_systemd` (in every Debian PAM stack) **moves the process into `session-N.scope`, outside the unit's control group**, so
+`systemctl stop` ended the shell but not a `nohup`/`setsid` process it left behind: `XDG_SESSION_CLASS=none` (set, then `UnsetEnvironment`) keeps the PAM session and the
+process in the unit. The price: no logind session (`loginctl`, `XDG_RUNTIME_DIR`, a user manager); utmp comes from `UtmpIdentifier`.
+
+**Session (`session.go`).** Output: the pty master is read only while there is credit (256 KiB per direction, `WINDOW` after 128 KiB consumed; at zero credit the agent stops
+reading the pty so the program blocks on its write). Input is queued bounded by the credit it granted and written by one goroutine. Strict sequence numbers and the AEAD tag: any gap,
+repeat, bad tag, text message, unknown frame type or a `WINDOW` above the limit ends the session with `CLOSE 1003`. The relay sends `PING` every 20 s; 60 s of silence ends it. Idle and maximum are enforced by the agent
+(`monitor`, 1 s tick), and so is the kill marker of the CLI. The end of a session (any cause, the first wins) sends `CLOSE`, closes the connection, stops the unit (`systemctl stop`, systemd kills the whole
+control group), closes the pty and removes the record.
+
+**What ends sessions.** `shell_close` (sid or `*`; reasons map to 1010 to 1013), `capabilities_update`/signed caps without `shell` (1011), revoke (1013, before the state is wiped, new opens refused),
+an update (1014, BEFORE the binary is replaced; a `shell_open` during the drain is `agent_updating` from the verifier), the agent's exit (1015), a policy that forbids (1016), idle (1001), maximum (1002),
+the person closing, the shell exiting (1000, reason `exit=<n>` in the setsid mode and `exit` under systemd, where the unit is collected at once and its status is gone), `sencai-agent shell kill`.
+
+**CLI.** `sencai-agent shell status` prints the policy (file state or why it is unusable, mapped people and accounts, `allow_root`, limits), whether `shell` is granted, and the running sessions from `/run/sencai-agent/shell/<sid>.json`
+(0600, cleared at agent start; contains the person's subject and e-mail, no key, no terminal data). `shell kill [sid|--all]` (root only) writes a marker the agent looks at every second (so it reports `admin`) and stops the unit itself, so it works with a hung or dead agent.
+
+**Reporting.** `command_status` carries an informative `shell` member `{enabled, mapped_users, allow_root, max_sessions, active_sessions, error?}` (no names, addresses or keys) so the UI can say "shell ready"; it is never used to authorise.
+
+**Journal.** At open: `shell open sid=%q by=%q email=%q user=%q`, at refusal `shell refused ... code=`, at end `shell close ... code= reason= seconds= bytes_in= bytes_out=`. Values from outside are quoted and clipped. The terminal content is never logged.
+
+**Tests.** `internal/shell/*_test.go` use the real pty and the setsid mode as an unprivileged account (no systemd needed) against `internal/shell/shelltest` (an in-memory connection and a relay that speaks the protocol with the same pure functions); `internal/ws/shell_test.go`
+drives the signed frames through the real read loop. `scripts/integration-shell-debian13.sh` (Docker, `debian:13` with systemd as PID 1) runs `-tags integration` tests as a systemd service WITH the agent unit's sandbox and proves what unit tests cannot: the shell is
+the person's, outside the sandbox (`NoNewPrivs: 0`, `sudo` writes to `/etc`), PID 1 is its parent, and the end of the session kills `nohup`, `setsid` and subshell leftovers.
 
 ## Client certificate renewal (VULN-59)
 

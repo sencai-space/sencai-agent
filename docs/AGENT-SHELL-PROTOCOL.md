@@ -1,9 +1,9 @@
 # Agent shell protocol (OPS-125), version 1
 
-Status: **contract only (F0).** Nothing in this document is implemented as a feature yet. What exists is the
-verifier support for the two signed command kinds, the pure cryptographic functions of the stream, and the golden
-vectors that every implementation must reproduce. The agent keeps reporting `command_proto` 4; level 5 is reported by
-the build that adds the handler (F2).
+Status: **implemented on the agent side (F2).** `sencai-agent` reports `command_proto` 5, knows the capability `shell`,
+dispatches `shell_open` and `shell_close` and runs the sessions (`internal/shell`, `internal/ws/shell.go`). The backend (F1),
+the gateway (F3) and the relay (F4) are separate work. Where the agent implementation forced a change of this text, it is listed in
+Appendix A, items 12 to 15.
 
 This document is normative for four implementations: `sencai-agent` (Go, the host), `agent-gateway` (Go, a blind
 relay), `sencai-backend` (Go, authorises and signs) and `ssh-proxy-service` (TypeScript, the relay between the
@@ -317,7 +317,7 @@ no credit.
 
 | Code | Name | Origin | Meaning |
 |---|---|---|---|
-| 1000 | `normal` | A, R | A clean end: the shell exited (reason `exit=<n>` or `signal=<n>`) or the person closed the terminal. |
+| 1000 | `normal` | A, R | A clean end: the shell exited (reason `exit=<n>` or `signal=<n>` when the agent knows it, otherwise `exit`; see Appendix A item 14) or the person closed the terminal. |
 | 1001 | `idle` | A, R | The idle limit passed. |
 | 1002 | `max_duration` | A, R | The absolute limit passed. |
 | 1003 | `protocol_error` | A, R | The peer violated this protocol. |
@@ -351,8 +351,10 @@ the agent cannot trust `relay_pub`, so it does not dial; the relay learns that f
 ### 10.3 Ending a session
 
 * Either side sends `CLOSE` and then closes the WebSocket. A side that receives `CLOSE` ends its session at once.
-* On the agent the end of a session stops the whole process group of the shell (informative for F2: a transient
-  systemd unit with `KillMode=control-group`, then the PTY master is closed).
+* On the agent the end of a session stops everything the shell started. With systemd the shell is a transient unit and
+  `systemctl stop` kills its whole control group (`KillMode=control-group`: `nohup` and `setsid` leftovers included), then the
+  pty master is closed. Without systemd the agent kills the shell's session. Details and the traps that real systemd showed
+  are in Appendix A, items 12 and 13.
 * A `shell_close` for a session ends it with the mapped code; `sid = "*"` ends every session of the agent.
 * Loss of the data connection ends the session: the agent kills the shell, the relay closes the browser.
 
@@ -407,6 +409,10 @@ Rules:
   shell, not as root and not as a member of any group the account is not already in.
 * Effective limits: `max_s` and `idle_s` of the command, `max_session_seconds` and `idle_seconds` of the file, the
   smaller wins.
+* **Informative: reporting.** The agent adds a `shell` member to its `command_status` frame (the unsigned, informational report to the
+  backend): `{"enabled":bool,"mapped_users":n,"allow_root":bool,"max_sessions":n,"active_sessions":n,"error":"..."}`. It carries counts and the reason a
+  file is unusable, never a name, an address or a key of the `users` map, and nothing may authorise on it; it exists so a UI can say "shell ready on
+  this host" or "no person is mapped".
 * What the agent writes to the host's journal at open: `shell open sid=<sid> by=<by.sub> email=<email> user=<account>`
   with the values quoted and truncated (`%q`), so the journal and `wtmp` show the person, not a shared account.
 
@@ -470,3 +476,18 @@ subprotocol. A change that is not wire compatible changes all of them. The signe
     must map to the same account.
 11. **The verifier knows the two kinds from F0, the build still reports `command_proto` 4**, so no backend sends one
     and a stray one is consumed and logged as "no handler" until F2.
+12. **The spawn on a systemd host is `systemd-run` with these properties** (F2, `internal/shell/spawn_linux.go`, pinned by a test): `--uid=<account>`,
+    `Type=exec`, `TTYPath=/dev/pts/N` with `StandardInput/Output/Error=tty`, `TTYReset=yes`, `TTYVHangup=yes`, `KillMode=control-group`,
+    `SendSIGHUP=yes`, `TimeoutStopSec=10`, `RuntimeMaxSec=max_s+60`, `PAMName=login`, `UtmpIdentifier`, `UtmpMode=user`, `TERM=xterm-256color`, the login shell
+    with `-l`. There is no fallback to a direct child of the agent while systemd runs.
+13. **Two corrections that real systemd (257, Debian 13) forced**, found by `scripts/integration-shell-debian13.sh`:
+    (a) the working directory is the property `WorkingDirectory=~`, not `--working-directory=~`: `systemd-run` expands that tilde in its own context (the
+    agent's, root's home) and the unit fails with status 200/CHDIR for every other account; (b) `PAMName=login` runs `pam_systemd`, which moves the process into a
+    logind session scope **outside the unit's control group**, so `systemctl stop` ended the shell but not a `nohup` or `setsid` process the person had
+    left, which defeated the rule that the end of a session ends everything the shell started. The agent sets `XDG_SESSION_CLASS=none` for the PAM stack (and
+    unsets it again for the shell), which keeps the PAM session and the process in the unit. Consequence: there is no logind session (`loginctl`,
+    `XDG_RUNTIME_DIR`, a user manager) for the person; the `utmp` line comes from `UtmpIdentifier` (not verified in a container, which has no `/run/utmp`).
+14. **The reason of a clean `CLOSE 1000` is `exit=<n>`/`signal=<n>` only where the agent can know it.** A transient unit started with `--collect` is
+    unloaded the moment it ends and its exit status is gone, so under systemd the reason is `exit`. The relay must not parse it.
+15. **`command_status` carries the informative `shell` member** described in section 12, and the CLI `sencai-agent shell status|kill` and the file
+    `/run/sencai-agent/shell/<sid>.json` exist on the agent for the host's administrator. Neither is part of the wire contract.
