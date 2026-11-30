@@ -20,7 +20,8 @@ no unsigned fallback path and none should be added.
 
 Nothing in this repository can produce a release until these exist. All four are **Masked** (the two non-secret ones may be plain)
 and **Protected** (available only on protected refs; `release-build` also refuses to run on an unprotected ref).
-Protect the `v*` tags (create allowed for Maintainers) and the `main` branch.
+Protect the `v*` tags (create allowed for Maintainers) and the `main` branch. The two `HETZNER_S3_*` variables are
+additionally scoped to the environment `release-mirror` (section 1b): only `release-publish` and `promote-latest` see them.
 
 | Variable | Purpose |
 |---|---|
@@ -31,6 +32,39 @@ Protect the `v*` tags (create allowed for Maintainers) and the `main` branch.
 
 Optional: `FLEET_ALLOW_TEST_KEYS=true` (see "Fleet keys" in section 2; leave unset), `K8S_IMAGE_RELEASE_ENABLED=false`
 (disables the in-cluster agent image in a release; by default it is built, pushed and signed).
+
+### 1b. The write key of the download mirror (VULN-71, steps for the owner)
+
+The install command in the platform checks `install.sh` against a SHA-256 that comes from the signed `checksums.txt`
+(second channel), so a replaced script is caught on the customer's host. The write key of the bucket is the other half:
+whoever holds it can overwrite the binaries and the script (the signatures would then not verify, but a customer who skips
+verification would be hit). It therefore must be reachable only by the job that publishes. The pipeline is prepared for this
+(`release-publish` and `promote-latest` declare `environment: release-mirror`; `release-build` no longer needs or sees the
+keys). The settings below live in GitLab and Hetzner, so they are done by the owner, nothing in this repository does them:
+
+1. **Protected tags.** Settings, Repository, Protected tags: pattern `v*`, allowed to create: Maintainers (or only the owner).
+   Settings, Repository, Protected branches: `main` protected (already the case). Without a protected tag a release does not start
+   (`release-build` refuses), and a variable that is Protected is not exposed on an unprotected ref.
+2. **Environment scope of the two keys.** Settings, CI/CD, Variables: edit `HETZNER_S3_ACCESS_KEY` and `HETZNER_S3_SECRET_KEY`:
+   *Protect variable* on, *Mask variable* on (secret), **Environment scope `release-mirror`** (not `*`). An unscoped variable is
+   delivered to every job of the pipeline, including `release-build`, which runs repository code; a scoped one only to jobs whose
+   `environment:name` matches. Keep `GCP_*` as they are (they are needed by build, sign and images).
+3. **Environment `release-mirror`.** Operate, Environments: it appears after the first job that declares it (or create it by hand).
+   Optionally under Settings, CI/CD, Protected environments: allow deployment only for Maintainers/the owner, which adds an approval
+   step before the key is released to the job.
+4. **Rotate the key.** The old value has been readable by every job on a protected ref. In the Hetzner console (the project that
+   holds the `sencai-agent-downloads` bucket) create a new Object Storage access key, put it into the two variables, then delete
+   the old key. Check whether that Hetzner project also holds other buckets (backups, audit archive): a Hetzner key is
+   project-wide, so a downloads key that can also write the backup buckets is a wider key than this procedure assumes. If the
+   project is shared, move `sencai-agent-downloads` to its own project and key.
+5. **Check it works without releasing.** Do not cut a release for this. Play the manual job `promote-latest` on `main` with a
+   `PROMOTE_VERSION` that does not exist (for example `v0.0.0`): it must start, receive the variables (`HETZNER_S3_ACCESS_KEY is
+   not set` would mean a scope mistake) and then fail on the missing GitLab Release, which touches nothing. A pipeline on a feature
+   branch must show the variables as empty in a job with `environment: release-mirror` (they are Protected).
+
+What stays open after this: a Maintainer can still create a `v*` tag and thereby run a release, and the pipeline is code from the
+tagged commit. That is why the tag creation is limited in step 1 and why the clients (installer, updater, customers) verify the
+signatures with the pinned key instead of trusting the bucket.
 
 ### One-time setup of the signing trust
 
@@ -138,7 +172,7 @@ claimed anywhere. This is a systemd daemon; there is no macOS or Windows build.
 | `<artifact>.sig` | cosign signature for each artifact **and** for `checksums.txt` |
 | `cosign.pub` | the public key, exported from KMS |
 | `sbom.spdx.json` | SBOM, checksummed and signed like everything else |
-| `install.sh` | mirrored so the `curl \| bash` install works |
+| `install.sh` | mirrored for the install command (download, SHA-256 check against the platform-issued value, run); its hash is a line of the signed `checksums.txt` |
 | `onprem-preflight.sh` | read-only pre-install check for on-premise hosts, checksummed and signed like `install.sh` (from the first release after VM-D03) |
 
 Published to the GitLab Release (files in the project's generic package registry), to the
@@ -147,7 +181,7 @@ The container image `sencai-agent:<version>` is pushed to the project's private 
 
 ### Where the pipeline refuses to continue
 
-1. **Missing CI variables or an unprotected ref** — checked before anything is built (all four variables of section 1).
+1. **Missing CI variables or an unprotected ref** — the two GCP variables are checked before anything is built; the two mirror keys (`HETZNER_S3_*`) are visible only to `release-publish` and checked as its first step, before a GitLab Release is created (section 1b).
 2. **Bad version string** — anything that is not `vX.Y.Z[-prerelease]`.
 3. **Public key export fails** — an empty or non-PEM `cosign.pub` aborts.
 4. **Empty signature** — a zero-byte `.sig` aborts.

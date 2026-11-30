@@ -124,8 +124,13 @@ cosign verify-blob --key cosign.pub \
 
 ### Universal (curl)
 
+Take the real command from the platform (Enroll New Agent). It downloads `install.sh`, checks its SHA-256 against the
+value the platform issues (second channel, see "Install" below) and only then runs it; it is never piped into a shell:
+
 ```bash
-curl -fsSL https://sencai-agent-downloads.hel1.your-objectstorage.com/latest/install.sh | SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 SENCAI_TOKEN=<token> bash
+d=$(mktemp -d) && curl -fsSL https://sencai-agent-downloads.hel1.your-objectstorage.com/latest/install.sh -o "$d/install.sh" \
+  && echo "<INSTALLER_SHA256>  $d/install.sh" | sha256sum -c - \
+  && SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 SENCAI_GATEWAY_FINGERPRINT=<sha256> SENCAI_TOKEN=<token> bash "$d/install.sh"
 ```
 
 `install.sh` itself is mirrored to the same public bucket as the
@@ -159,19 +164,33 @@ works](#how-it-works).
 
 ---
 
-## Install (curl | bash) — binary fallback
+## Install — binary fallback
 
-Run on the target host as **root**:
+The installer runs as root and then installs a root daemon, so the script itself is verified
+before it runs, through a channel the download location does not control (VULN-71). Run on the
+target host as **root**:
 
 ```bash
-curl -fsSL https://sencai-agent-downloads.hel1.your-objectstorage.com/latest/install.sh \
-  | SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 \
-    SENCAI_GATEWAY_FINGERPRINT=<sha256> SENCAI_TOKEN=xxx bash
+d=$(mktemp -d) && curl -fsSL https://sencai-agent-downloads.hel1.your-objectstorage.com/latest/install.sh -o "$d/install.sh" \
+  && echo "<INSTALLER_SHA256>  $d/install.sh" | sha256sum -c - \
+  && SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 \
+     SENCAI_GATEWAY_FINGERPRINT=<sha256> SENCAI_TOKEN=xxx bash "$d/install.sh"
 ```
+
+`<INSTALLER_SHA256>` is not a constant: the platform (Enroll New Agent, `POST /sencai-agents/generate-token`)
+fills it into the command. It takes the value from the `install.sh` line of the release's `checksums.txt`
+**only after** the signature of `checksums.txt` verifies against the key pinned in the backend
+(`cosign.pub`, GCP KMS `agent-signing`), and refuses to issue a command (503) when it cannot. Someone
+who can write to the download bucket can replace `install.sh`, but cannot produce that signature, so a
+replaced script fails the `sha256sum -c` step before it runs. Without the platform you can do the same
+by hand: download `checksums.txt` and `checksums.txt.sig` next to `install.sh`, run
+`cosign verify-blob --key cosign.pub --signature checksums.txt.sig checksums.txt`, and compare the `install.sh`
+line with `sha256sum install.sh`. A host without `sha256sum` cannot run the command; install coreutils
+rather than dropping the check.
 
 The installer downloads the binary, verifies its checksum and release signature,
 installs the systemd unit, enrolls the agent, and starts the `sencai-agent`
-service. Options go after `bash -s --` when piped: `--token-file FILE`,
+service. Options follow the script: `bash "$d/install.sh" --token-file FILE`,
 `--insecure-tofu`.
 
 The enrollment token never goes on a command line (it would be readable by every
@@ -570,8 +589,10 @@ honoured) and `endoflife.date`, and prints the SHA-256 fingerprint of the gatewa
 certificate it sees, which must equal the one in your install command.
 
 ```bash
-# from the release mirror (published with the first release after VM-D03; not yet there before that):
-curl -fsSL https://sencai-agent-downloads.hel1.your-objectstorage.com/latest/onprem-preflight.sh | bash
+# from the release mirror (published with the first release after VM-D03; not yet there before that).
+# Download first, compare with the line in the signed checksums.txt (see "Install"), then run:
+curl -fsSL https://sencai-agent-downloads.hel1.your-objectstorage.com/latest/onprem-preflight.sh -o onprem-preflight.sh
+bash onprem-preflight.sh
 # from a checkout (before that release):
 bash scripts/onprem-preflight.sh [--gateway URL] [--download-base URL] [--skip-eol]
 ```

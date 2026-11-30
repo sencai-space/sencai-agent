@@ -5,13 +5,16 @@
 # Downloads/copies the binary, installs the systemd unit, enrolls the agent
 # with agent-gateway, and starts the service.
 #
-# Usage:
-#   curl -fsSL https://sencai-agent-downloads.hel1.your-objectstorage.com/latest/install.sh \
-#     | SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 \
-#       SENCAI_GATEWAY_FINGERPRINT=<sha256> SENCAI_TOKEN=xxx bash
+# Usage (download, check the script's SHA-256, then run; never pipe it into a shell, VULN-71):
+#   d=$(mktemp -d) && curl -fsSL https://sencai-agent-downloads.hel1.your-objectstorage.com/latest/install.sh -o "$d/install.sh" \
+#     && echo "<INSTALLER_SHA256>  $d/install.sh" | sha256sum -c - \
+#     && SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 \
+#        SENCAI_GATEWAY_FINGERPRINT=<sha256> SENCAI_TOKEN=xxx bash "$d/install.sh"
 #
 # Take the real command from the platform (POST /sencai-agents/generate-token):
-# it carries SENCAI_GATEWAY_FINGERPRINT too. Gateway host per environment:
+# it carries SENCAI_GATEWAY_FINGERPRINT too and the <INSTALLER_SHA256> the platform took from the
+# signed checksums.txt of the release (a second channel: whoever can write to the download bucket
+# can replace this script but cannot sign checksums.txt). Gateway host per environment:
 # prod fleet.sencai.space:4400, dev fleet.dev.sencai.space:4400 (Traefik
 # "fleet" entrypoint, TLS passthrough). The host must be in the gateway
 # certificate's SANs: after enrollment the WebSocket verifies it against
@@ -90,9 +93,9 @@ Optional:
                                (SENCAI_AGENT_ALLOW_EXTRA_KEYS=true). Never on a production host.
   SENCAI_EXTRA_KEYS_DIR        same as --extra-keys-dir
 
-When run from a pipe, pass options after `bash -s --`:
-  curl -fsSL <install.sh url> | SENCAI_GATEWAY_URL=... SENCAI_GATEWAY_FINGERPRINT=... \
-    bash -s -- --token-file /root/enroll-token
+Pass options after the script path (the script is run from a verified file, see Usage):
+  SENCAI_GATEWAY_URL=... SENCAI_GATEWAY_FINGERPRINT=... bash "$d/install.sh" --token-file /root/enroll-token
+(When it is piped anyway, the options go after `bash -s --`; do not pipe an unverified script.)
 
 Example:
   SENCAI_GATEWAY_URL=https://fleet.sencai.space:4400 SENCAI_TOKEN=xxx \

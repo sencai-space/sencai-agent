@@ -97,10 +97,13 @@ release-build:
     # Brána 1: bez podpisových a publikačních přístupů se nezačne nic stavět. Čtení přes
     # printenv, ne přes `rules: if:`, aby chyběl-li secret, bylo to vidět jako chyba, ne jako job, který tiše zmizel.
     # Proměnné musí být CHRÁNĚNÉ (jen chráněné větve a tagy): na nechráněné referenci tu nebudou.
+    # Zápisový klíč zrcadla (HETZNER_S3_*) tu záměrně NENÍ vyžadován ani vidět (VULN-71): má ho jen
+    # release-publish přes environment `release-mirror` (RELEASE.md, sekce "Zápisový klíč zrcadla");
+    # jeho přítomnost kontroluje první krok release-publish, dřív než se vytvoří GitLab Release.
     - |
       set -eu
       missing=0
-      for v in GCP_WORKLOAD_IDENTITY_PROVIDER GCP_SERVICE_ACCOUNT_EMAIL HETZNER_S3_ACCESS_KEY HETZNER_S3_SECRET_KEY; do
+      for v in GCP_WORKLOAD_IDENTITY_PROVIDER GCP_SERVICE_ACCOUNT_EMAIL; do
         [ -n "$(printenv "$v" || true)" ] || { echo "ERROR: CI variable $v is not set (it is Protected: the pipeline must run on a protected tag or branch)"; missing=1; }
       done
       if [ "$missing" -ne 0 ]; then
@@ -402,6 +405,11 @@ release-publish:
   stage: publish
   needs: [release-sign, release-images]
   timeout: 30m
+  # VULN-71: jediný job vydání, který smí vidět zápisový klíč bucketu. Proměnné HETZNER_S3_ACCESS_KEY
+  # a HETZNER_S3_SECRET_KEY mají v GitLabu Protected + Environment scope `release-mirror`, takže je
+  # nedostane žádný jiný job (ani release-build, který spouští kód z repa) a nedostane je nechráněná reference.
+  environment:
+    name: release-mirror
   variables:
     AWS_DEFAULT_REGION: hel1
     AWS_REQUEST_CHECKSUM_CALCULATION: when_required
@@ -409,6 +417,14 @@ release-publish:
   before_script:
     - apt-get update -qq && apt-get install -y -qq --no-install-recommends awscli jq
   script:
+    # Klíč zrcadla musí být k dispozici DŘÍV, než se cokoli publikuje: jinak by vznikl GitLab Release bez
+    # zrcadla (zákazník by ho nestáhl a updater by ho nenašel).
+    - |
+      set -eu
+      for v in HETZNER_S3_ACCESS_KEY HETZNER_S3_SECRET_KEY; do
+        [ -n "$(printenv "$v" || true)" ] || { echo "ERROR: CI variable $v is not set. It must be Protected with Environment scope release-mirror (RELEASE.md, section 'Zápisový klíč zrcadla'); nothing was published."; exit 1; }
+      done
+      [ "${CI_COMMIT_REF_PROTECTED:-}" = "true" ] || { echo "ERROR: publishing runs only on a protected ref"; exit 1; }
     # GitLab Release. Soubory se nahrají do generic package registry projektu (stejné jméno souboru,
     # verze = verze vydání) a připojí se k Release jako odkazy. Tag, který ještě neexistuje (prerelease z větve),
     # GitLab vytvoří na commitu pipeline. Existující Release téže verze = chyba (verze se nepublikuje dvakrát).

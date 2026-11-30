@@ -222,7 +222,8 @@ package-dev:
 # Nic, co už v latest/ je, se nemaže; přepíšou se jen soubory toho vydání. Nepoužívat jako druhé
 # spuštění release: druhý běh téže verze dá jiné binárky (RELEASE.md).
 # Spuštění: pipeline na větvi main -> job promote-latest (play) s proměnnou PROMOTE_VERSION=vX.Y.Z.
-# Proměnné HETZNER_S3_ACCESS_KEY / HETZNER_S3_SECRET_KEY jsou chráněné (viz RELEASE.md), main musí být chráněná větev.
+# Proměnné HETZNER_S3_ACCESS_KEY / HETZNER_S3_SECRET_KEY jsou chráněné s Environment scope `release-mirror`
+# (viz RELEASE.md, VULN-71), main musí být chráněná větev.
 promote-latest:
   extends: [.go-base]
   stage: publish
@@ -230,6 +231,8 @@ promote-latest:
   interruptible: false
   resource_group: sencai-agent-release
   timeout: 15m
+  environment:
+    name: release-mirror
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule"
       when: never

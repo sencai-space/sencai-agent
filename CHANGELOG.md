@@ -8,6 +8,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Changed (VULN-71, 2026-11-30: install script verified, mirror write key reachable only by the publishing job)
+- The install command documented in `install.sh`, `README.md` and `CLAUDE.md` is no longer `curl | bash`: it downloads `install.sh` to a private directory, checks its SHA-256 against the value the platform issues (taken from the `install.sh` line of the signed `checksums.txt`) and only then runs it. `onprem-preflight.sh` is downloaded and run as a file as well.
+- `.gitlab/ci/release.yml`: `release-publish` and the manual job `promote-latest` (`.gitlab-ci.yml`) declare `environment: release-mirror`; `release-build` no longer requires the `HETZNER_S3_*` keys, and `release-publish` checks them (and a protected ref) as its first step, before a GitLab Release is created. With the variables scoped to that environment (RELEASE.md section 1b, an owner step in GitLab and Hetzner), no other job and no unprotected ref receives the bucket write key. Nothing was released or changed in GitLab/Hetzner by this change.
+
 ### Fixed (VULN-70, 2026-11-30)
 - `config.Save` no longer truncates `config.yaml` in place. It writes a temporary file in the same directory, flushes it, renames it over the target and flushes the directory, so a crash, a full disk or a power loss during a `capabilities_update` or `probes_update` leaves either the old file or the new one whole (before, an empty file the agent could not start from was possible). An existing file keeps its permissions, a new one is 0600; a failed write removes its temporary file. Tests: `internal/config/config_save_test.go` (an interrupted write leaves the original byte for byte, permissions, no leftover files). `TestCapabilityPushReachesTheReport` now waits for the persisted file instead of reading it right after the in-memory grant, which the flushed write made visible as a race in the test.
 

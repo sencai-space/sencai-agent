@@ -108,7 +108,7 @@ nfpm.yaml                     # nfpm configuration for .deb/.rpm packages
 scripts/postinstall.sh        # deb/rpm postinstall — systemctl enable
 scripts/preremove.sh          # deb/rpm preremove — systemctl stop
 systemd/sencai-agent.service  # systemd unit (root, CAP_NET_ADMIN)
-install.sh                    # root installer (curl|bash)
+install.sh                    # root installer (downloaded, SHA-256 checked, then run)
 Dockerfile                    # multi-stage → scratch — host-fleet sencai-agent binary
 cmd/k8sagent/main.go          # entrypoint — separate binary, see section below
 cmd/fleet-trust/              # operator tool: build/sign/verify/show a trust_update (not in either image), see "Embedded fleet keys"
@@ -873,9 +873,16 @@ same bucket as the binary, so it does not prove who built it) unless
 the operator says `--insecure-unsigned` (or `SENCAI_INSECURE_UNSIGNED=true`),
 which prints a loud warning and installs on the checksum alone. That
 flag only covers "no verifier"; it never excuses a signature that fails.
-The script itself is still fetched with `curl | bash` from the same
-bucket, so the root of trust for the pinned key is the download
-location of `install.sh`.
+The script itself is fetched from the same bucket, so since VULN-71
+(2026-11-30) the install command does not pipe it into a shell: it downloads
+it to a private directory, runs `sha256sum -c` against the SHA-256 the
+platform issues (sencai-backend `internal/releaseresolver` takes it from the
+`install.sh` line of the release's `checksums.txt` only after that file's
+signature verifies against the pinned `cosign.pub`), and only then runs it.
+Whoever can write to the bucket can replace the script but cannot sign
+`checksums.txt`, so the root of trust for the pinned key in `install.sh` is
+the platform, not the download location. Residual risk: replaying an older,
+genuinely signed release (the hash then matches an older script).
 
 ### Self-update with ring rollout
 
