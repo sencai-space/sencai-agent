@@ -92,6 +92,13 @@ Optional:
                                from DIR to /etc/sencai-agent and let the service trust them
                                (SENCAI_AGENT_ALLOW_EXTRA_KEYS=true). Never on a production host.
   SENCAI_EXTRA_KEYS_DIR        same as --extra-keys-dir
+  --enable-shell               allow people to open an interactive terminal on this host: writes the
+                               skeleton /etc/sencai-agent/shell.yaml (root, mode 0600, enabled: true,
+                               NO users) unless the file already exists. Nobody can open a session
+                               until YOU add a line mapping a person to a local account you created;
+                               the installer never creates an account. The platform also needs the
+                               capability "shell" for this agent and a signed command per session.
+  SENCAI_ENABLE_SHELL=true     same as --enable-shell
 
 Pass options after the script path (the script is run from a verified file, see Usage):
   SENCAI_GATEWAY_URL=... SENCAI_GATEWAY_FINGERPRINT=... bash "$d/install.sh" --token-file /root/enroll-token
@@ -111,6 +118,7 @@ ARG_INSECURE_TOFU=false
 ARG_INSECURE_UNSIGNED=false
 ARG_COMMAND_SIGNING=""
 ARG_EXTRA_KEYS_DIR=""
+ARG_ENABLE_SHELL=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --token-file)
@@ -137,6 +145,8 @@ while [ "$#" -gt 0 ]; do
       ARG_EXTRA_KEYS_DIR="$2"; shift 2 ;;
     --extra-keys-dir=*)
       ARG_EXTRA_KEYS_DIR="${1#--extra-keys-dir=}"; shift ;;
+    --enable-shell)
+      ARG_ENABLE_SHELL=true; shift ;;
     -h | --help)
       usage; exit 0 ;;
     *)
@@ -471,6 +481,38 @@ ReadWritePaths=/etc/sencai-agent /usr/local/bin
 [Install]
 WantedBy=multi-user.target
 EOF
+fi
+
+# --- interactive terminal: the host's own opt-in (OPS-125) ----------------------
+
+ENABLE_SHELL="${ARG_ENABLE_SHELL}"
+[ "${SENCAI_ENABLE_SHELL:-}" = "true" ] && ENABLE_SHELL=true
+if [ "${ENABLE_SHELL}" = "true" ]; then
+  SHELL_POLICY="${CONFIG_DIR}/shell.yaml"
+  if [ -e "${SHELL_POLICY}" ]; then
+    log "${SHELL_POLICY} already exists, not touching it"
+  else
+    log "writing the skeleton ${SHELL_POLICY} (root, 0600, no users: nobody can open a terminal yet)"
+    ( umask 077
+      cat > "${SHELL_POLICY}" <<'SHELLEOF'
+# /etc/sencai-agent/shell.yaml - the interactive terminal policy of THIS host (read by sencai-agent, never written by it).
+# A terminal session needs: the capability "shell" for this agent in the Sencai platform, a signed command for one
+# person, AND a line below that maps that person to a local account that you created. The agent never creates accounts.
+# Remove this file or set enabled: false to switch the terminal off at once (running sessions end within a minute).
+enabled: true
+users: {}
+#users:
+#  "jan.pajic@sencai.space": jpajic          # the person's e-mail (lower case) -> an existing local account
+#  "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d": jpajic   # or the person's Keycloak subject
+allow_root: false            # true lets a person be mapped to root; leave false
+max_sessions: 2              # 1..8 sessions at the same time on this host
+max_session_seconds: 14400   # 60..28800
+idle_seconds: 1800           # 60..3600
+SHELLEOF
+    )
+    chown root:root "${SHELL_POLICY}" 2>/dev/null || true
+    chmod 0600 "${SHELL_POLICY}"
+  fi
 fi
 
 # --- development key files (never on a production host) -------------------------
