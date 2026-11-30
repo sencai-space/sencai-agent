@@ -555,9 +555,19 @@ func TestPingIsAnswered(t *testing.T) {
 	r := e.started()
 	n := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
 	r.Send(shell.EncodePing(n))
-	in, err := r.Next(5 * time.Second)
-	if err != nil || in.Type != shell.MsgPong || in.Nonce != n {
-		t.Fatalf("%+v %v", in, err)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		in, err := r.Next(time.Until(deadline))
+		if err != nil {
+			t.Fatalf("no PONG: %v", err)
+		}
+		if in.Type == shell.MsgData { // the prompt of the shell may come first
+			continue
+		}
+		if in.Type != shell.MsgPong || in.Nonce != n {
+			t.Fatalf("%+v", in)
+		}
+		return
 	}
 }
 
