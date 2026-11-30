@@ -131,8 +131,63 @@ func Save(path string, c *Config) error {
 		return fmt.Errorf("marshal config: %w", err)
 	}
 
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	// An existing file keeps its permissions (an operator may have tightened or loosened them on purpose);
+	// a new one is 0600.
+	mode := os.FileMode(0o600)
+	if st, err := os.Stat(path); err == nil {
+		mode = st.Mode().Perm()
+	}
+	if err := writeFileAtomic(path, data, mode); err != nil {
 		return fmt.Errorf("write config %q: %w", path, err)
+	}
+	return nil
+}
+
+// renameFile is os.Rename; a test replaces it to simulate a write that is interrupted at the last step.
+var renameFile = os.Rename
+
+// writeFileAtomic replaces path with data so that a crash or a full disk at any point leaves either the old file
+// whole or the new file whole, never a truncated one: the data goes to a temporary file in the same directory (the
+// rename must stay on one file system), is flushed to disk, the temporary file is renamed over the target, and the
+// directory entry is flushed. The target is opened for writing by os.WriteFile truncating it first, which is what
+// this replaces: Save runs on every capabilities_update and probes_update, and a power loss in the middle of a
+// truncating write leaves an empty config.yaml that the agent cannot start from.
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := renameFile(tmpName, path); err != nil {
+		cleanup()
+		return err
+	}
+	// Flush the directory entry so the rename itself survives a crash. Not fatal when the directory cannot be
+	// opened: the file content is already on disk.
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	return nil
 }

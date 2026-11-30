@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed (VULN-70, 2026-11-30)
+- `config.Save` no longer truncates `config.yaml` in place. It writes a temporary file in the same directory, flushes it, renames it over the target and flushes the directory, so a crash, a full disk or a power loss during a `capabilities_update` or `probes_update` leaves either the old file or the new one whole (before, an empty file the agent could not start from was possible). An existing file keeps its permissions, a new one is 0600; a failed write removes its temporary file. Tests: `internal/config/config_save_test.go` (an interrupted write leaves the original byte for byte, permissions, no leftover files). `TestCapabilityPushReachesTheReport` now waits for the persisted file instead of reading it right after the in-memory grant, which the flushed write made visible as a race in the test.
+
 ### Changed (2026-11-29)
 - `release-images` copies the signed Kubernetes agent image to the public `ghcr.io/sencai-space/sencai-k8s-agent` with the same digest and signature (`cosign copy`), then verifies it there against `cosign.pub`. Needs the protected CI variables `GHCR_USERNAME` and `GHCR_TOKEN`; without them the job logs a warning and the public copy is not made. `v0.3.13` was copied by hand with the same commands.
 

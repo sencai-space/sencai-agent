@@ -528,10 +528,14 @@ func TestCapabilityPushReachesTheReport(t *testing.T) {
 	if r := report(); !r.CapabilityGrantedLocally {
 		t.Error("capability_granted_locally = false after the push")
 	}
-	persisted, err := config.Load(p.client.configPath)
-	if err != nil || persisted == nil {
-		t.Fatalf("load persisted config: %v", err)
-	}
+	// The grant is applied in memory before the config is written (handleCapabilitiesUpdate), and the write is atomic and
+	// flushed (temporary file, fsync, rename), so the file appears a moment after the grant: wait for it.
+	var persisted *config.Config
+	waitFor(t, "the capabilities to be persisted", func() bool {
+		c, err := config.Load(p.client.configPath)
+		persisted = c
+		return err == nil && c != nil && len(c.Capabilities) > 0
+	})
 	if strings.Join(persisted.Capabilities, ",") != "monitor,secret:deliver" {
 		t.Errorf("persisted capabilities = %v", persisted.Capabilities)
 	}
