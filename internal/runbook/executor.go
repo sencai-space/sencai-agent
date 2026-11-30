@@ -379,7 +379,7 @@ func execApprovedScript(ctx context.Context, params map[string]string, dryRun bo
 		return Result{Success: false, Error: "params.script is required"}
 	}
 	// The script must be an absolute path within approvedScriptDir.
-	if !strings.HasPrefix(script, approvedScriptDir) {
+	if !strings.HasPrefix(script, scriptDirPath+"/") {
 		return Result{
 			Success: false,
 			Error:   fmt.Sprintf("script %q is not in approved directory %s", script, approvedScriptDir),
@@ -390,15 +390,23 @@ func execApprovedScript(ctx context.Context, params map[string]string, dryRun bo
 		return Result{Success: false, Error: fmt.Sprintf("unsafe script path: %q", script)}
 	}
 
+	// VULN-72: follow symlinks and check the file that would really run (owner root, not writable by group/others, root-only
+	// directory chain), both for the dry run and for the real one: a dry run must not say "would execute" for what a real run refuses.
+	f, resolved, err := openApprovedScript(script)
+	if err != nil {
+		return Result{Success: false, Error: fmt.Sprintf("script %q refused: %s", script, err.Error())}
+	}
+	defer f.Close()
+
 	if dryRun {
-		return Result{Success: true, Output: fmt.Sprintf("[dry-run] would execute: %s", script)}
+		return Result{Success: true, Output: fmt.Sprintf("[dry-run] would execute: %s", resolved)}
 	}
 
 	actionCtx, cancel := context.WithTimeout(ctx, actionTimeout)
 	defer cancel()
 
-	log.Printf("runbook: run_approved_script: %s", script)
-	out, err := runCapped(actionCtx, script)
+	log.Printf("runbook: run_approved_script: %s", resolved)
+	out, err := runScriptFile(actionCtx, f, resolved)
 	if err != nil {
 		return Result{Success: false, Output: out, Error: err.Error()}
 	}

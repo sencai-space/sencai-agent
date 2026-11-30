@@ -242,6 +242,16 @@ func LoadConfig() (*Config, error) {
 		return nil, fmt.Errorf("SENCAI_API_URL %q is not a valid absolute URL", redactURL(apiURL))
 	}
 
+	// VULN-72: the registration token, the connection token of every heartbeat and the sealed Secret material all travel to
+	// SENCAI_API_URL, so a plain http:// URL to a host outside the cluster would put them on the wire in clear. Refuse it at
+	// startup instead of letting every request carry them: https is accepted anywhere, http only to loopback and to an
+	// in-cluster Service name (*.svc, *.svc.cluster.local), the same rule material.go applies to secret material. Any other
+	// scheme is not a Sencai API URL at all.
+	if !materialTransportAllowed(apiURL) {
+		return nil, fmt.Errorf("SENCAI_API_URL %q must be https:// (plain http:// is accepted only for localhost and in-cluster "+
+			"*.svc / *.svc.cluster.local Service names): the registration and connection tokens travel to it — refusing to start", redactURL(apiURL))
+	}
+
 	interval := defaultHeartbeatIntervalSeconds
 	if raw := os.Getenv("SENCAI_HEARTBEAT_INTERVAL"); raw != "" {
 		n, err := strconv.Atoi(raw)

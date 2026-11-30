@@ -383,3 +383,50 @@ func TestLoadConfig_SecretInjectionValid(t *testing.T) {
 		t.Errorf("SecretInjection = %+v", cfg.SecretInjection)
 	}
 }
+
+// VULN-72: the registration and connection tokens travel to SENCAI_API_URL, so plain http:// outside the cluster is refused at startup.
+func TestLoadConfig_APIURLTransport(t *testing.T) {
+	tests := []struct {
+		url     string
+		wantErr bool
+	}{
+		{"https://app.sencai.space", false},
+		{"https://203.0.113.7:8443", false},
+		{"http://sencai-backend.sencai.svc.cluster.local:8080", false},
+		{"http://sencai-backend.sencai.svc:8080", false},
+		{"http://localhost:8080", false},
+		{"http://127.0.0.1:8080", false},
+		{"http://[::1]:8080", false},
+		{"http://app.sencai.space", true},
+		{"http://203.0.113.7:8080", true},
+		{"http://sencai-backend:8080", true}, // a bare name is not provably in the cluster
+		{"http://evil.svc.example.com", true},
+		{"http://x.svc.cluster.local.evil.example", true},
+		{"ftp://app.sencai.space", true},
+		{"ws://app.sencai.space", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.url, func(t *testing.T) {
+			t.Setenv("SENCAI_API_URL", tt.url)
+			t.Setenv("SENCAI_CLUSTER_NAME", "c")
+			t.Setenv("SENCAI_REGISTRATION_TOKEN", "tok")
+			_, err := LoadConfig()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("LoadConfig() with %q: error = %v, wantErr %v", tt.url, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestLoadConfig_PlainHTTPRefusalDoesNotLeakTheURLPassword(t *testing.T) {
+	t.Setenv("SENCAI_API_URL", "http://svc:hunter2secret@app.sencai.space")
+	t.Setenv("SENCAI_CLUSTER_NAME", "c")
+	t.Setenv("SENCAI_REGISTRATION_TOKEN", "tok")
+	_, err := LoadConfig()
+	if err == nil {
+		t.Fatal("plain http to a public host must be refused")
+	}
+	if strings.Contains(err.Error(), "hunter2secret") {
+		t.Fatalf("the refusal leaks the URL password: %v", err)
+	}
+}
