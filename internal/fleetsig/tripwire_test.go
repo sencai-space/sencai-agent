@@ -23,6 +23,7 @@ var allowedConfigAccess = map[string]string{
 	"cmd/enroll.go:runEnroll":                           "writes the enrollment response into the new config",
 	"cmd/enroll.go:carryOverSettings":                   "copies the probes a re-enrollment keeps",
 	"cmd/status.go:runStatus":                           "prints the legacy list when signing is not enforced",
+	"cmd/shell.go:runShellStatus":                       "prints whether the capability shell is granted (display only); same rule as runStatus",
 	"cmd/update.go:localCapabilities":                   "the legacy branch of the local capability gate",
 	"internal/ws/fleet.go:effectiveCaps":                "THE access point (legacy branch)",
 	"internal/ws/fleet.go:effectiveProbes":              "THE access point (legacy branch)",
