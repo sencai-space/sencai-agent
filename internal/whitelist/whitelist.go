@@ -108,6 +108,16 @@ var AllowedCommands = map[string]bool{
 	// do not read this entry as a sign-off. "fs:write" stays banned below.
 	"secret:deliver": true,
 
+	// Interactive terminal relayed by the agent (OPS-125, signed kinds shell_open and shell_close).
+	// SENSITIVE: a grant plus a signed command plus the host's own /etc/sencai-agent/shell.yaml
+	// give a named person an interactive login shell as THEIR OWN local account on this host
+	// (root only when that file says allow_root: true), with everything that account may do
+	// (sudo included). It is not exec: it is interactive, bound to one person, and audited as a
+	// session. The grant alone does nothing: the file must say enabled: true and map the person
+	// to an account that the host administrator created; the agent never creates accounts and no
+	// server frame can write that file (the secret delivery denylist covers /etc/sencai-agent/).
+	"shell": true,
+
 	// Explicit denials (listed for documentation — the deny is implicit for
 	// anything not in AllowedCommands):
 	//   "exec:arbitrary" — NEVER allowed

@@ -16,6 +16,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/probe"
 	"github.com/sencai/sencai-agent/internal/runbook"
 	"github.com/sencai/sencai-agent/internal/secretdelivery"
+	"github.com/sencai/sencai-agent/internal/shell"
 	"github.com/sencai/sencai-agent/internal/update"
 	"github.com/sencai/sencai-agent/internal/whitelist"
 )
@@ -284,6 +285,7 @@ func (c *Client) handleSignedFrame(ctx context.Context, data []byte) error {
 		if c.secretDelivery != nil && hadSecretDeliver != hasCapability(c.effectiveCaps(), secretdelivery.CapabilitySecretDeliver) {
 			c.secretDelivery.KickReport()
 		}
+		c.shellCapabilityChanged()
 		c.kickStatus()
 	case fleetsig.KindProbes:
 		c.kickStatus()
@@ -359,6 +361,18 @@ func (c *Client) dispatchSigned(ctx context.Context, cmd *fleetsig.Command) erro
 			return err
 		}
 		c.handleGateCheck(cmd, a)
+	case fleetsig.KindShellOpen:
+		a, err := fleetsig.DecodeShellOpenArgs(cmd.Args)
+		if err != nil {
+			return err
+		}
+		c.handleShellOpen(cmd, a)
+	case fleetsig.KindShellClose:
+		a, err := fleetsig.DecodeShellCloseArgs(cmd.Args)
+		if err != nil {
+			return err
+		}
+		c.handleShellClose(a)
 	case fleetsig.KindQuarantine, fleetsig.KindQuarantineRelease:
 		var a struct {
 			Reason string `json:"reason"`
@@ -449,6 +463,8 @@ func (c *Client) handleUpdateSigned(version string, ring int, sha map[string]str
 		}
 		end := c.beginDrain()
 		defer end() // on EVERY return path
+		// Interactive terminal sessions get a CLOSE(agent_updating) and their units stopped BEFORE the binary is replaced.
+		c.shellCloseAll(shell.CodeAgentUpdating, false)
 		c.waitIdle(drainWait)
 
 		pin := update.PinnedRelease{SHA256: sha["linux-"+runtime.GOARCH]}
@@ -498,7 +514,7 @@ func (c *Client) sendStatus() {
 	if c.fleet == nil {
 		return
 	}
-	if err := c.writeFrame(c.fleet.Status(c.agentVersion)); err != nil && !errors.Is(err, errNotConnected) {
+	if err := c.writeFrame(c.statusFrame()); err != nil && !errors.Is(err, errNotConnected) {
 		log.Printf("ws: command_status: send failed: %v", err)
 	}
 }

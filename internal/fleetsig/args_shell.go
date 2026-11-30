@@ -8,10 +8,8 @@ import (
 // The interactive shell kinds (OPS-125, command_proto 5): shell_open and shell_close. The
 // normative text is docs/AGENT-SHELL-PROTOCOL.md; the golden vectors are
 // testdata/fleet-vectors-shell-v1.json (the same file is copied into the backend and the
-// gateway). F0 (this change) only teaches the VERIFIER the two kinds, so the vectors can be
-// replayed; nothing dispatches them (dispatchSigned answers "no handler"), ProtoVersion
-// stays 4 and the capability "shell" does not exist yet. A signed command of these kinds
-// that reaches this build does nothing and is never advertised.
+// gateway). Since F2 the agent dispatches them (internal/ws/shell.go) and reports command_proto 5; the
+// capability "shell" gates them and the host's own shell.yaml has the last word.
 //
 // Like every other kind the args are an exact member set: an unknown member (a local_user
 // among them: the host decides the account, not the platform), a null, a duplicate, a wrong

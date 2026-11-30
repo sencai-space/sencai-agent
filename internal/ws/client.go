@@ -39,6 +39,7 @@ import (
 	"github.com/sencai/sencai-agent/internal/quarantine"
 	"github.com/sencai/sencai-agent/internal/runbook"
 	"github.com/sencai/sencai-agent/internal/secretdelivery"
+	"github.com/sencai/sencai-agent/internal/shell"
 	"github.com/sencai/sencai-agent/internal/spool"
 	"github.com/sencai/sencai-agent/internal/update"
 	"github.com/sencai/sencai-agent/internal/whitelist"
@@ -196,6 +197,10 @@ type Client struct {
 	// patch is the state of the patch v2 handlers and of the apply result reporter
 	// (patchv2.go, patchreport.go).
 	patch patchState
+
+	// shell runs the interactive terminal sessions (shell.go, OPS-125). nil only in tests that build a
+	// Client literal: every use is nil-safe.
+	shell *shell.Manager
 }
 
 // FirstConnected returns a channel that is closed when the agent's connection to the
@@ -238,6 +243,8 @@ func NewAt(cfg *config.Config, agentVersion, configPath string) *Client {
 	// Host secret delivery is inert until the host's own policy file enables
 	// it AND secret:deliver is granted; constructing it touches nothing.
 	c.secretDelivery = c.newSecretDeliveryHandler(secretdelivery.NewHost(), secretdelivery.NewPolicyLoader())
+	// The interactive shell is inert until a signed shell_open arrives AND the host's own shell.yaml allows it.
+	c.initShell()
 	if url := pushgateway.URL(); url != "" {
 		c.pgClient = pushgateway.New(url, cfg.AgentID)
 		log.Printf("pushgateway: enabled (url=%s, agent=%s)", url, cfg.AgentID)
@@ -413,6 +420,10 @@ type cisScanResultMsg struct {
 // Returns nil on a clean shutdown (ctx cancel or revoke), otherwise an error.
 func (c *Client) Run(ctx context.Context) error {
 	c.setRootContext(ctx)
+	// Sessions of a previous process are gone with their pty; their files are not. On the way out every session
+	// of this process is ended (and the units stopped) before the agent exits.
+	c.shellStart()
+	defer c.shellShutdown()
 	// The apply result reporter lives as long as the process, not as long as a connection:
 	// it keeps reporting across reconnects (fix-design 8.5.4).
 	go c.runPatchReporter(ctx)
@@ -778,6 +789,7 @@ func (c *Client) handleCapabilitiesUpdate(caps []string) {
 	c.capsMu.Lock()
 	c.cfg.Capabilities = allowed
 	c.capsMu.Unlock()
+	c.shellCapabilityChanged()
 	// The capability report carries capability_granted_locally, and the
 	// platform refuses deliveries while it is false, so a change is reported
 	// as soon as the report spacing allows (contract §4.3, §5.9).
@@ -824,6 +836,10 @@ func (c *Client) handleProbesUpdate(items []probe.ProbeDefinition) {
 // (cmd/start) via the errRevoked return.
 func (c *Client) handleRevoke(reason string) {
 	log.Printf("ws: revoke received (reason=%q) — removing local state", reason)
+
+	// Interactive terminal sessions end first: nothing may keep running as a person on a host the platform
+	// no longer manages.
+	c.shellCloseAll(shell.CodeAgentRevoked, true)
 
 	// Host secret delivery first (contract §5.3, §5.10): stop running
 	// deliveries and, when secret:deliver is granted and the host's policy is
@@ -1215,6 +1231,7 @@ func (c *Client) handleUpdateAvailable(msg serverMsg) {
 
 	go func() {
 		log.Printf("ws: update_available: version=%s ring=%d%%", msg.Version, msg.Ring)
+		c.shellCloseAll(shell.CodeAgentUpdating, false)
 
 		updater := update.New(c.agentVersion, c.cfg.AgentID)
 		// context.Background(), not readLoop's session ctx: downloading/verifying
@@ -1547,7 +1564,10 @@ func (c *Client) buildTLSConfig() (*tls.Config, error) {
 }
 
 // deriveWSURL converts the gateway's HTTP(S) URL to ws(s):// and appends /ws.
-func deriveWSURL(gateway string) (string, error) {
+func deriveWSURL(gateway string) (string, error) { return deriveGatewayURL(gateway, "/ws") }
+
+// deriveGatewayURL converts the gateway's HTTP(S) URL to ws(s):// and appends suffix.
+func deriveGatewayURL(gateway, suffix string) (string, error) {
 	if gateway == "" {
 		return "", errors.New("empty gateway URL")
 	}
@@ -1565,7 +1585,7 @@ func deriveWSURL(gateway string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported gateway scheme %q", u.Scheme)
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/ws"
+	u.Path = strings.TrimRight(u.Path, "/") + suffix
 	return u.String(), nil
 }
 

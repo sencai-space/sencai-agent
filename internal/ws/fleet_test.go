@@ -302,7 +302,7 @@ func TestCommandStatusFrame(t *testing.T) {
 	}
 	p.client.sendStatus()
 	m := p.next(t, "command_status")
-	if m["proto"] != float64(4) || m["mode"] != "required" || m["agent_version"] != "0.9.0-ws-test" {
+	if m["proto"] != float64(5) || m["mode"] != "required" || m["agent_version"] != "0.9.0-ws-test" {
 		t.Fatalf("command_status = %v", m)
 	}
 	if rej, _ := m["rej"].(map[string]any); rej["unsigned_refused"] != float64(1) {
