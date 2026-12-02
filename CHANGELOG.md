@@ -8,6 +8,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+---
+
+## [0.3.14] — 2026-12-02
+
+First release with the interactive terminal relayed by the agent (OPS-125; `command_proto` 5, the capability `shell`), the VULN-70, VULN-71 and VULN-72 fixes below, and the terminal fixes the first live test of the whole chain found. Nothing in the terminal turns on by itself: it needs the capability `shell`, a signed command per session and the host's own `/etc/sencai-agent/shell.yaml`.
+
 ### Fixed (OPS-125, 2026-12-02: what the first live test of the terminal found)
 - **A terminal session is recorded as ended in the host's login records.** `last` showed every session "still logged in" (Debian 13: `pam_wtmpdb` and wtmpdb). Cause, measured in a Debian 13 container with systemd 257: the transient unit was `--uid=<account>` with `PAMName=login`, and systemd runs the PAM helper that closes the session (`sd-pam`) with the uid of the person, who cannot write the root-owned `/var/log/wtmp.db` (`pam_wtmpdb: update_logout: ... SQLITE_DONE: 8`); a plain service without a terminal does the same, so it is not the tty. The unit now runs as root and its one process is the host's own `login -p -f <account>`, which opens the PAM session as root, drops to the account for the shell and closes the session as root, like a console login. `UtmpIdentifier`, `UtmpMode`, `PAMName`, `--uid` and `WorkingDirectory` are gone from the unit (login(1) does the `chdir`, the records and the shell). The shell still stays in the unit's control group (`XDG_SESSION_CLASS=none` reaches PAM through `login -p`), so `nohup`, `setsid` and subshell leftovers still die with the session. A host without `login` refuses the session (`spawn_failed`), like a missing `systemd-run`.
 - **Known residue, decided on purpose:** systemd before 258 does not know the session class `none`, so `pam_systemd` logs `Failed to create session: Invalid session class none` (priority err) once per session and carries on; from systemd 258 it is silent. The only clean alternative is an own PAM service file on the host (not built: login(1) always uses the PAM service `login`, and a unit with `User=` and its own service brings the logout problem back); the other classes put the shell outside the unit's control group (measured), which is the thing `none` exists to prevent. The shell's environment now shows `XDG_SESSION_CLASS=none` (it was unset for the shell before).
