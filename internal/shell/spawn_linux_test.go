@@ -43,21 +43,17 @@ func TestSystemdRunArgv(t *testing.T) {
 		"--unit=sencai-shell-ckshelltestsession000001",
 		"--description=Sencai terminal session ckshelltestsession000001 for jpajic",
 		"--collect", "--quiet",
-		"--uid=jpajic",
 		"--property=Type=exec",
 		"--property=TTYPath=/dev/pts/7",
 		"--property=StandardInput=tty", "--property=StandardOutput=tty", "--property=StandardError=tty",
 		"--property=TTYReset=yes", "--property=TTYVHangup=yes",
 		"--property=KillMode=control-group", "--property=SendSIGHUP=yes", "--property=TimeoutStopSec=10",
 		"--property=RuntimeMaxSec=14460",
-		"--property=PAMName=login",
-		"--property=UtmpIdentifier=0001", "--property=UtmpMode=user",
 		"--setenv=TERM=xterm-256color",
-		"--setenv=XDG_SESSION_CLASS=none", "--property=UnsetEnvironment=XDG_SESSION_CLASS",
-		"--property=WorkingDirectory=~",
-		"--", "/bin/bash", "-l",
+		"--setenv=XDG_SESSION_CLASS=none",
+		"--", "/usr/bin/login", "-p", "-f", "jpajic",
 	}
-	if got := SystemdRunArgv(req); !reflect.DeepEqual(got, want) {
+	if got := SystemdRunArgv(req, "/usr/bin/login"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("argv:\n got %q\nwant %q", got, want)
 	}
 }
@@ -116,7 +112,7 @@ func TestSystemdModeRunsSystemdRunAndStopsTheUnit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotName != "/usr/bin/systemd-run" || !reflect.DeepEqual(gotArgv, SystemdRunArgv(SpawnRequest{SID: testSID, User: u, PTY: p, MaxSeconds: 100})) {
+	if gotName != "/usr/bin/systemd-run" || !reflect.DeepEqual(gotArgv, SystemdRunArgv(SpawnRequest{SID: testSID, User: u, PTY: p, MaxSeconds: 100}, "/usr/bin/login")) {
 		t.Fatalf("systemd-run %q %q", gotName, gotArgv)
 	}
 	select {
@@ -281,5 +277,45 @@ func TestSetsidStopKillsTheSession(t *testing.T) {
 	case <-proc.Done():
 	default:
 		t.Fatal("Done is not closed after Stop")
+	}
+}
+
+// The unit runs login(1) as root. A unit with --uid and PAMName would run systemd's PAM helper as the person, who cannot
+// write the root-owned login database, so the logout is never recorded; and --setenv=XDG_SESSION_CLASS must reach login
+// as a plain variable, not be unset before PAM sees it.
+func TestSystemdRunArgvRunsLoginAsRootAndNeverNamesTheAccountAsUnitUser(t *testing.T) {
+	req := SpawnRequest{SID: testSID, User: UserInfo{Name: "jpajic", UID: 1001, GID: 1001, Shell: "/bin/bash"}, PTY: &PTY{Path: "/dev/pts/7"}, MaxSeconds: 60}
+	for _, a := range SystemdRunArgv(req, "/usr/bin/login") {
+		for _, bad := range []string{"--uid", "--gid", "--property=User=", "--property=PAMName", "--property=Utmp", "UnsetEnvironment", "WorkingDirectory"} {
+			if strings.Contains(a, bad) {
+				t.Errorf("argument %q: the unit must run login(1) as root and let it do the rest", a)
+			}
+		}
+	}
+}
+
+// Without login(1) there is no honest login to give: a refusal, not a shell started some other way.
+func TestSystemdModeRefusesWithoutLogin(t *testing.T) {
+	p, err := OpenPTY()
+	if err != nil {
+		t.Skip(err)
+	}
+	defer p.Close()
+	called := false
+	s := &HostSpawner{
+		SystemdDir: fakeSystemdDir(t),
+		LookPath: func(n string) (string, error) {
+			if n == "login" {
+				return "", errors.New("not found")
+			}
+			return "/usr/bin/" + n, nil
+		},
+		RunSystemd: func(context.Context, string, []string) error { called = true; return nil },
+	}
+	if _, err := s.Start(context.Background(), SpawnRequest{SID: testSID, User: curUser(t), PTY: p, MaxSeconds: 60}); err == nil || !strings.Contains(err.Error(), "login") {
+		t.Fatalf("a host without login(1) must refuse, got %v", err)
+	}
+	if called {
+		t.Fatal("systemd-run was called although login(1) is missing")
 	}
 }

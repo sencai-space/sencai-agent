@@ -23,7 +23,7 @@ mkdir -p "$out"
 docker volume create sencai-agent-go-mod >/dev/null
 docker volume create sencai-agent-go-build >/dev/null
 
-cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
+cleanup() { [ -n "${SENCAI_IT_KEEP:-}" ] && { echo "kept container $name"; return; }; docker rm -f "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 docker run --rm -e CGO_ENABLED=0 \
@@ -34,12 +34,12 @@ docker run --rm -e CGO_ENABLED=0 \
     go test -c -tags=integration -o /out/shell.test ./internal/shell
   '
 
-img=sencai-shell-it:debian13
+img=sencai-shell-it:debian13-wtmpdb
 if ! docker image inspect "$img" >/dev/null 2>&1; then
   docker build -t "$img" - <<'DOCKERFILE'
 FROM debian:13
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends systemd systemd-sysv dbus sudo procps util-linux libpam-systemd login passwd \
+RUN apt-get update && apt-get install -y --no-install-recommends systemd systemd-sysv dbus sudo procps util-linux libpam-systemd login passwd libpam-wtmpdb wtmpdb \
     && rm -rf /var/lib/apt/lists/*
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]

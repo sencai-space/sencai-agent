@@ -27,6 +27,7 @@ type Timers struct {
 	Tick    time.Duration // idle, maximum, kill marker (1 s)
 	Flush   time.Duration // wait for the last output after the shell exited (2 s)
 	Close   time.Duration // wait for the CLOSE to be written (3 s)
+	Hangup  time.Duration // after the start, a hang-up of the pty while the unit lives is login(1) reopening the terminal, not the end (5 s)
 }
 
 func (t Timers) withDefaults() Timers {
@@ -42,6 +43,7 @@ func (t Timers) withDefaults() Timers {
 	d(&t.Tick, time.Second)
 	d(&t.Flush, 2*time.Second)
 	d(&t.Close, 3*time.Second)
+	d(&t.Hangup, 5*time.Second)
 	return t
 }
 
@@ -406,7 +408,7 @@ func (m *Manager) refuse(req OpenRequest, code uint16) {
 		return
 	}
 	_ = l.sendClose(code, CodeName(code))
-	_ = l.conn.Close()
+	closeConn(l.conn, code)
 }
 
 // ---- a session -----------------------------------------------------------------------------------
@@ -533,7 +535,7 @@ func (s *session) teardown() {
 			case <-time.After(s.m.tm.Close):
 			}
 		}
-		_ = s.link.conn.Close()
+		closeConn(s.link.conn, code)
 	}
 	s.credit.Close()
 	s.inq.Close()
@@ -572,6 +574,10 @@ func (s *session) outLoop() {
 			off += g
 		}
 		if err != nil {
+			if s.startupHangup(err) {
+				time.Sleep(20 * time.Millisecond)
+				continue
+			}
 			if s.ctx.Err() == nil {
 				s.finish(CodeNormal, s.exitReason())
 			}
@@ -810,4 +816,23 @@ func (q *queue) Close() {
 	q.items = nil
 	q.mu.Unlock()
 	q.cond.Broadcast()
+}
+
+// startupHangup tells a hang-up that is not the end. login(1), the process of the unit, calls vhangup() on the terminal and opens it
+// again before it starts the shell; for those milliseconds nobody holds the slave and the master reads EIO. Reading on after a short
+// pause sees the shell's output as soon as the terminal is back. Only EIO, only while the unit lives and only in the first
+// Timers.Hangup after the start: a hang-up later, or one that stays after the unit is gone, is the end of the shell as before.
+func (s *session) startupHangup(err error) bool {
+	if !isPTYHangupEIO(err) || s.ctx.Err() != nil || s.proc == nil {
+		return false
+	}
+	if s.m.cfg.Now().Sub(s.started) > s.m.tm.Hangup {
+		return false
+	}
+	select {
+	case <-s.proc.Done():
+		return false
+	default:
+		return true
+	}
 }

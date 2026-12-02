@@ -339,6 +339,16 @@ no credit.
 A `shell_close` reason maps to a code as shown (`admin` and `platform` to 1010). The relay maps these to its
 browser-facing close codes and to the audit field `closed_by`; those mappings are informative here: 4510 for 2001 to
 2007 (refused by the agent, the code is the reason), 4511 for stream integrity (a failed proof, tag or sequence),
+
+**The name of the code in the WebSocket close frame (v0.3.14).** The `CLOSE` above is sealed: the gateway cannot read it, so it could not
+tell the platform's ledger whether a session ended because the shell exited, the idle limit passed or an administrator closed it
+(it saw only "a leg closed cleanly"). When the agent ends the session it therefore also writes the registry NAME of the code (the
+name column of the table above: `normal`, `idle`, `max_duration`, `admin`, `capability_revoked`, ...) as the reason text of the
+WebSocket close frame of its data connection (status 1000), in clear. It is advisory and unauthenticated, exactly like `GW_CLOSE`: one lower-case token of at
+most 32 bytes, no terminal data, no person, no account, no text of the host. A relay never trusts it (the sealed `CLOSE` is the
+authenticated one); the gateway passes it to the platform as `agent_close` in its closed report, only when the agent's leg was the first to
+close, and the platform maps it to its closed list (`normal` is "the shell exited", `idle`, `max_duration` is "max") or ignores it. An agent
+before v0.3.14 sends an empty reason, which the platform reads as "ended by the agent".
 4512 for "the agent is not connected or the data connection did not come up in time".
 
 ### 10.2 Refusal at open
@@ -476,17 +486,29 @@ subprotocol. A change that is not wire compatible changes all of them. The signe
     must map to the same account.
 11. **The verifier knows the two kinds from F0, the build still reports `command_proto` 4**, so no backend sends one
     and a stray one is consumed and logged as "no handler" until F2.
-12. **The spawn on a systemd host is `systemd-run` with these properties** (F2, `internal/shell/spawn_linux.go`, pinned by a test): `--uid=<account>`,
-    `Type=exec`, `TTYPath=/dev/pts/N` with `StandardInput/Output/Error=tty`, `TTYReset=yes`, `TTYVHangup=yes`, `KillMode=control-group`,
-    `SendSIGHUP=yes`, `TimeoutStopSec=10`, `RuntimeMaxSec=max_s+60`, `PAMName=login`, `UtmpIdentifier`, `UtmpMode=user`, `TERM=xterm-256color`, the login shell
-    with `-l`. There is no fallback to a direct child of the agent while systemd runs.
+12. **The spawn on a systemd host is `systemd-run` with these properties** (`internal/shell/spawn_linux.go`, pinned by a test; revised in v0.3.14): the unit runs
+    as ROOT (no `--uid`, no `PAMName`, no `UtmpIdentifier`) and its one process is `login -p -f <account>`. Further properties: `Type=exec`, `TTYPath=/dev/pts/N` with
+    `StandardInput/Output/Error=tty`, `TTYReset=yes`, `TTYVHangup=yes`, `KillMode=control-group`, `SendSIGHUP=yes`, `TimeoutStopSec=10`,
+    `RuntimeMaxSec=max_s+60`, `TERM=xterm-256color`, `XDG_SESSION_CLASS=none`. login(1) opens the PAM session as root, drops to the account for the shell and
+    closes the session as root when the shell ends, which is what writes the login and the logout record. (Until v0.3.13 the unit was `--uid=<account>`
+    with `PAMName=login` and `UtmpIdentifier`; see item 13 c.) There is no fallback to a direct child of the agent while systemd runs, and a host
+    without `login` refuses (`spawn_failed`).
 13. **Two corrections that real systemd (257, Debian 13) forced**, found by `scripts/integration-shell-debian13.sh`:
     (a) the working directory is the property `WorkingDirectory=~`, not `--working-directory=~`: `systemd-run` expands that tilde in its own context (the
     agent's, root's home) and the unit fails with status 200/CHDIR for every other account; (b) `PAMName=login` runs `pam_systemd`, which moves the process into a
     logind session scope **outside the unit's control group**, so `systemctl stop` ended the shell but not a `nohup` or `setsid` process the person had
     left, which defeated the rule that the end of a session ends everything the shell started. The agent sets `XDG_SESSION_CLASS=none` for the PAM stack (and
     unsets it again for the shell), which keeps the PAM session and the process in the unit. Consequence: there is no logind session (`loginctl`,
-    `XDG_RUNTIME_DIR`, a user manager) for the person; the `utmp` line comes from `UtmpIdentifier` (not verified in a container, which has no `/run/utmp`).
+    `XDG_RUNTIME_DIR`, a user manager) for the person. (In v0.3.14 the variable is handed to PAM by login(1) with `-p` and is no longer unset for the shell;
+    it reads `none` there, which nothing relies on.)
+    (c) **A session was never recorded as ended** (Debian 13, found with the first live test of the whole chain): systemd runs its PAM helper (`sd-pam`) with the uid of
+    `User=`, and that helper is the one that closes the PAM session; `pam_wtmpdb` (Debian 13 has no utmp/wtmp, `last` reads /var/log/wtmp.db) cannot write that root-owned
+    database as the person (`update_logout: ... SQLITE_DONE: 8`), so `last` showed every session "still logged in" for ever. Not the tty, not `SendSIGHUP`: a plain
+    service without a tty does the same. The fix is the item 12 shape: login(1) as root. On a host with `wtmpdbd` the old shape would have worked too; most hosts do not run it.
+    Two consequences: login(1) calls `tcsetattr(TCSAFLUSH)` and `vhangup()` on the terminal before it starts the shell, so input typed in the first moments is discarded
+    and the master reads `EIO` once, which the agent does not take for the end of the shell within `Timers.Hangup` (5 s) of the start; and `pam_systemd` before systemd 258
+    does not know the class `none` and logs `Failed to create session: Invalid session class none` (priority err) once per session, then carries on (258 and later: silent).
+    The shell still stays in the unit's control group, which is what the class is for.
 14. **The reason of a clean `CLOSE 1000` is `exit=<n>`/`signal=<n>` only where the agent can know it.** A transient unit started with `--collect` is
     unloaded the moment it ends and its exit status is gone, so under systemd the reason is `exit`. The relay must not parse it.
 15. **`command_status` carries the informative `shell` member** described in section 12, and the CLI `sencai-agent shell status|kill` and the file

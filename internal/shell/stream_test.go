@@ -4,6 +4,7 @@ package shell_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -200,4 +201,45 @@ func TestOverARealWebSocketAFrameOfTheWrongTypeEndsTheSession(t *testing.T) {
 		t.Fatalf("code %d", code)
 	}
 	e.waitIdle()
+}
+
+// The end of a session the agent caused is named, in clear, in the WebSocket close frame, so the gateway can pass the name on to the
+// ledger. Only the registry name travels (no text of the host), and a plain Close says nothing.
+func TestCloseFrameCarriesTheRegistryNameOfTheCode(t *testing.T) {
+	for _, c := range []struct {
+		code uint16
+		want string
+	}{
+		{shell.CodeNormal, "normal"}, {shell.CodeIdle, "idle"}, {shell.CodeMaxDuration, "max_duration"},
+		{shell.CodeAdmin, "admin"}, {shell.CodeCapabilityRevoked, "capability_revoked"}, {shell.CodeConsentWithdrawn, "consent_withdrawn"},
+		{shell.CodeAgentRevoked, "agent_revoked"}, {shell.CodeAgentUpdating, "agent_updating"}, {shell.CodeSpawnFailed, "spawn_failed"},
+	} {
+		g := newGatewayStub(t, shell.Subprotocol)
+		c0, err := shell.DialStream(context.Background(), websocket.DefaultDialer, g.url())
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := <-g.conns
+		cc, ok := c0.(shell.CodeCloser)
+		if !ok {
+			t.Fatal("the WebSocket connection cannot close with a code")
+		}
+		_ = cc.CloseWithCode(c.code)
+		_, err = srv.Read(time.Now().Add(2 * time.Second))
+		var ce *websocket.CloseError
+		if !errors.As(err, &ce) || ce.Code != websocket.CloseNormalClosure || ce.Text != c.want {
+			t.Fatalf("code %d: close error %v, want 1000 %q", c.code, err, c.want)
+		}
+		srv.Close()
+	}
+	g := newGatewayStub(t, shell.Subprotocol)
+	c0, _ := shell.DialStream(context.Background(), websocket.DefaultDialer, g.url())
+	srv := <-g.conns
+	_ = c0.Close()
+	_, err := srv.Read(time.Now().Add(2 * time.Second))
+	var ce *websocket.CloseError
+	if !errors.As(err, &ce) || ce.Text != "" {
+		t.Fatalf("a plain close must carry no reason: %v", err)
+	}
+	srv.Close()
 }

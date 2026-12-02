@@ -1668,22 +1668,26 @@ connection uses `Client.currentDialer()`, so it has the same client certificate,
 (`deriveGatewayURL`); the sub-protocol `sencai.agent-shell.v1` must be negotiated.
 
 **Spawn (`internal/shell/spawn_linux.go`).** With systemd (`/run/systemd/system` exists) the shell is a transient unit
-`sencai-shell-<sid>` started by `systemd-run` (argv pinned by `TestSystemdRunArgv`): `--uid=<account>`, `Type=exec`, `TTYPath=/dev/pts/N`
-(the agent opens the pty and gives the slave to the account), `KillMode=control-group`, `RuntimeMaxSec=max+60`, `PAMName=login`, login shell `-l`.
+`sencai-shell-<sid>` started by `systemd-run` (argv pinned by `TestSystemdRunArgv`). The unit runs as **root** and its one process is `login -p -f <account>` (login(1) of the host,
+`-f` because the platform and `shell.yaml` already decided who the person is): `Type=exec`, `TTYPath=/dev/pts/N` (the agent opens the pty and gives the slave to the account),
+`KillMode=control-group`, `RuntimeMaxSec=max+60`, `XDG_SESSION_CLASS=none`. login(1) opens the PAM session as root, drops to the account for its login shell and, when the shell
+ends, closes the session as root: that is what records the login AND the logout (utmp/wtmp on classic hosts, wtmpdb on Debian 13) as a console login does. Do NOT go back to `--uid=<account>`
+with `PAMName=login`: systemd then runs its PAM helper as the account, which cannot write the root-owned wtmpdb, and every session stays "still logged in" in `last` (measured on Debian 13).
 The unit is a child of PID 1, so it has neither `NoNewPrivileges` nor `ProtectSystem` of the agent unit: `sudo` and writes to `/etc` work as on any login.
-**No fallback to a direct child when systemd runs** (a missing `systemd-run` is a refusal, `spawn_failed`); only a host without systemd gets the `setsid`
-child (own session, the pty as controlling terminal, `Credential` with the account's groups; `Stop` kills the session, not processes that left it with setsid).
-Two traps found on real systemd 257 (Debian 13, `scripts/integration-shell-debian13.sh`), both pinned:
-`--working-directory=~` is expanded by `systemd-run` itself to the agent's root home and the unit fails with `200/CHDIR` for everyone else, so it is
-`--property=WorkingDirectory=~`; and `pam_systemd` (in every Debian PAM stack) **moves the process into `session-N.scope`, outside the unit's control group**, so
-`systemctl stop` ended the shell but not a `nohup`/`setsid` process it left behind: `XDG_SESSION_CLASS=none` (set, then `UnsetEnvironment`) keeps the PAM session and the
-process in the unit. The price: no logind session (`loginctl`, `XDG_RUNTIME_DIR`, a user manager); utmp comes from `UtmpIdentifier`.
+**No fallback to a direct child when systemd runs** (a missing `systemd-run` or `login` is a refusal, `spawn_failed`); only a host without systemd gets the `setsid`
+child (own session, the pty as controlling terminal, `Credential` with the account's groups; `Stop` kills the session, not processes that left it with setsid; no login record).
+Traps found on real systemd 257 (Debian 13, `scripts/integration-shell-debian13.sh`), all pinned: `pam_systemd` (in every Debian PAM stack) **moves the process into `session-N.scope`, outside the unit's control group**,
+so `systemctl stop` ended the shell but not a `nohup`/`setsid` process it left behind: `XDG_SESSION_CLASS=none` (login -p hands it to PAM) keeps the PAM session and the
+process in the unit. The price: no logind session (`loginctl`, `XDG_RUNTIME_DIR`, a user manager), and **systemd before 258 logs `pam_systemd: Failed to create session: Invalid session class none` (priority err) once per session**
+(the class is valid from 258; the session carries on either way; the only silent alternative is an own PAM service file per host, which was not built). login(1) flushes the terminal and calls `vhangup()` before it starts the shell,
+so what the person types in the first moments is lost and the master reads `EIO` once: `outLoop` does not take an `EIO` for the end of the shell while the unit lives in the first `Timers.Hangup` (5 s);
+a test types the command again until the shell answers (`shellUp`). Earlier trap: `--working-directory=~` is expanded by `systemd-run` itself (so login(1) now does the `chdir`, no property is needed).
 
 **Session (`session.go`).** Output: the pty master is read only while there is credit (256 KiB per direction, `WINDOW` after 128 KiB consumed; at zero credit the agent stops
 reading the pty so the program blocks on its write). Input is queued bounded by the credit it granted and written by one goroutine. Strict sequence numbers and the AEAD tag: any gap,
 repeat, bad tag, text message, unknown frame type or a `WINDOW` above the limit ends the session with `CLOSE 1003`. The relay sends `PING` every 20 s; 60 s of silence ends it. Idle and maximum are enforced by the agent
 (`monitor`, 1 s tick), and so is the kill marker of the CLI. The end of a session (any cause, the first wins) sends `CLOSE`, closes the connection, stops the unit (`systemctl stop`, systemd kills the whole
-control group), closes the pty and removes the record.
+control group), closes the pty and removes the record. `closeConn` writes the registry NAME of the code (`idle`, `normal`, ...) as the reason of the WebSocket close frame, in clear, so the gateway can tell the ledger how the session ended (protocol 10.1); advisory, never used for a decision.
 
 **What ends sessions.** `shell_close` (sid or `*`; reasons map to 1010 to 1013), `capabilities_update`/signed caps without `shell` (1011), revoke (1013, before the state is wiped, new opens refused),
 an update (1014, BEFORE the binary is replaced; a `shell_open` during the drain is `agent_updating` from the verifier), the agent's exit (1015), a policy that forbids (1016), idle (1001), maximum (1002),

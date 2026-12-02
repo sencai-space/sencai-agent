@@ -99,3 +99,36 @@ func (w *wsConn) Close() error {
 	}
 	return w.c.Close()
 }
+
+// CodeCloser is a Conn that can say, in the WebSocket close frame, which registry code ended the session.
+type CodeCloser interface {
+	CloseWithCode(code uint16) error
+}
+
+// closeConn closes the data connection. The agent's end of the session (idle, maximum, a shell that exited, an order from the
+// platform) is already sealed inside the stream as CLOSE, which only the relay can read. The name of the code is also put in the
+// WebSocket close frame, in clear: the gateway, which relays bytes it cannot read, takes it to the platform's ledger so the list of
+// sessions can say "idle" or "the shell exited" instead of "the gateway". It is the same classification the gateway already sees
+// as the moment and the side that closed; it carries no terminal data, no person, no account and no text of the host, only one of
+// the closed names of the registry. The gateway treats it as advisory (an unauthenticated hint), exactly like GW_CLOSE.
+func closeConn(c Conn, code uint16) {
+	if cc, ok := c.(CodeCloser); ok && code != 0 {
+		_ = cc.CloseWithCode(code)
+		return
+	}
+	_ = c.Close()
+}
+
+// CloseWithCode sends the close frame with the registry name of code as its reason, then closes.
+func (w *wsConn) CloseWithCode(code uint16) error {
+	if w.mu.TryLock() {
+		_ = w.c.SetWriteDeadline(time.Now().Add(time.Second))
+		_ = w.c.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, CloseFrameReason(code)))
+		w.mu.Unlock()
+	}
+	return w.c.Close()
+}
+
+// CloseFrameReason is the reason text of the WebSocket close frame for a registry code: the name, lower case with underscores,
+// "unknown" for a code outside the registry. The gateway accepts only such a token.
+func CloseFrameReason(code uint16) string { return CodeName(code) }

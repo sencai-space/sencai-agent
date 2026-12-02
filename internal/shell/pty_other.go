@@ -22,3 +22,5 @@ func (p *PTY) SetSize(cols, rows uint16) error { return ErrUnsupported }
 func (p *PTY) Own(uid, gid uint32) error       { return ErrUnsupported }
 func (p *PTY) Close()                          {}
 func IsHangup(err error) bool                  { return err != nil }
+
+func isPTYHangupEIO(error) bool { return false }

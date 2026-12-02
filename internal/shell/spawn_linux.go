@@ -50,9 +50,13 @@ type Proc interface {
 //
 //   - With systemd (the directory /run/systemd/system exists): `systemd-run` asks PID 1 for a transient
 //     unit. The unit is a child of PID 1, not of the agent: it has neither NoNewPrivileges nor
-//     ProtectSystem=full (so sudo and writing to /etc work as on any login), it runs as the person's
-//     own account through PAM (PAMName=login: a session, limits, wtmp), and KillMode=control-group makes
-//     the end of the session kill everything the person started, nohup and setsid included.
+//     ProtectSystem=full (so sudo and writing to /etc work as on any login). The unit runs as ROOT and its
+//     one process is the host's own `login -p -f <account>`: login(1) opens the PAM session as root, drops to
+//     the person's account for the shell and, when the shell ends, closes the session as root. That is what
+//     records the login AND the logout (utmp/wtmp, or wtmpdb on Debian 13) the way a console login does. A unit
+//     with User=<account> and PAMName=login could not: systemd runs its PAM helper (sd-pam) as the account, which
+//     cannot write the root-owned wtmpdb, so every session stayed "still logged in". KillMode=control-group
+//     makes the end of the session kill everything the person started, nohup and setsid included.
 //     There is NO fallback to a direct child of the agent when systemd runs: such a child would inherit the
 //     agent unit's sandbox and behave differently from a real login, which is worse than a refusal.
 //   - Without systemd (a container, a minimal host): a child in its own session with the pty as its
@@ -101,37 +105,34 @@ func (s *HostSpawner) Mode() string {
 // termValue is the terminal type of the session (the relay is xterm.js).
 const termValue = "xterm-256color"
 
-// SystemdRunArgv builds the arguments of systemd-run for a session. It is pure so a test can pin it.
-func SystemdRunArgv(req SpawnRequest) []string {
+// SystemdRunArgv builds the arguments of systemd-run for a session. It is pure so a test can pin it. loginPath is the
+// resolved path of login(1).
+func SystemdRunArgv(req SpawnRequest, loginPath string) []string {
 	unit := UnitName(req.SID)
-	idle := req.SID
-	if len(idle) > 4 {
-		idle = idle[len(idle)-4:]
-	}
 	return []string{
 		"--unit=" + unit,
 		"--description=Sencai terminal session " + req.SID + " for " + req.User.Name,
 		"--collect", "--quiet",
-		"--uid=" + req.User.Name,
 		"--property=Type=exec",
 		"--property=TTYPath=" + req.PTY.Path,
 		"--property=StandardInput=tty", "--property=StandardOutput=tty", "--property=StandardError=tty",
 		"--property=TTYReset=yes", "--property=TTYVHangup=yes",
 		"--property=KillMode=control-group", "--property=SendSIGHUP=yes", "--property=TimeoutStopSec=10",
 		"--property=RuntimeMaxSec=" + strconv.FormatInt(req.MaxSeconds+RuntimeMaxSlack, 10),
-		"--property=PAMName=login",
-		"--property=UtmpIdentifier=" + idle, "--property=UtmpMode=user",
 		"--setenv=TERM=" + termValue,
 		// pam_systemd (in every Debian PAM stack) would register a logind session and MOVE the process into
 		// session-N.scope, outside the unit's control group: `systemctl stop` would then end the shell but not
-		// what the person left behind with nohup or setsid. Class "none" keeps the PAM session (limits,
-		// pam_env) and the process in the unit, so KillMode=control-group ends everything. Measured on Debian
-		// 13 / systemd 257 (scripts/integration-shell-debian13.sh). The variable is not passed on to the shell.
-		"--setenv=XDG_SESSION_CLASS=none", "--property=UnsetEnvironment=XDG_SESSION_CLASS",
-		// Not --working-directory=~: systemd-run expands that tilde in ITS process (the agent's root), and the unit
-		// then fails with status 200/CHDIR for everyone else. The property is resolved by the service manager, per user.
-		"--property=WorkingDirectory=~",
-		"--", req.User.Shell, "-l",
+		// what the person left behind with nohup or setsid. Class "none" keeps the PAM session (limits, pam_env,
+		// wtmp) and the process in the unit, so KillMode=control-group ends everything. login(1) hands the variable
+		// to PAM (-p); the shell sees it too, which is harmless. Measured on Debian 13 / systemd 257
+		// (scripts/integration-shell-debian13.sh). The one price that could not be avoided: systemd before 258 does
+		// not know the class "none", and pam_systemd logs "Failed to create session: Invalid session class none"
+		// (priority err) once per session and carries on; from 258 the class is valid and the line is gone.
+		"--setenv=XDG_SESSION_CLASS=none",
+		// login(1) as ROOT, not a unit with User= and PAMName=: see HostSpawner. -f: the platform and shell.yaml already
+		// decided who the person is, there is nothing to authenticate; -p keeps TERM and the PAM variable above. login
+		// changes to the account's home, starts its login shell, records the login and, at the end, the logout.
+		"--", loginPath, "-p", "-f", req.User.Name,
 	}
 }
 
@@ -209,13 +210,19 @@ func (s *HostSpawner) startUnit(ctx context.Context, req SpawnRequest) (Proc, er
 	if err != nil {
 		return nil, err
 	}
+	// The host's own login(1): its PAM stack records the login and the logout. Without it there is no honest login to
+	// give, and a shell started some other way would not be recorded, so a missing login is a refusal, like a missing systemd-run.
+	login, err := s.lookPath("login")
+	if err != nil {
+		return nil, fmt.Errorf("shell: login(1) not found: %w", err)
+	}
 	// The slave belongs to the person before systemd opens it as the unit's terminal.
 	if err := req.PTY.Own(req.User.UID, req.User.GID); err != nil {
 		return nil, fmt.Errorf("shell: give the terminal to %s: %w", req.User.Name, err)
 	}
 	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err := s.runSystemd(rctx, sr, SystemdRunArgv(req)); err != nil {
+	if err := s.runSystemd(rctx, sr, SystemdRunArgv(req, login)); err != nil {
 		return nil, fmt.Errorf("shell: systemd-run: %w", err)
 	}
 	p := &unitProc{s: s, unit: UnitName(req.SID) + ".service", done: make(chan struct{})}

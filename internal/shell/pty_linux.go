@@ -93,3 +93,6 @@ func (p *PTY) Close() {
 func IsHangup(err error) bool {
 	return errors.Is(err, unix.EIO) || errors.Is(err, os.ErrClosed) || errors.Is(err, unix.EBADF)
 }
+
+// isPTYHangupEIO is a master read that failed because no process holds the slave at the moment (not a closed master).
+func isPTYHangupEIO(err error) bool { return errors.Is(err, unix.EIO) }
