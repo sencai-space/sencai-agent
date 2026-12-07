@@ -10,8 +10,8 @@
 #   scripts/check-fleet-keys.sh             # CI: structure + separation; test keys are allowed
 #                                           # but reported
 #   scripts/check-fleet-keys.sh --release   # tag build: also refuses the published TEST keys
-#                                           # (FLEET_ALLOW_TEST_KEYS=true waives that for a
-#                                           # pre-production tag only)
+#                                           # (FLEET_ALLOW_TEST_KEYS=true waives that only when
+#                                           # FLEET_RELEASE_VERSION is a prerelease, e.g. v1.2.3-rc.1)
 #
 # A release that carried a placeholder, a typo'd key or the test keys would make every
 # agent either refuse all commands (required) or trust keys nobody can use (the test
@@ -101,8 +101,16 @@ while IFS= read -r body; do
 done <<< "${test_bodies}"
 
 if [ "${found_test}" = "true" ]; then
-  if [ "${release}" = "true" ] && [ "${FLEET_ALLOW_TEST_KEYS:-}" != "true" ]; then
-    fail "the fleet key files contain the published TEST keys; a release must carry production keys (FLEET_ALLOW_TEST_KEYS=true waives this for a pre-production tag only)"
+  if [ "${release}" = "true" ]; then
+    if [ "${FLEET_ALLOW_TEST_KEYS:-}" != "true" ]; then
+      fail "the fleet key files contain the published TEST keys; a release must carry production keys (FLEET_ALLOW_TEST_KEYS=true waives this for a pre-production tag only)"
+    fi
+    # The waiver is tied to the version being built (VULN-73): a stable tag is promoted to
+    # /latest/ and reaches every new install, so it never carries test keys, whatever the CI
+    # variable says. An unknown version fails closed.
+    if ! printf '%s' "${FLEET_RELEASE_VERSION:-}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.]+$'; then
+      fail "the fleet key files contain the published TEST keys and FLEET_ALLOW_TEST_KEYS=true cannot waive it for '${FLEET_RELEASE_VERSION:-<unknown version>}': only a prerelease version (vX.Y.Z-rc.N) may carry them"
+    fi
   fi
   echo "check-fleet-keys: WARNING the fleet key files contain the published TEST keys (not a production build)"
 fi

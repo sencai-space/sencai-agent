@@ -139,7 +139,7 @@ release-build:
     # Brána 2: vet a testy PŘED buildem a podpisem (stejné kroky jako CI, včetně root-only testů).
     # Klíče příkazů flotily musí být produkční; FLEET_ALLOW_TEST_KEYS=true (CI proměnná) to
     # povolí jen pro pre-produkční tag.
-    - bash scripts/check-fleet-keys.sh --release
+    - FLEET_RELEASE_VERSION="$V" bash scripts/check-fleet-keys.sh --release
     - go vet ./...
     - go test ./... -timeout 120s
     - test "$(id -u)" = "0"
