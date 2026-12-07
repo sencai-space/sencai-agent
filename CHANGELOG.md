@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added (LS-13, 2026-12-07)
+- **`examples/gates/openplatform/`**: example gate scripts (MongoDB PRIMARY, Kafka, Keycloak login, smoke test, a forced failure) for a post-fix gate of an Openplatform-like stack on k3s or Docker Compose, with a README that explains the gate PATH trap (`/usr/local/bin` is not in the agent's `safePath`). Examples only, nothing in the binary changed.
+
 ---
 
 ## [0.3.14] — 2026-12-02
