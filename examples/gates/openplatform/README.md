@@ -24,6 +24,6 @@ Then create one `script` gate per file, `phase: post`, `host_scope: each_host`, 
 
 The agent runs a gate script with `PATH=/usr/sbin:/usr/bin:/sbin:/bin` and nothing else (`internal/gatecheck`,
 `safePath`). `k3s` (and its `kubectl`) normally live in `/usr/local/bin`, so a script that calls `k3s kubectl` fails with
-"command not found" (the gate result then shows the reason `command_not_found` and exit code 127; before agent v0.3.11 it showed only `failed`). `op-common.sh` appends `/usr/local/bin` to its own `PATH`; any
+"command not found" (the gate result then shows the reason `command_not_found` and exit code 127; before VULN-77 it showed only `failed`). `op-common.sh` appends `/usr/local/bin` to its own `PATH`; any
 script of yours that needs a binary outside the four default directories must do the same or use an absolute path.
 Test a script the way the agent runs it: `env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /etc/sencai-agent/scripts/<file>`.
