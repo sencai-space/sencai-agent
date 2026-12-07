@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/netip"
@@ -57,6 +58,33 @@ const (
 	StatusSkipped = "skipped"
 )
 
+// Reasons of a check that did not pass (VULN-77). The vocabulary is a closed set of `^[a-z0-9_]{1,48}$` words; the
+// backend keeps a reason that matches the pattern and shows it with the exit code, so a gate that failed because
+// `k3s` is not on the gate PATH says "command_not_found" and "exit 127" instead of a bare "failed". Script refusals
+// (script_missing, script_not_executable, ...) and the other precheck codes are reasons as they stand.
+const (
+	ReasonExitNonzero        = "exit_nonzero"           // the command ran and exited non-zero
+	ReasonCommandNotFound    = "command_not_found"      // exit 127 (the shell's convention), or no such program in the fixed directories
+	ReasonCommandNotExec     = "command_not_executable" // exit 126
+	ReasonKilledBySignal     = "killed_by_signal"       // exit above 128 (a signal; the exit code says which)
+	ReasonTimeout            = "timeout"                // the time limit of the check
+	ReasonTotalTimeout       = "total_time_limit"       // the total budget of the command was used up before this check
+	ReasonStartFailed        = "start_failed"           // the program could not be started for another reason
+	ReasonPermissionDenied   = "permission_denied"      // the start was refused by the system
+	ReasonExecFormat         = "exec_format_error"      // not an executable format (a script without #! for example)
+	ReasonUnitNotActive      = "unit_not_active"        // service_active: the unit is not active
+	ReasonContainerNotUp     = "container_not_running"  // docker_ps: no such running container
+	ReasonContainerUnhealthy = "container_not_healthy"  // docker_ps: running but not healthy
+	ReasonOutputMismatch     = "output_mismatch"        // probe: the command succeeded but its output lacks the expected text
+	ReasonHTTPMismatch       = "http_status_or_body"    // http_agent: the answer has another status or lacks the text
+	ReasonRequestFailed      = "request_failed"         // http_agent: no answer
+	ReasonRefused            = "refused"                // a refusal whose code is not one of the plain codes
+	ReasonRateLimited        = "rate_limited"           // 60 runs an hour of this type
+	ReasonUnknownType        = "unknown_check_type"
+)
+
+var rePlainReason = regexp.MustCompile(`^[a-z0-9_]{1,48}$`)
+
 // Defaults and limits.
 const (
 	DefaultScriptDir  = "/etc/sencai-agent/scripts"
@@ -77,8 +105,13 @@ type Check struct {
 // Result is the outcome of one check.
 type Result struct {
 	ID, Type, Status, Detail string
-	ExitCode                 *int
-	DurationMS               int64
+	// Reason is a short code that says WHY a check did not pass (see the Reason* constants). It is built only from
+	// facts the agent knows itself (the exit code, a signal, a time limit, the rule that refused a script), never from
+	// anything the check printed, so the platform may show it to everybody who can see the result. Empty for ok and
+	// for a check that was skipped.
+	Reason     string
+	ExitCode   *int
+	DurationMS int64
 }
 
 // Runner runs checks. The zero value is not usable, use New.
@@ -150,18 +183,18 @@ func (r *Runner) Run(ctx context.Context, phase, cid string, total time.Duration
 		res := Result{ID: c.ID, Type: c.Type}
 		remaining := deadline.Sub(r.now())
 		if remaining <= 0 || ctx.Err() != nil {
-			res.Status, res.Detail = StatusTimeout, "total time limit of the command reached"
+			res.Status, res.Detail, res.Reason = StatusTimeout, "total time limit of the command reached", ReasonTotalTimeout
 			out = append(out, res)
 			continue
 		}
 		if d := r.precheck(c); d != "" {
 			// refused by a rule that needs no execution: it must not use up the allowance of the type
-			res.Status, res.Detail = StatusError, d
+			res.Status, res.Detail, res.Reason = StatusError, d, plainReason(d)
 			out = append(out, res)
 			continue
 		}
 		if !r.allow(c.Type) {
-			res.Status, res.Detail = StatusError, "rate_limited"
+			res.Status, res.Detail, res.Reason = StatusError, "rate_limited", ReasonRateLimited
 			out = append(out, res)
 			continue
 		}
@@ -183,12 +216,17 @@ func (r *Runner) Run(ctx context.Context, phase, cid string, total time.Duration
 		case TypeHTTPAgent:
 			res = r.httpAgent(cctx, c, timeout)
 		default:
-			res.Status, res.Detail = StatusError, "unknown check type"
+			res.Status, res.Detail, res.Reason = StatusError, "unknown check type", ReasonUnknownType
 		}
 		cancel()
 		res.ID, res.Type = c.ID, c.Type
 		res.DurationMS = r.now().Sub(started).Milliseconds()
 		res.Detail = cleanDetail(res.Detail)
+		if res.Status == StatusOK || res.Status == StatusSkipped {
+			res.Reason = ""
+		} else if res.Reason == "" {
+			res.Reason = ReasonRefused
+		}
 		out = append(out, res)
 	}
 	return out
@@ -336,16 +374,56 @@ func procFDUsable() bool {
 
 func intp(n int) *int { return &n }
 
+// plainReason says a refusal code as a reason when it is already a plain code (script_missing, port_not_allowed, ...)
+// and as the generic "refused" when it is free text.
+func plainReason(code string) string {
+	if rePlainReason.MatchString(code) {
+		return code
+	}
+	return ReasonRefused
+}
+
+// startReason names why a program could not be started, from the error alone (the text of the error is never kept).
+func startReason(err error) string {
+	switch {
+	case errors.Is(err, trustedbin.ErrNotFound), errors.Is(err, exec.ErrNotFound), errors.Is(err, fs.ErrNotExist):
+		return ReasonCommandNotFound
+	case errors.Is(err, fs.ErrPermission), errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EPERM):
+		return ReasonPermissionDenied
+	case errors.Is(err, syscall.ENOEXEC):
+		return ReasonExecFormat
+	}
+	return ReasonStartFailed
+}
+
+// exitReason names why a command that ran did not pass, from its exit code alone: 127 and 126 are the conventions of
+// the shell for "command not found" and "found but not executable", above 128 is a signal.
+func exitReason(exit int) string {
+	switch {
+	case exit == 127:
+		return ReasonCommandNotFound
+	case exit == 126:
+		return ReasonCommandNotExec
+	case exit < 0, exit > 128 && exit < 256: // -1 is what os/exec reports for a process a signal ended
+		return ReasonKilledBySignal
+	}
+	return ReasonExitNonzero
+}
+
 func outcome(c cmdResult, ok bool, okDetail string) Result {
 	switch {
 	case c.StartErr != nil:
-		return Result{Status: StatusError, Detail: "the command could not be started"}
+		return Result{Status: StatusError, Detail: "the command could not be started", Reason: startReason(c.StartErr)}
 	case c.TimedOut:
-		return Result{Status: StatusTimeout, Detail: "time limit reached"}
+		return Result{Status: StatusTimeout, Detail: "time limit reached", Reason: ReasonTimeout}
 	case ok:
 		return Result{Status: StatusOK, Detail: okDetail, ExitCode: intp(c.Exit)}
 	}
-	return Result{Status: StatusFailed, Detail: okDetail, ExitCode: intp(c.Exit)}
+	reason := ReasonOutputMismatch // the command exited 0 and the check wanted more (an expected text, a state)
+	if c.Exit != 0 {
+		reason = exitReason(c.Exit)
+	}
+	return Result{Status: StatusFailed, Detail: okDetail, ExitCode: intp(c.Exit), Reason: reason}
 }
 
 // ---- script -----------------------------------------------------------------------------------------------------
@@ -353,7 +431,7 @@ func outcome(c cmdResult, ok bool, okDetail string) Result {
 func (r *Runner) script(ctx context.Context, c Check, phase, cid string) Result {
 	f, path, err := r.openScript(c.Target)
 	if err != nil {
-		return Result{Status: StatusError, Detail: err.Error()}
+		return Result{Status: StatusError, Detail: err.Error(), Reason: plainReason(err.Error())}
 	}
 	defer f.Close()
 	env := []string{"PATH=" + safePath, "SENCAI_GATE_PHASE=" + phase, "SENCAI_GATE_CID=" + cid}
@@ -479,11 +557,11 @@ var safeEnv = []string{"PATH=" + safePath, "LC_ALL=C"}
 
 func (r *Runner) probe(ctx context.Context, c Check) Result {
 	if r.HasCap == nil || !r.HasCap("probe") {
-		return Result{Status: StatusError, Detail: "probe_capability_missing"}
+		return Result{Status: StatusError, Detail: "probe_capability_missing", Reason: "probe_capability_missing"}
 	}
 	def := probe.ProbeDefinition{ID: "gate-" + c.ID, Binary: c.Target, Args: c.Args}
 	if err := probe.ValidateDefinition(def); err != nil {
-		return Result{Status: StatusError, Detail: "probe_not_allowed"}
+		return Result{Status: StatusError, Detail: "probe_not_allowed", Reason: "probe_not_allowed"}
 	}
 	res := run(ctx, nil, c.Target, c.Args, safeEnv)
 	ok := res.Exit == 0 && (c.Contains == "" || strings.Contains(res.Out, c.Contains))
@@ -501,16 +579,20 @@ var (
 
 func (r *Runner) serviceActive(ctx context.Context, c Check) Result {
 	if !reUnit.MatchString(c.Target) {
-		return Result{Status: StatusError, Detail: "unit_name_not_allowed"}
+		return Result{Status: StatusError, Detail: "unit_name_not_allowed", Reason: "unit_name_not_allowed"}
 	}
 	res := run(ctx, nil, "systemctl", []string{"is-active", "--", c.Target}, safeEnv)
 	state := strings.TrimSpace(res.Out)
-	return outcome(res, state == "active", firstLine(state, "exit "+strconv.Itoa(res.Exit)))
+	out := outcome(res, state == "active", firstLine(state, "exit "+strconv.Itoa(res.Exit)))
+	if out.Status == StatusFailed && res.Exit != 127 && res.Exit != 126 {
+		out.Reason = ReasonUnitNotActive // systemctl is-active exits 3 for anything but active; the state word is host text and stays in the detail
+	}
+	return out
 }
 
 func (r *Runner) dockerPS(ctx context.Context, c Check) Result {
 	if !reContainer.MatchString(c.Target) {
-		return Result{Status: StatusError, Detail: "container_name_not_allowed"}
+		return Result{Status: StatusError, Detail: "container_name_not_allowed", Reason: "container_name_not_allowed"}
 	}
 	res := run(ctx, nil, "docker", []string{"ps", "--filter", "name=^/" + c.Target + "$", "--format", "{{.Status}}"}, safeEnv)
 	status := strings.TrimSpace(res.Out)
@@ -524,7 +606,14 @@ func (r *Runner) dockerPS(ctx context.Context, c Check) Result {
 	if status == "" && res.Exit == 0 {
 		status = "not running"
 	}
-	return outcome(res, ok && res.Exit == 0, firstLine(status, "exit "+strconv.Itoa(res.Exit)))
+	out := outcome(res, ok && res.Exit == 0, firstLine(status, "exit "+strconv.Itoa(res.Exit)))
+	if out.Status == StatusFailed && res.Exit == 0 {
+		out.Reason = ReasonContainerNotUp
+		if c.Expect == "healthy" && status != "" {
+			out.Reason = ReasonContainerUnhealthy
+		}
+	}
+	return out
 }
 
 func firstLine(s, fallback string) string {
@@ -672,15 +761,15 @@ func (r *Runner) portAllowed(port int) bool {
 func (r *Runner) httpAgent(ctx context.Context, c Check, timeout time.Duration) Result {
 	u, addr, detail := r.httpTarget(c)
 	if detail != "" {
-		return Result{Status: StatusError, Detail: detail}
+		return Result{Status: StatusError, Detail: detail, Reason: plainReason(detail)}
 	}
 	expect, err := parseExpect(c.Expect)
 	if err != nil {
-		return Result{Status: StatusError, Detail: "expect_not_valid"}
+		return Result{Status: StatusError, Detail: "expect_not_valid", Reason: "expect_not_valid"}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Target, nil)
 	if err != nil {
-		return Result{Status: StatusError, Detail: "url_not_allowed"}
+		return Result{Status: StatusError, Detail: "url_not_allowed", Reason: "url_not_allowed"}
 	}
 	req.Header = http.Header{}
 	mk := r.Client
@@ -690,9 +779,9 @@ func (r *Runner) httpAgent(ctx context.Context, c Check, timeout time.Duration) 
 	resp, err := mk(u.Scheme == "https" && addr.IsLoopback(), timeout).Do(req)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return Result{Status: StatusTimeout, Detail: "time limit reached"}
+			return Result{Status: StatusTimeout, Detail: "time limit reached", Reason: ReasonTimeout}
 		}
-		return Result{Status: StatusFailed, Detail: "the request failed"}
+		return Result{Status: StatusFailed, Detail: "the request failed", Reason: ReasonRequestFailed}
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, MaxOutput))
@@ -701,7 +790,7 @@ func (r *Runner) httpAgent(ctx context.Context, c Check, timeout time.Duration) 
 	if expect[resp.StatusCode] && match {
 		return Result{Status: StatusOK, Detail: detail}
 	}
-	return Result{Status: StatusFailed, Detail: detail}
+	return Result{Status: StatusFailed, Detail: detail, Reason: ReasonHTTPMismatch}
 }
 
 func parseExpect(s string) (map[int]bool, error) {

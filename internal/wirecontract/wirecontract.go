@@ -576,7 +576,13 @@ func (c *checker) gate(top map[string]json.RawMessage) {
 		c.str(top, k, &s, w)
 		c.timeOK(w, k, s)
 	}
-	_ = c.array(top, "checks", w)
+	for i, raw := range c.array(top, "checks", w) {
+		var ck struct {
+			Reason string `json:"reason"`
+		}
+		_ = json.Unmarshal(raw, &ck)
+		c.reason(fmt.Sprintf("gate result check %d", i), ck.Reason)
+	}
 }
 
 // Describe joins the problems for a test failure message.

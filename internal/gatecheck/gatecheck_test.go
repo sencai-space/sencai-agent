@@ -616,3 +616,87 @@ func TestABareCommandNameIgnoresThePathOfTheAgent(t *testing.T) {
 		t.Fatalf("an unknown command must fail to start, got %+v", res)
 	}
 }
+
+// VULN-77: a check that does not pass says why, from facts the agent knows (exit code, signal, time limit, refusal),
+// never from what the check printed.
+func TestReasonOfAFailedCheckNeverCarriesWhatTheCheckPrinted(t *testing.T) {
+	r, dir := testRunner(t)
+	const canary = "CANARY-SECRET-OUTPUT"
+	cases := []struct {
+		name, body, wantStatus, wantReason string
+		timeoutS                           int
+		wantExit                           *int
+	}{
+		{"exit_nonzero", "#!/bin/sh\necho " + canary + "\nexit 3\n", StatusFailed, ReasonExitNonzero, 10, intp(3)},
+		// what happened on the reference environment: k3s lives in /usr/local/bin, which the gate PATH does not hold
+		{"command_not_found", "#!/bin/sh\necho " + canary + "\nk3s-not-on-the-gate-path kubectl get nodes\n", StatusFailed, ReasonCommandNotFound, 10, intp(127)},
+		{"not_executable", "#!/bin/sh\necho " + canary + "\nexit 126\n", StatusFailed, ReasonCommandNotExec, 10, intp(126)},
+		{"killed_by_signal", "#!/bin/sh\necho " + canary + "\nkill -9 $$\n", StatusFailed, ReasonKilledBySignal, 10, nil},
+		{"timeout", "#!/bin/sh\necho " + canary + "\nsleep 5\n", StatusTimeout, ReasonTimeout, 1, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeScript(t, dir, tc.name+".sh", tc.body, 0o755)
+			res := one(r, Check{ID: "c1", Type: TypeScript, Target: p, TimeoutS: tc.timeoutS})
+			if res.Status != tc.wantStatus || res.Reason != tc.wantReason {
+				t.Fatalf("want %s/%s, got %+v", tc.wantStatus, tc.wantReason, res)
+			}
+			if tc.wantExit != nil && (res.ExitCode == nil || *res.ExitCode != *tc.wantExit) {
+				t.Fatalf("exit code: %+v", res)
+			}
+			if !rePlainReason.MatchString(res.Reason) || strings.Contains(res.Reason, canary) {
+				t.Fatalf("the reason is not a plain code: %q", res.Reason)
+			}
+		})
+	}
+}
+
+func TestReasonOfARefusedScriptIsTheRefusalCode(t *testing.T) {
+	r, dir := testRunner(t)
+	for name, want := range map[string]string{"missing.sh": "script_missing", "plain.sh": "script_not_executable"} {
+		p := filepath.Join(dir, name)
+		if name == "plain.sh" {
+			p = writeScript(t, dir, name, "#!/bin/sh\nexit 0\n", 0o644)
+		}
+		res := one(r, Check{ID: "c1", Type: TypeScript, Target: p, TimeoutS: 5})
+		if res.Status != StatusError || res.Reason != want {
+			t.Fatalf("%s: want error/%s, got %+v", name, want, res)
+		}
+	}
+	res := one(r, Check{ID: "c2", Type: TypeScript, Target: "/etc/passwd", TimeoutS: 5})
+	if res.Reason != "script_path_not_allowed" {
+		t.Fatalf("%+v", res)
+	}
+}
+
+func TestReasonIsEmptyForAPassedCheckAndSetForTheOtherTypes(t *testing.T) {
+	r, dir := testRunner(t)
+	ok := writeScript(t, dir, "ok.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	if res := one(r, Check{ID: "c1", Type: TypeScript, Target: ok, TimeoutS: 5}); res.Status != StatusOK || res.Reason != "" {
+		t.Fatalf("%+v", res)
+	}
+	// a program that is not in the fixed directories
+	if res := run(context.Background(), nil, "no-such-command-vuln77", nil, safeEnv); startReason(res.StartErr) != ReasonCommandNotFound {
+		t.Fatalf("%+v", res)
+	}
+	if res := one(r, Check{ID: "c2", Type: TypeServiceActive, Target: "bad name!"}); res.Reason != "unit_name_not_allowed" {
+		t.Fatalf("%+v", res)
+	}
+	if res := one(r, Check{ID: "c3", Type: "nonsense"}); res.Status != StatusError || res.Reason != ReasonUnknownType {
+		t.Fatalf("%+v", res)
+	}
+}
+
+func TestHTTPAgentReasons(t *testing.T) {
+	r, _ := testRunner(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }))
+	defer srv.Close()
+	allowPorts(t, r, srv.URL)
+	res := one(r, Check{ID: "c1", Type: TypeHTTPAgent, Target: srv.URL, Expect: "200", TimeoutS: 5})
+	if res.Status != StatusFailed || res.Reason != ReasonHTTPMismatch {
+		t.Fatalf("%+v", res)
+	}
+	if res := one(r, Check{ID: "c2", Type: TypeHTTPAgent, Target: "http://example.invalid/"}); res.Reason != "host_must_be_an_ip_address" {
+		t.Fatalf("%+v", res)
+	}
+}

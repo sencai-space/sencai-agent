@@ -8,6 +8,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added (VULN-77, 2026-12-07: a failed gate check says why)
+- Every `gate_check_result` check that did not pass carries a `reason` (`gatecheck.Result.Reason`, sent as `reason`): `exit_nonzero`, `command_not_found` (exit 127, or no such program in the fixed directories), `command_not_executable` (126), `killed_by_signal`, `timeout`, `total_time_limit`, `start_failed`, `permission_denied`, `exec_format_error`, `unit_not_active`, `container_not_running`, `container_not_healthy`, `output_mismatch`, `http_status_or_body`, `request_failed`, `rate_limited`, or the refusal code of a script or target as it stands (`script_missing`, `script_not_executable`, `port_not_allowed`, ...). A reason is built only from the exit code, a signal, a time limit or the refusing rule, never from what the check printed, and always matches `^[a-z0-9_]{1,48}$`; an older backend ignores the member. The gate PATH (`safePath`) is unchanged: a script that needs `/usr/local/bin` still has to set its own PATH, but the platform now shows `command_not_found` and exit 127 instead of a bare `failed`. Tests: `TestReasonOfAFailedCheckNeverCarriesWhatTheCheckPrinted` (a canary printed by the script never reaches the reason), refused scripts, the other types, `internal/wirecontract` checks each check's `reason`.
 ### Added (LS-13, 2026-12-07)
 - **`examples/gates/openplatform/`**: example gate scripts (MongoDB PRIMARY, Kafka, Keycloak login, smoke test, a forced failure) for a post-fix gate of an Openplatform-like stack on k3s or Docker Compose, with a README that explains the gate PATH trap (`/usr/local/bin` is not in the agent's `safePath`). Examples only, nothing in the binary changed.
 

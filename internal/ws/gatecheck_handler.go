@@ -35,6 +35,7 @@ type gateCheckMsg struct {
 	Type       string `json:"type"`
 	Status     string `json:"status"`
 	Detail     string `json:"detail"`
+	Reason     string `json:"reason,omitempty"`
 	ExitCode   *int   `json:"exit_code,omitempty"`
 	DurationMS int64  `json:"duration_ms"`
 }
@@ -81,7 +82,7 @@ func (c *Client) runGateCheck(ctx context.Context, cid string, a fleetsig.GateCh
 		msg.Status = "passed"
 	}
 	for _, r := range results {
-		msg.Checks = append(msg.Checks, gateCheckMsg{ID: r.ID, Type: r.Type, Status: r.Status, Detail: r.Detail, ExitCode: r.ExitCode, DurationMS: r.DurationMS})
+		msg.Checks = append(msg.Checks, gateCheckMsg{ID: r.ID, Type: r.Type, Status: r.Status, Detail: r.Detail, Reason: r.Reason, ExitCode: r.ExitCode, DurationMS: r.DurationMS})
 	}
 	log.Printf("ws: gate_check: cid=%s phase=%s status=%s checks=%d", trimLog(cid), a.Phase, msg.Status, len(msg.Checks))
 	c.sendResult("gate_check_result", msg)
