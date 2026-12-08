@@ -111,13 +111,31 @@ func scanApt(ctx context.Context) ([]PackageInfo, string) {
 		if idx := strings.Index(line, "upgradable from: "); idx >= 0 {
 			oldVer = strings.TrimSuffix(strings.TrimPrefix(line[idx:], "upgradable from: "), "]")
 		}
-		severity := "unknown"
-		if strings.Contains(line, "security") {
-			severity = "security"
-		}
-		pkgs = append(pkgs, PackageInfo{Name: name, CurrentVersion: oldVer, NewVersion: newVer, Severity: severity})
+		pkgs = append(pkgs, PackageInfo{Name: name, CurrentVersion: oldVer, NewVersion: newVer, Severity: aptSeverity(parts[0])})
 	}
 	return pkgs, ""
+}
+
+// aptSeverity classifies one package of `apt list --upgradable` by the suites its candidate version is published in
+// (the part after the slash of the first field, comma separated: "libpam0g/oldstable-security", "krb5-locales/
+// oldstable,oldstable-security"). A suite of the security pocket - Debian "<release>-security" and the old
+// "<release>/updates", Ubuntu "<release>-security" and ESM "<release>-infra-security" / "<release>-apps-security" -
+// makes it "security"; anything else stays "unknown". The package NAME is never searched: a package called
+// libsecurity0 is not a security update. "unknown" means "apt does not say", not "not a security fix": once a point
+// release has taken a fix into the main suite (curl 7.88.1-10+deb12u15 shows only "oldstable"), the backend decides
+// from the CVE findings of the host.
+func aptSeverity(field string) string {
+	i := strings.Index(field, "/")
+	if i < 0 {
+		return "unknown"
+	}
+	for _, suite := range strings.Split(field[i+1:], ",") {
+		suite = strings.TrimSpace(suite)
+		if strings.HasSuffix(suite, "-security") || strings.HasSuffix(suite, "/updates") || suite == "security" {
+			return "security"
+		}
+	}
+	return "unknown"
 }
 
 func scanDnf(ctx context.Context) ([]PackageInfo, string) {

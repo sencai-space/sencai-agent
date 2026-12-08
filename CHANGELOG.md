@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed (VULN-81, 2026-12-08: the apt scan classifies by suite, not by text)
+- `internal/patch` took a package as a security update when the WHOLE `apt list --upgradable` line contained "security", so a package named `libsecurity0` was one and a fix that a point release had moved into the main suite was not. It now reads the suites of the candidate version (the part after the slash: `oldstable-security`, `jammy-security`, `jammy-infra-security`, `<release>/updates`). Anything else stays `unknown`, which means "apt does not say", not "not a security fix" (`curl 7.88.1-10+deb12u15` is listed in `oldstable` only); the backend links such packages to the open CVE findings of the host. `scanner_test.go` covers the classification.
+
 ### Fixed (VULN-73, 2026-12-07: the test-key waiver is tied to a prerelease)
 - `scripts/check-fleet-keys.sh --release` now honours `FLEET_ALLOW_TEST_KEYS=true` only when `FLEET_RELEASE_VERSION` is a prerelease (`vX.Y.Z-rc.N`). A stable tag, or an unknown version, with the published TEST keys in the fleet key files is refused whatever the CI variable says, because a stable tag is promoted to `/latest/` and reaches every new install. `.gitlab/ci/release.yml` passes the version it determined. `scripts/test-check-fleet-keys.sh` covers stable, empty and malformed versions and fails against the old script.
 
