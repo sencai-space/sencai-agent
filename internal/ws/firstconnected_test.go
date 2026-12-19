@@ -25,8 +25,15 @@ func TestFirstConnectedClosesOnTheFirstSuccessfulConnectionOnly(t *testing.T) {
 		t.Fatal("FirstConnected did not close after the connection came up")
 	}
 
+	// the client may report "connected" a moment before the gateway has registered the connection;
+	// kicking earlier would miss it and the session would never end
+	g.waitFor(t, "the first connection", func() bool { return g.connections() >= 1 })
 	g.kick()
-	<-done
+	select {
+	case <-done:
+	case <-time.After(patchWaitLimit):
+		t.Fatal("the session did not end after the gateway closed the connection")
+	}
 	stop()
 	stop2, _ := session(t, c, g)
 	defer stop2()
