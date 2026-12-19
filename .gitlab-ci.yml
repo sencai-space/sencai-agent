@@ -13,6 +13,7 @@ include:
     file:
       - templates/base.yml
       - templates/go.yml
+      - templates/check.yml
       - templates/security.yml
   - local: .gitlab/ci/release.yml
 
@@ -26,7 +27,11 @@ variables:
   # Původní GitHub ci.yml měl `go test ./... -timeout 30s`. internal/ws sama potřebuje
   # ~30 s i na volném stroji (naměřeno 29-31 s), takže 30 s je na hraně a flapuje;
   # release.yml používal 120 s, stejná hodnota platí i tady.
-  GO_TEST_CMD: go test ./... -timeout 120s
+  # Testy běží v jobu check-go (scripts/check.sh, stejný příkaz lokálně i v CI); go-test z go.yml
+  # (build, vet, gofmt) je ponechaný, jen bez druhého běhu sady. Časový limit 120 s drží check.sh přes GO_TEST_TIMEOUT.
+  GO_TEST_CMD: "true"
+  CHECK_STACK: go
+  GO_TEST_TIMEOUT: 120s
   # Verze pro ruční job package-dev (bez úvodního v, jako v nfpm metadatech).
   PACKAGE_VERSION:
     value: 0.0.0-dev
@@ -125,7 +130,7 @@ go-test-root:
 .publish-image:
   extends: [.rules-main-only]
   stage: build
-  needs: [go-test, repo-checks, shellcheck, go-test-root]
+  needs: [go-test, check-go, repo-checks, shellcheck, go-test-root]
   interruptible: false
   image: docker:27
   variables:
