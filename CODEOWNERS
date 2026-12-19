@@ -1,0 +1,17 @@
+# CODEOWNERS — reviewers for sensitive paths. Advisory on GitLab Free (see REVIEW.md risk tiers).
+*                             @jan.pajic
+/.gitlab-ci.yml               @jan.pajic
+/scripts/check.sh             @jan.pajic
+/go.mod                       @jan.pajic
+/go.sum                       @jan.pajic
+/Dockerfile                   @jan.pajic
+/internal/fleetsig/           @jan.pajic
+/internal/update/             @jan.pajic
+/internal/secretdelivery/     @jan.pajic
+/internal/credstore/          @jan.pajic
+/internal/trustedbin/         @jan.pajic
+/install.sh                   @jan.pajic
+/.gitlab/ci/release.yml       @jan.pajic
+/scripts/check-fleet-keys.sh  @jan.pajic
+/scripts/check-pinned-key.sh  @jan.pajic
+/cmd/enroll.go                @jan.pajic
