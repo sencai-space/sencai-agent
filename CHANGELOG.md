@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Fixed
+- `golang.org/x/net` v0.64.0 (govulncheck GO-2026-7051); patch tests no longer time out on a loaded runner (wait limit 30 s, returns as soon as the condition holds).
+
 ### Added
 - `scripts/check.sh` (gofmt, vet, tests; `--quick`), the shared `check-go` CI job, `CODEOWNERS` and `REVIEW.md`.
 
