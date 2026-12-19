@@ -260,9 +260,13 @@ func newPatchEnvCaps(t *testing.T, scans bool, caps ...string) *patchEnv {
 }
 
 // waitFrame consumes frames until one of type typ satisfies ok, or fails after the timeout.
+// patchWaitLimit only bounds how long a test waits for something that has to happen; every wait returns
+// the moment its condition holds. It is generous because the shared CI runner stalls goroutines for seconds.
+const patchWaitLimit = 30 * time.Second
+
 func waitFrame(t *testing.T, frames <-chan []byte, typ string, ok func(map[string]any) bool) map[string]any {
 	t.Helper()
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(patchWaitLimit)
 	for {
 		select {
 		case data := <-frames:
@@ -484,7 +488,7 @@ func TestPatchApplyStartsADetachedHelperAndReportsIt(t *testing.T) {
 	// the journal and the spec exist before the helper runs, and the helper was started in systemd mode
 	select {
 	case <-e.helper.started:
-	case <-time.After(5 * time.Second):
+	case <-time.After(patchWaitLimit):
 		t.Fatal("the helper did not start")
 	}
 	j, _ := e.p.client.patchDir().ReadJournal(cidApply)
@@ -528,7 +532,7 @@ func TestPatchApplyStartsADetachedHelperAndReportsIt(t *testing.T) {
 
 func waitUntil(t *testing.T, cond func() bool, what string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(patchWaitLimit)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
