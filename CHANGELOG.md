@@ -8,6 +8,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Added
+- `scripts/check.sh` (gofmt, vet, tests; `--quick`), the shared `check-go` CI job, `CODEOWNERS` and `REVIEW.md`.
+
+### Changed
+- `CLAUDE.md` shortened; detailed context moved to the claude-workspace repo (`repos/sencai-agent/`).
+
 ### Fixed (VULN-81, 2026-12-08: the apt scan classifies by suite, not by text)
 - `internal/patch` took a package as a security update when the WHOLE `apt list --upgradable` line contained "security", so a package named `libsecurity0` was one and a fix that a point release had moved into the main suite was not. It now reads the suites of the candidate version (the part after the slash: `oldstable-security`, `jammy-security`, `jammy-infra-security`, `<release>/updates`). Anything else stays `unknown`, which means "apt does not say", not "not a security fix" (`curl 7.88.1-10+deb12u15` is listed in `oldstable` only); the backend links such packages to the open CVE findings of the host. `scanner_test.go` covers the classification.
 
