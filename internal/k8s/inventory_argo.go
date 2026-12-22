@@ -8,11 +8,16 @@ package k8s
 // plugin env, directory/jsonnet arguments, the repository URL with credentials in it. NONE of that is decoded: the
 // projection below has no field for it, so it is never retained, sent or logged. Only the repository URL is read, and
 // only to be sanitised (sanitizeRepoURL) - scheme, user info, query and fragment never leave the cluster.
+//
+// The namespace filter applies to where an Application DEPLOYS as well as to where it lives: on a shared cluster all
+// Applications live in one namespace, so filtering that one alone would report every product in it. An Application left
+// out for its destination is only counted (argoLeftOut).
 
 import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 )
@@ -20,10 +25,6 @@ import (
 const (
 	argoAPIBase  = "/apis/argoproj.io/v1alpha1"
 	argoResource = "applications"
-
-	// maskedNamespace replaces a destination namespace the filter excludes (an Application in an allowed namespace that
-	// deploys into an excluded one must not name it).
-	maskedNamespace = "excluded"
 )
 
 // objectPresent records whether a JSON value is an object and nothing of what is in it. It answers "does
@@ -83,23 +84,34 @@ type collectArgo struct{}
 
 func (collectArgo) Name() string { return secArgo }
 
-func (collectArgo) Collect(ctx context.Context, kr kubeReader, f nsFilter, _ *cycleFacts, _ *log.Logger) sectionResult {
+func (collectArgo) Collect(ctx context.Context, kr kubeReader, f nsFilter, _ *cycleFacts, lg *log.Logger) sectionResult {
 	var recs []wireArgo
+	var left argoLeftOut
 	err := listNamespaced(ctx, kr, f, argoAPIBase, argoResource, pageSizeArgo, func() (func([]byte) error, func()) {
 		var pass []wireArgo
+		var passLeft argoLeftOut
 		page := func(b []byte) error {
 			var l argoList
 			if err := decodeJSON(b, &l); err != nil {
 				return errors.New("unparseable argo application list")
 			}
 			for i := range l.Items {
-				if rec, ok := argoRecord(&l.Items[i], f); ok {
+				switch rec, verdict := argoRecord(&l.Items[i], f); verdict {
+				case argoSend:
 					pass = append(pass, rec)
+				case argoDestExcluded:
+					passLeft.excluded++
+				case argoDestUnset:
+					passLeft.unset++
 				}
 			}
 			return nil
 		}
-		return page, func() { recs = append(recs, pass...) }
+		return page, func() {
+			recs = append(recs, pass...)
+			left.excluded += passLeft.excluded
+			left.unset += passLeft.unset
+		}
 	})
 	switch {
 	case err == nil:
@@ -112,6 +124,16 @@ func (collectArgo) Collect(ctx context.Context, kr kubeReader, f nsFilter, _ *cy
 		return kubeErrorResult(argoResource, err)
 	}
 	res := sectionResult{Status: invOK, Argo: recs}
+	if n := left.excluded + left.unset; n > 0 {
+		// The section reason is the one member of the wire contract every backend keeps and the UI shows, also for a
+		// complete section. It is part of the content hash, so a change of the number alone is uploaded.
+		noun := "applications"
+		if n == 1 {
+			noun = "application"
+		}
+		res.Reason = fmt.Sprintf("%d %s left out: destination namespace excluded or not set", n, noun)
+		lg.Printf("inventory: argo: applications left out: %d with an excluded destination namespace, %d with no destination namespace", left.excluded, left.unset)
+	}
 	res.normalizeAndSort(secArgo)
 	return res
 }
@@ -129,19 +151,42 @@ func argoEnum(v string, allowed map[string]bool) string {
 	return "Unknown"
 }
 
-// argoRecord projects one Application. An Application without a name or namespace, or in a namespace the filter denies,
-// is not a record.
-func argoRecord(p *argoProj, f nsFilter) (wireArgo, bool) {
+// argoVerdict says what becomes of one Application.
+type argoVerdict int
+
+const (
+	argoSend         argoVerdict = iota // a record
+	argoSkip                            // no name, or it lives in a namespace the filter denies: not counted
+	argoDestExcluded                    // it deploys into a namespace the filter denies
+	argoDestUnset                       // a filter is set and it names no destination namespace
+)
+
+// argoLeftOut counts the Applications left out for their destination. Numbers only, never names.
+type argoLeftOut struct{ excluded, unset int }
+
+// argoRecord projects one Application. Only an argoSend result carries a record.
+//
+// Without a destination namespace the manifests of an Application decide where it deploys, and those are not read, so
+// under any filter it is left out: its name, path and repository could describe an excluded namespace.
+func argoRecord(p *argoProj, f nsFilter) (wireArgo, argoVerdict) {
 	ns, name := p.Metadata.Namespace, p.Metadata.Name
 	if ns == "" || name == "" || !f.Allowed(ns) {
-		return wireArgo{}, false
+		return wireArgo{}, argoSkip
+	}
+	dest := p.Spec.Destination.Namespace
+	switch {
+	case dest == "" && f.Mode() != filterModeAll:
+		return wireArgo{}, argoDestUnset
+	case dest != "" && !f.Allowed(dest):
+		return wireArgo{}, argoDestExcluded
 	}
 	rec := wireArgo{
 		Namespace: ns, Name: name, Project: p.Spec.Project,
-		Sync:     argoEnum(p.Status.Sync.Status, argoSyncValues),
-		Health:   argoEnum(p.Status.Health.Status, argoHealthValues),
-		Revision: p.Status.Sync.Revision,
-		AutoSync: bool(p.Spec.SyncPolicy.Automated),
+		Sync:          argoEnum(p.Status.Sync.Status, argoSyncValues),
+		Health:        argoEnum(p.Status.Health.Status, argoHealthValues),
+		Revision:      p.Status.Sync.Revision,
+		AutoSync:      bool(p.Spec.SyncPolicy.Automated),
+		DestNamespace: dest,
 	}
 	// A multi-source Application has spec.sources and no spec.source; the first source stands for it.
 	src := p.Spec.Source
@@ -151,14 +196,7 @@ func argoRecord(p *argoProj, f nsFilter) (wireArgo, bool) {
 	if src != nil {
 		rec.TargetRevision, rec.Path, rec.Repo = src.TargetRevision, src.Path, sanitizeRepoURL(src.RepoURL)
 	}
-	if dest := p.Spec.Destination.Namespace; dest != "" {
-		if f.Allowed(dest) {
-			rec.DestNamespace = dest
-		} else {
-			rec.DestNamespace = maskedNamespace
-		}
-	}
-	return rec, true
+	return rec, argoSend
 }
 
 // sanitizeRepoURL reduces a repository URL to host and path: scheme, user info, query and fragment are removed

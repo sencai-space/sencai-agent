@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/url"
 	"reflect"
 	"strings"
@@ -228,39 +229,152 @@ func TestArgoRepoSanitised(t *testing.T) {
 	}
 }
 
+// invArgoDest is an Application in the argocd namespace that deploys into dest ("" = no destination namespace). Its
+// name, project, path, repository and revision all carry `mark`, so a test can tell whether ANY of it left the cluster.
+func invArgoDest(name, mark, dest string) map[string]any {
+	return invArgoApp("argocd", name, func(spec, status map[string]any) {
+		if dest == "" {
+			delete(spec["destination"].(map[string]any), "namespace")
+		} else {
+			spec["destination"].(map[string]any)["namespace"] = dest
+		}
+		if mark != "" {
+			spec["project"] = mark + "-project"
+			spec["source"] = map[string]any{"repoURL": "https://git.example.test/" + mark + "-repo", "targetRevision": mark + "-rev", "path": mark + "-path"}
+			status["sync"] = map[string]any{"status": "Synced", "revision": mark + "-sha"}
+		}
+	})
+}
+
+func invArgoNames(recs []wireArgo) []string {
+	var out []string
+	for _, a := range recs {
+		out = append(out, a.Name+">"+a.DestNamespace)
+	}
+	return out
+}
+
+// An Application that deploys into a namespace the filter excludes is not sent at all: its name, project, path,
+// revision and repository describe what runs in that namespace.
 func TestArgoNamespaceFilter(t *testing.T) {
 	deny, _ := parseNsFilter("", "private,secret-*")
 	res := invCollectArgo(t, deny,
-		invArgoApp("argocd", "kept", nil),
-		invArgoApp("private", "CANARY-DENIED-ARGO-APP", func(spec, status map[string]any) {
-			spec["destination"].(map[string]any)["namespace"] = "CANARY-DENIED-ARGO-DEST"
-		}),
-		invArgoApp("argocd", "to-denied-exact", func(spec, status map[string]any) { spec["destination"].(map[string]any)["namespace"] = "private" }),
-		invArgoApp("argocd", "to-denied-glob", func(spec, status map[string]any) { spec["destination"].(map[string]any)["namespace"] = "secret-data" }),
+		invArgoDest("kept", "", "web"),
+		invArgoApp("private", "CANARY-DENIED-ARGO-APP", nil), // its own namespace is excluded: never a record, not counted
+		invArgoDest("CANARY-to-exact", "CANARY-exact", "private"),
+		invArgoDest("CANARY-to-glob", "CANARY-glob", "secret-data"),
 	)
-	if len(res.Argo) != 3 {
-		t.Fatalf("%+v", res.Argo)
+	if got, want := invArgoNames(res.Argo), []string{"kept>web"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("records = %v, want %v", got, want)
 	}
-	got := map[string]string{}
-	for _, a := range res.Argo {
-		got[a.Name] = a.DestNamespace
+	if res.Status != invOK || res.Records != 1 || res.Reason != "2 applications left out: destination namespace excluded or not set" {
+		t.Errorf("status=%s records=%d reason=%q", res.Status, res.Records, res.Reason)
 	}
-	want := map[string]string{"kept": "web", "to-denied-exact": "excluded", "to-denied-glob": "excluded"}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("destinations = %v, want %v: an Application of an allowed namespace must not name an excluded one", got, want)
+	raw, _ := json.Marshal(res)
+	if strings.Contains(string(raw), "CANARY") || strings.Contains(string(raw), "private") || strings.Contains(string(raw), "secret-data") {
+		t.Errorf("something about an excluded namespace leaked: %s", raw)
 	}
-	if raw, _ := json.Marshal(res); strings.Contains(string(raw), "CANARY") || strings.Contains(string(raw), "private") || strings.Contains(string(raw), "secret-data") {
-		t.Errorf("an excluded namespace leaked: %s", raw)
+}
+
+// The shared cluster: every Application lives in argocd and the allow list names argocd and one product. The parent
+// Application (destination argocd) stays; the other product's Application is not sent.
+func TestArgoAllowListOnASharedCluster(t *testing.T) {
+	allow, _ := parseNsFilter("argocd,web", "")
+	kr := newFakeKube().
+		list(t, argoAPIBase+"/namespaces/argocd/applications",
+			invArgoDest("parent", "", "argocd"),
+			invArgoDest("mine", "", "web"),
+			invArgoDest("CANARY-theirs", "CANARY-theirs", "CANARY-other")).
+		list(t, argoAPIBase+"/namespaces/web/applications")
+	var logs strings.Builder
+	res := collectArgo{}.Collect(context.Background(), kr, allow, nil, log.New(&logs, "", 0))
+	res.applyLimits(secArgo)
+	if got, want := invArgoNames(res.Argo), []string{"mine>web", "parent>argocd"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("records = %v, want %v", got, want)
 	}
-	// An allow list masks a destination outside it the same way.
-	allow, _ := parseNsFilter("argocd", "")
-	kr := newFakeKube().list(t, argoAPIBase+"/namespaces/argocd/applications", invArgoApp("argocd", "a", nil))
-	r2 := collectArgo{}.Collect(context.Background(), kr, allow, nil, invQuiet())
-	if len(r2.Argo) != 1 || r2.Argo[0].DestNamespace != "excluded" {
-		t.Errorf("%+v", r2.Argo)
+	if res.Status != invOK || res.Reason != "1 application left out: destination namespace excluded or not set" {
+		t.Errorf("status=%s reason=%q", res.Status, res.Reason)
 	}
-	if c := kr.calls; len(c) != 1 || c[0].Path != argoAPIBase+"/namespaces/argocd/applications" || c[0].PageSize != pageSizeArgo {
+	if got, want := logs.String(), "inventory: argo: applications left out: 1 with an excluded destination namespace, 0 with no destination namespace\n"; got != want {
+		t.Errorf("log = %q, want %q", got, want)
+	}
+	if raw, _ := json.Marshal(res); strings.Contains(string(raw), "CANARY") || strings.Contains(logs.String(), "CANARY") {
+		t.Errorf("the excluded application leaked: %s %s", raw, logs.String())
+	}
+	if c := kr.calls; len(c) != 2 || c[0].Path != argoAPIBase+"/namespaces/argocd/applications" || c[0].PageSize != pageSizeArgo {
 		t.Errorf("an exact allow list must list namespace by namespace: %+v", c)
+	}
+}
+
+// Without a destination namespace the manifests decide where an Application deploys, which the agent does not read. Under
+// any filter it is therefore left out and counted; with no filter there is nothing to protect and it is sent.
+func TestArgoEmptyDestinationNamespace(t *testing.T) {
+	app := invArgoDest("spread", "", "")
+	for _, tc := range []struct{ name, allow, deny string }{
+		{"deny list", "", "private"},
+		{"allow glob", "argo*", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := parseNsFilter(tc.allow, tc.deny)
+			var logs strings.Builder
+			kr := newFakeKube().list(t, argoAPIBase+"/applications", app)
+			res := collectArgo{}.Collect(context.Background(), kr, f, nil, log.New(&logs, "", 0))
+			res.applyLimits(secArgo)
+			if len(res.Argo) != 0 || res.Status != invOK || res.Reason != "1 application left out: destination namespace excluded or not set" {
+				t.Errorf("%+v", res)
+			}
+			if !strings.Contains(logs.String(), "0 with an excluded destination namespace, 1 with no destination namespace") {
+				t.Errorf("log = %q", logs.String())
+			}
+		})
+	}
+	t.Run("no filter", func(t *testing.T) {
+		var logs strings.Builder
+		kr := newFakeKube().list(t, argoAPIBase+"/applications", app)
+		res := collectArgo{}.Collect(context.Background(), kr, nsFilter{}, nil, log.New(&logs, "", 0))
+		res.applyLimits(secArgo)
+		if len(res.Argo) != 1 || res.Reason != "" || logs.Len() != 0 {
+			t.Errorf("%+v log=%q", res, logs.String())
+		}
+	})
+}
+
+// The count belongs to the content hash (through the section reason), so a change of it alone is uploaded; a list
+// restarted after 410 does not count twice; and it survives a section that is also partial for another reason.
+func TestArgoLeftOutCount(t *testing.T) {
+	deny, _ := parseNsFilter("", "private")
+	hashOf := func(res sectionResult) string {
+		h, err := computeContentHash(map[string]*sectionResult{secArgo: &res})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	one := invCollectArgo(t, deny, invArgoDest("a", "", "private"))
+	two := invCollectArgo(t, deny, invArgoDest("a", "", "private"), invArgoDest("b", "", "private"))
+	if hashOf(one) == hashOf(two) {
+		t.Error("a change of the number left out must change the content hash")
+	}
+
+	page := invJSON(t, map[string]any{"items": []any{invArgoDest("a", "", "private")}})
+	calls := 0
+	kr := invScriptKube(func(ctx context.Context, path string, q url.Values, size int, fn func([]byte) error) error {
+		calls++
+		_ = fn(page)
+		if calls == 1 {
+			return &kubeError{Class: kubeGone, Status: 410}
+		}
+		return nil
+	})
+	res := collectArgo{}.Collect(context.Background(), kr, deny, nil, invQuiet())
+	if calls != 2 || !strings.HasPrefix(res.Reason, "1 application left out") {
+		t.Errorf("calls=%d reason=%q", calls, res.Reason)
+	}
+
+	partial := invCollectArgo(t, deny, invArgoDest("a", "", "private"),
+		invArgoApp("argocd", "ctrl-char", func(spec, status map[string]any) { spec["source"].(map[string]any)["path"] = "a\nb" }))
+	if partial.Status != invPartial || partial.Reason != "1 application left out: destination namespace excluded or not set; record_invalid" {
+		t.Errorf("status=%s reason=%q", partial.Status, partial.Reason)
 	}
 }
 

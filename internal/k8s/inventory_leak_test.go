@@ -181,17 +181,17 @@ func TestProjectionNeverLeaks(t *testing.T) {
 		`"name":"secret-readers","roleKind":"ClusterRole","roleName":"secret-reader-cr","roleRisks":["secrets_read"]`,
 		`"scope":"namespace","namespace":"inv-app","name":"api-secrets-reader","roleKind":"Role","roleName":"secret-reader","roleRisks":["secrets_read"]`,
 		// Argo CD: the repository without scheme, credentials, query or fragment; multi-source reads the first source; unknown
-		// statuses are Unknown; a destination in an excluded namespace is masked
+		// statuses are Unknown
 		`{"namespace":"argocd","name":"inv-app","project":"default","sync":"OutOfSync","health":"Healthy","revision":"0123456789abcdef0123456789abcdef01234567","targetRevision":"main","repo":"git.example.test/team/deploy","path":"envs/prod","destNamespace":"inv-app","autoSync":true}`,
 		`{"namespace":"argocd","name":"multi","project":"default","sync":"Unknown","health":"Unknown","revision":"0123456789abcdef0123456789abcdef01234567","targetRevision":"v1","repo":"git.example.test/team/multi.git","path":"chart","destNamespace":"inv-app","autoSync":false}`,
-		`"name":"deploys-to-denied"`, `"destNamespace":"excluded"`,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("the allowed field %s is missing from the chunks", want)
 		}
 	}
 	// The completed (Succeeded) job pod and the denied namespace's pods are not workloads.
-	for _, banned := range []string{"backup-28111111", "CANARY-DENIED"} {
+	// Neither is the Application that deploys into the denied namespace.
+	for _, banned := range []string{"backup-28111111", "CANARY-DENIED", "deploys-to-denied"} {
 		if strings.Contains(joined, banned) {
 			t.Errorf("chunks contain %s", banned)
 		}

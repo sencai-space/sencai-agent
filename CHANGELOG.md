@@ -8,6 +8,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Security (CLOUD-163: the namespace lists apply to where an Argo CD Application deploys)
+- **`cmd/k8sagent`, section `argo`: an Application whose destination namespace the lists exclude is no longer sent.** Until now only the Application's own namespace was filtered and an excluded destination was replaced by `excluded`, while name, project, path, revision and repository were still sent. On a shared cluster all Applications live in one namespace, so an allow list did not keep other products out.
+- **With any allow or deny list set, an Application without a destination namespace is not sent either:** its manifests decide where it deploys, which the agent does not read. Without lists nothing changes.
+- **The number left out is visible:** one log line per cycle (numbers only) and the `argo` section reason `N applications left out: destination namespace excluded or not set`. The wire contract is unchanged, so the current backend and UI show it. Records the platform already holds for such Applications are removed by the next snapshot whose `argo` section is complete.
+
 ### Fixed
 - `golang.org/x/net` v0.64.0 (govulncheck GO-2026-7051); patch tests no longer time out on a loaded runner (wait limit 30 s, returns as soon as the condition holds).
 
