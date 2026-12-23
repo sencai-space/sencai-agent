@@ -6,3 +6,5 @@
 86de75aa07c417261ad854a56889fb1e38d28235:internal/k8s/capability_test.go:generic-api-key:31
 b3280cf1a58b3891164b05dfcf1d6af3750fb12d:internal/k8s/logleak_test.go:generic-api-key:44
 8e355a76daf622a368fe12ecf531a1b0aff4b747:internal/k8s/client_test.go:generic-api-key:571
+# False positive (triage 2026-12-23): agent command type name, not a credential.
+86de75aa07c417261ad854a56889fb1e38d28235:internal/k8s/secretinject.go:generic-api-key:104

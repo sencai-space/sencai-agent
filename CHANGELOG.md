@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/) | Versioning: [Semantic 
 
 ## [Unreleased]
 
+### Security (2026-12-23)
+- `.gitleaksignore`: 1 reviewed false positive of the nightly `gitleaks-history` job, each group with the reason. Real findings are not listed there.
+
 ### Security (CLOUD-163: the namespace lists apply to where an Argo CD Application deploys)
 - **`cmd/k8sagent`, section `argo`: an Application whose destination namespace the lists exclude is no longer sent.** Until now only the Application's own namespace was filtered and an excluded destination was replaced by `excluded`, while name, project, path, revision and repository were still sent. On a shared cluster all Applications live in one namespace, so an allow list did not keep other products out.
 - **With any allow or deny list set, an Application without a destination namespace is not sent either:** its manifests decide where it deploys, which the agent does not read. Without lists nothing changes.
